@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {W5Bridge} from "../utils/W5Bridge.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
@@ -15,25 +15,25 @@ contract AuditW5BridgeTightenRaceTest is W5Bridge {
         _setUpW5();
     }
 
-    /// The auditor's sequence: a routine lowering of B (SET_DELAY) matures; a forged 20,000 queues; inside D the forger
+    /// The auditor's sequence: a routine lowering of B (SET_DELAY) matures; a forged 80,000 queues (x4 with the 2026-11-30 numbers); inside D the forger
     /// applies the SET_DELAY just before the Safe's bulk cancel. The Safe's act must land and nothing forged may mint.
     function test_appliedSetDelayCannotRevertTheSafesTighten() public {
-        _proposeRh(_setDelayP(C, D, 20_000e18, 0));
+        _proposeRh(_setDelayP(C, D, 80_000e18, 0));
         _warp(48 hours);
-        (, bool ok) = _forgeRun(20_000e18); // above C: queued
+        (, bool ok) = _forgeRun(80_000e18); // above C: queued
         assertTrue(ok);
         uint256 f = homeEp.packetCount() - 1;
         uint40 t0 = uint40(vm.getBlockTimestamp());
         _warp(11 hours);
         vm.prank(attacker);
-        rh.applyPending(); // B becomes 20,000 just before the Safe's transaction
+        rh.applyPending(); // B becomes 80,000 just before the Safe's transaction
         vm.prank(safe);
-        rh.tighten(HOME, 0, D, B, t0); // signed against B 50,000: must still land
+        rh.tighten(HOME, 0, D, B, t0); // signed against B 100,000: must still land
         _warp(30 days);
         assertFalse(_tryClaim(f), "a forged claim minted although the Safe tightened within D");
         assertEq(rhTok.balanceOf(attacker), 0);
         (uint256 breaker,, uint40 cut,,,) = _brk();
-        assertEq(breaker, 20_000e18, "the tighter of the two breakers stands");
+        assertEq(breaker, 80_000e18, "the tighter of the two breakers stands");
         assertEq(cut, t0);
         assertEq(_cap(), 0);
     }

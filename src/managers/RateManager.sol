@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 /// @dev The slice of the Ledger a manager reads and calls. `ManagedPosition` is a PREFIX of LedgerBase.Position's ABI: the
 /// first seven fields, in order; Position's eighth and ninth (`uint32 version`, `uint192 yieldMark`) are not read. The

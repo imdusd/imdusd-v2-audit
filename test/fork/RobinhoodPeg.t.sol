@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IPoolManager} from "v4-core/src/interfaces/IPoolManager.sol";
@@ -84,13 +84,11 @@ contract RobinhoodPegForkTest is RobinhoodFork {
         assertEq(uint160(address(d.hook)) & Hooks.ALL_HOOK_MASK, d.hook.FLAGS(), "mined address carries exactly its flags");
         assertEq(d.hook.stable(), address(d.usd));
         assertEq(d.hook.quote(), RobinhoodConfig.USDG);
-        assertEq(d.hook.treasury(), address(d.treasury));
-        assertEq(address(d.hook.params()), address(d.params));
+        assertEq(d.hook.sink(), address(d.module), "the toll goes to the USDG leg's module");
+        assertEq(d.module.legCount(), 1);
         assertEq(address(d.hook.poolManager()), RobinhoodConfig.UNIV4_POOL_MANAGER);
         assertTrue(d.hook.initialized());
-        assertEq(d.usd.keeper(), address(d.hook), "the hook is the keeper minter");
-        assertEq(d.params.keeperCap(), 0, "and may mint nothing until the Safe raises the cap");
-        assertEq(d.hook.buffer(), 0);
+        assertFalse(d.usd.isMinter(address(d.hook)), "day 1: the hook is not a minter");
         (uint160 sp,,,) = PM.getSlot0(d.pegKey.toId());
         assertEq(sp, d.hook.pegSqrtPriceX96(), "opened at exactly $1");
         assertEq(d.pegKey.fee, 100);
@@ -111,18 +109,22 @@ contract RobinhoodPegForkTest is RobinhoodFork {
         // past the band: the surcharge is minted to the hook as ERC-6909 claims
         _buyImdUsd(5_000e6);
         assertGt(_spot(), 1.0025e18, "pushed past +0.25%");
-        uint256 claims = PM.balanceOf(address(d.hook), d.pegKey.currency0.toId()) + PM.balanceOf(address(d.hook), d.pegKey.currency1.toId());
-        assertGt(claims, 0, "surcharge accrued");
-        uint256 t0 = _usdg().balanceOf(address(d.treasury)) + d.usd.balanceOf(address(d.treasury)) / 1e12;
+        uint256 usdgClaim = PM.balanceOf(address(d.hook), Currency.wrap(RobinhoodConfig.USDG).toId());
+        uint256 usdClaim = PM.balanceOf(address(d.hook), Currency.wrap(address(d.usd)).toId());
+        assertGt(usdgClaim + usdClaim, 0, "surcharge accrued");
+        uint256 g0 = _usdg().balanceOf(address(d.module));
+        uint256 u0 = d.usd.balanceOf(address(d.module));
         vm.prank(trader);
         d.hook.sweep(d.pegKey.currency0);
         vm.prank(trader);
         d.hook.sweep(d.pegKey.currency1);
-        assertGt(_usdg().balanceOf(address(d.treasury)) + d.usd.balanceOf(address(d.treasury)) / 1e12, t0, "swept to the Treasury");
+        assertEq(_usdg().balanceOf(address(d.module)), g0 + usdgClaim, "the USDG toll swept to the stable module");
+        assertEq(d.usd.balanceOf(address(d.module)), u0 + usdClaim, "the imdUSD toll swept to the stable module");
+        assertEq(PM.balanceOf(address(d.hook), d.pegKey.currency0.toId()) + PM.balanceOf(address(d.hook), d.pegKey.currency1.toId()), 0, "the hook keeps nothing");
         _supplyHolds();
     }
 
-    /// @dev The keeper is wired but capped at 0: above the band, `provide` mints nothing (the cap is a 48h Safe act).
+    /// @dev Day 1: the hook has no mint right and no `provide`: above the band nothing is minted.
     function test_keeperInertAtGenesis() public {
         _addLiquidity(100, 2e18); // ~10k of each token over ±1%
         for (uint256 i; i < 40; ++i) {
@@ -131,12 +133,8 @@ contract RobinhoodPegForkTest is RobinhoodFork {
             vm.roll(vm.getBlockNumber() + 5);
         }
         assertGt(_spot(), 1.0025e18);
-        // Fix A4: the hook gates on the real 4663 USDG/USD feed, sound here, so the cap is what stops it.
-        assertEq(d.hook.quoteUsdFeed(), RobinhoodConfig.CL_USDG_USD);
-        assertEq(d.hook.quoteFeedMaxAge(), RobinhoodConfig.CL_MAX_AGE);
-        assertTrue(d.hook.quoteSound(), "USDG/USD fresh and >= $0.98");
-        vm.expectRevert(PegHook.CapReached.selector);
-        d.hook.provide();
-        assertEq(d.hook.outstanding(), 0);
+        (bool ok,) = address(d.hook).call(abi.encodeWithSignature("provide()"));
+        assertFalse(ok, "provide() is gone");
+        assertFalse(d.usd.isMinter(address(d.hook)));
     }
 }

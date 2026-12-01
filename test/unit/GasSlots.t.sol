@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Vm} from "forge-std/Vm.sol";
 import {console2} from "forge-std/console2.sol";
@@ -28,7 +28,7 @@ contract GasSlotsTest is System {
         ethMedian = new MockFeed(2000e18);
         ethSpot = new MockFeed(2000e18);
         _deploySystem(IERC20(address(new MockERC20("imdUSDv1", 18))));
-        _addIlk(ETH, address(weth), ethMedian, ethSpot, IFeed(address(0)), address(0), address(0), true, _risk(1.4e18, 1_000_000e18));
+        _addIlk(ETH, address(weth), ethMedian, ethSpot, address(0), address(0), true, _risk(1.4e18, 1_000_000e18));
         params.seal();
         for (uint256 i; i < 2; ++i) {
             address u = [alice, bob][i];

@@ -3,7 +3,7 @@ src = "src"
 test = "test"
 out = "out"
 libs = ["lib"]
-solc = "0.8.26"
+solc = "0.8.38"
 evm_version = "cancun"
 optimizer = true
 optimizer_runs = 200
@@ -11,7 +11,13 @@ via_ir = true
 bytecode_hash = "none"
 # Each top-level call is its own transaction, so transient storage (the reentrancy lock) clears between them.
 isolate = true
-fs_permissions = []
+# Read-only: the recorded feed rounds the StockOracle replay test loads (test/unit/StockOracleReplay.t.sol) and the recorded
+# IMD prices of the fixed-loans replay (test/unit/FixedLoansReplay.t.sol).
+fs_permissions = [
+  { access = "read", path = "./test/fixtures/stock-oracle" },
+  { access = "read", path = "./test/fixtures/fixed-loans" },
+  { access = "read", path = "./src" }, # the delegatecall layout scan (test/unit/AuditD1Layout.t.sol)
+]
 # Fork suites run the whole deploy in ONE test call (~50M gas of 70+ real transactions), over a mainnet block's 60M
 # limit. Lift only the block limit: metering stays ON so Deploy.t.sol's per-transaction EIP-7825 check reads real gas.
 disable_block_gas_limit = true

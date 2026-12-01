@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Test} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {Backstop} from "../../src/backstop/Backstop.sol";
-import {IBackstopOracle, ILedgerCover, IBackstopSeller} from "../../src/backstop/IBackstop.sol";
+import {IBackstopOracle, ILedgerCover} from "../../src/backstop/IBackstop.sol";
 
 contract BUSD is ERC20 {
     constructor() ERC20("imdUSD", "imdUSD") {}
@@ -97,7 +97,7 @@ contract BLedger is ILedgerCover {
         return (0, 0, 0, 0, bad[ilk]);
     }
 
-    uint256 public accrualMint; // the edge premium the Ledger's accrual mints to the payer mid-liquidation
+    uint256 public accrualMint; // imdUSD the Ledger's accrual mints to the payer mid-liquidation (an arrival)
 
     function setAccrualMint(uint256 a) external {
         accrualMint = a;
@@ -154,29 +154,6 @@ contract BLiquidatorLiar {
     }
 }
 
-contract BSeller is IBackstopSeller {
-    BUSD public usd;
-    uint256 public payBps = 10_000;
-    uint256 public price; // imdUSD per 1e18
-
-    constructor(BUSD u) {
-        usd = u;
-    }
-
-    function set(uint256 p, uint256 bps) external {
-        price = p;
-        payBps = bps;
-    }
-
-    function sell(Backstop bs, address token, uint256 amount, uint256 minOut) external returns (uint256) {
-        return bs.sell(token, amount, minOut, "");
-    }
-
-    function onBackstopSell(address, uint256 amount, bytes calldata) external {
-        usd.mint(msg.sender, Math.mulDiv(Math.mulDiv(amount, price, 1e18), payBps, 10_000));
-    }
-}
-
 abstract contract BackstopBase is Test {
     BUSD usd;
     BToken weth;
@@ -184,7 +161,6 @@ abstract contract BackstopBase is Test {
     BOracle oracle;
     BLedger ledger;
     BLiquidator liq;
-    BSeller seller;
     Backstop blue;
     Backstop edgeS;
 
@@ -205,13 +181,12 @@ abstract contract BackstopBase is Test {
         oracle.set(address(simd), 5e18, 5.2e18);
         ledger = new BLedger(usd);
         liq = new BLiquidator(ledger);
-        seller = new BSeller(usd);
-        blue = new Backstop(IERC20(address(usd)), ledger, oracle, false, "Backstop blue", "sBACK-B");
-        edgeS = new Backstop(IERC20(address(usd)), ledger, oracle, true, "Backstop edge", "sBACK-E");
-        blue.wire(address(liq), address(this), address(seller));
-        edgeS.wire(address(liq), address(this), address(seller));
-        blue.addIlk(ETH, address(weth), 0, 100e18, uint128(100e18) / 1 days);
-        edgeS.addIlk(SIMD, address(simd), 30_000e18, 10_000e18, uint128(10_000e18) / 1 days);
+        blue = new Backstop(IERC20(address(usd)), ledger, oracle, "Backstop blue", "sBACK-B");
+        edgeS = new Backstop(IERC20(address(usd)), ledger, oracle, "Backstop edge", "sBACK-E");
+        blue.wire(address(liq), address(this));
+        edgeS.wire(address(liq), address(this));
+        blue.addIlk(ETH, address(weth));
+        edgeS.addIlk(SIMD, address(simd));
         blue.seal();
         edgeS.seal();
         address[3] memory us = [alice, bob, eve];
@@ -378,9 +353,9 @@ contract BackstopTest is BackstopBase {
     function test_closeRejectsUnderReportedBurn() public {
         // A liquidator reporting less than the Ledger burned cannot hide the spend.
         BLiquidatorLiar l2 = new BLiquidatorLiar(ledger);
-        Backstop b = new Backstop(IERC20(address(usd)), ledger, oracle, false, "b", "b");
-        b.wire(address(l2), address(this), address(0));
-        b.addIlk(ETH, address(weth), 0, 0, 0);
+        Backstop b = new Backstop(IERC20(address(usd)), ledger, oracle, "b", "b");
+        b.wire(address(l2), address(this));
+        b.addIlk(ETH, address(weth));
         vm.prank(bob);
         usd.approve(address(b), type(uint256).max);
         _join(b, bob, 10_000e18);
@@ -433,13 +408,12 @@ contract BackstopTest is BackstopBase {
     function test_noUserActionsWhileBidOpen() public {
         _join(blue, alice, 10_000e18);
         liq.setBackstop(blue);
-        bytes[4] memory calls = [
+        bytes[3] memory calls = [
             abi.encodeCall(Backstop.deposit, (1e18, address(liq))),
             abi.encodeCall(Backstop.realize, (alice)),
-            abi.encodeCall(Backstop.requestWithdraw, (1)),
-            abi.encodeCall(Backstop.coverBadDebt, (ETH))
+            abi.encodeCall(Backstop.requestWithdraw, (1))
         ];
-        for (uint256 i; i < 4; ++i) {
+        for (uint256 i; i < 3; ++i) {
             bytes memory ret = liq.openCallClose(ETH, address(blue), calls[i]);
             assertEq(bytes4(ret), Backstop.BidOpen.selector);
         }
@@ -464,21 +438,6 @@ contract BackstopTest is BackstopBase {
     }
 
     // ------------------------------------------------------------ withdrawals
-
-    function test_queueTakesLossesUntilPaid() public {
-        _join(edgeS, alice, 10_000e18);
-        _join(edgeS, bob, 10_000e18);
-        uint256 sh = edgeS.balanceOf(alice);
-        vm.prank(alice);
-        edgeS.requestWithdraw(sh);
-        // A bad-debt cover lands while alice waits: she shares it.
-        ledger.setBad(SIMD, 4000e18);
-        edgeS.coverBadDebt(SIMD);
-        skip(7 days);
-        vm.prank(alice);
-        (uint256 out,) = edgeS.withdraw(alice);
-        assertApproxEqAbs(out, 8000e18, 1e6);
-    }
 
     function test_withdrawBeforeQueueReverts() public {
         _join(blue, alice, 1000e18);
@@ -526,7 +485,7 @@ contract BackstopTest is BackstopBase {
         Backstop e = edgeS;
         BToken seat = new BToken("SEATACC");
         oracle.set(address(seat), 1000e18, 1000e18);
-        e.addIlk("SEAT", address(seat), 0, 1e18, 1);
+        e.addIlk("SEAT", address(seat));
         _join(e, alice, 30_000e18);
         _join(e, bob, 10_000e18); // bob joins with alice at the same price: 1/4 of the pool
         _bid(e, SIMD, simd, 1000e18, 220e18);
@@ -563,28 +522,6 @@ contract BackstopTest is BackstopBase {
 
     // ------------------------------------------------------------ edge
 
-    function test_badDebtCutsEdgeOnly() public {
-        _join(edgeS, alice, 10_000e18);
-        _join(blue, alice, 10_000e18);
-        ledger.setBad(SIMD, 3000e18);
-        uint256 c = edgeS.coverBadDebt(SIMD);
-        assertEq(c, 3000e18);
-        assertEq(ledger.bad(SIMD), 0);
-        assertApproxEqAbs(edgeS.vested(), 7000e18, 1);
-        assertApproxEqAbs(blue.vested(), 10_000e18, 1);
-        vm.expectRevert(Backstop.UnknownIlk.selector);
-        blue.coverBadDebt(SIMD);
-    }
-
-    function test_coverStopsAtTheFloor() public {
-        _join(edgeS, alice, 1000e18);
-        ledger.setBad(SIMD, 5000e18);
-        uint256 c = edgeS.coverBadDebt(SIMD);
-        assertLt(c, 1000e18);
-        assertGe(edgeS.vested(), edgeS.floor());
-        assertEq(ledger.bad(SIMD), 5000e18 - c); // the rest stays for the Treasury
-    }
-
     function test_premiumStreamsOverSevenDays() public {
         _join(edgeS, alice, 10_000e18);
         usd.mint(address(edgeS), 700e18); // the Ledger mints the edge premium here
@@ -607,22 +544,6 @@ contract BackstopTest is BackstopBase {
         assertEq(usd.balanceOf(eve), 1_000_000e18);
     }
 
-    function test_capacityBootstrapDecay() public {
-        // listed at setUp with a 30,000 genesis line; empty sleeve.
-        assertEq(edgeS.edgeCapacity(SIMD, 0), 30_000e18);
-        skip(30 days);
-        assertEq(edgeS.edgeCapacity(SIMD, 0), 15_000e18);
-        skip(30 days);
-        assertEq(edgeS.edgeCapacity(SIMD, 0), 0);
-        skip(1 days);
-        assertEq(edgeS.edgeCapacity(SIMD, 0), 0);
-        _join(edgeS, alice, 4000e18);
-        assertApproxEqAbs(edgeS.edgeCapacity(SIMD, 0), 12_000e18, 3);
-        assertApproxEqAbs(edgeS.edgeCapacity(SIMD, 5000e18), 7000e18, 3);
-        assertEq(edgeS.edgeCapacity(SIMD, 20_000e18), 0);
-        assertEq(blue.edgeCapacity(ETH, 0), 0);
-    }
-
     function test_bidRoomNowCountsMaturedDeposits() public {
         _deposit(blue, alice, 10_000e18);
         assertEq(blue.bidRoomNow(ETH), 0, "immature: no room yet");
@@ -631,20 +552,6 @@ contract BackstopTest is BackstopBase {
         assertApproxEqAbs(blue.bidRoomNow(ETH), 10_000e18, 1e18, "bidRoomNow shows the room the next bid will have");
         blue.realize(alice); // converts
         assertApproxEqAbs(blue.bidRoom(ETH), blue.bidRoomNow(ETH), 1, "the same once converted");
-    }
-
-    function test_capacityIgnoresImmatureDeposits() public {
-        skip(61 days);
-        _deposit(edgeS, alice, 10_000e18);
-        assertEq(edgeS.edgeCapacity(SIMD, 0), 0);
-        skip(2 days);
-        edgeS.realize(alice);
-        assertApproxEqAbs(edgeS.edgeCapacity(SIMD, 0), 30_000e18, 3);
-    }
-
-    function test_capacityMaxOfBootstrapAndMultiple() public {
-        _join(edgeS, alice, 20_000e18); // 3x = 60k > bootstrap ~29.0k
-        assertApproxEqAbs(edgeS.edgeCapacity(SIMD, 0), 60_000e18, 3);
     }
 
     // ------------------------------------------------------------ attacks
@@ -686,47 +593,20 @@ contract BackstopTest is BackstopBase {
         assertGt(blue.balanceOf(bob), 0);
     }
 
-    // ------------------------------------------------------------ sale path
-
-    function test_sellRespectsLimitAndPrice() public {
-        _join(blue, alice, 10_000e18);
-        _bid(blue, ETH, weth, 4000e18, 2.2e18);
-        seller.set(2000e18, 10_000);
-        uint256 got = seller.sell(blue, address(weth), 1e18, 1990e18);
-        assertEq(got, 2000e18);
-        assertEq(blue.coll(address(weth)), 1.2e18);
-        seller.set(2000e18, 9700); // 3% short of the low price
-        vm.expectRevert(Backstop.SaleShort.selector);
-        seller.sell(blue, address(weth), 1e18, 0);
-        vm.expectRevert(Backstop.Unauthorized.selector);
-        blue.sell(address(weth), 1e18, 0, "");
-    }
-
-    function test_sellRateLimited() public {
-        _join(blue, alice, 900_000e18);
-        _bid(blue, ETH, weth, 400_000e18, 220e18);
-        seller.set(2000e18, 10_000);
-        seller.sell(blue, address(weth), 100e18, 0); // the whole bucket
-        vm.expectRevert(Backstop.SaleLimit.selector);
-        seller.sell(blue, address(weth), 1e18, 0);
-        skip(1 days);
-        seller.sell(blue, address(weth), 99.99e18, 0); // refilled at slope (100/day, rounded down per second)
-    }
-
     // ------------------------------------------------------------ setup rules
 
     function test_listingRules() public {
         vm.prank(eve);
         vm.expectRevert(Backstop.Unauthorized.selector);
-        blue.addIlk("X", address(simd), 0, 0, 0);
+        blue.addIlk("X", address(simd));
         vm.expectRevert(Backstop.Exists.selector);
-        blue.addIlk(ETH, address(weth), 0, 0, 0);
+        blue.addIlk(ETH, address(weth));
         for (uint256 i = blue.tokenCount(); i < blue.MAX_TOKENS(); ++i) {
-            blue.addIlk(bytes32(i + 1), address(new BToken("T")), 0, 0, 0);
+            blue.addIlk(bytes32(i + 1), address(new BToken("T")));
         }
         address extra = address(new BToken("EXTRA"));
         vm.expectRevert(Backstop.TooManyTokens.selector);
-        blue.addIlk("EXTRA", extra, 0, 0, 0);
+        blue.addIlk("EXTRA", extra);
     }
 
     // ------------------------------------------------------------ fuzz
@@ -745,7 +625,7 @@ contract BackstopTest is BackstopBase {
     }
 }
 
-/// @dev Random deposits, cancels, realizes, bids, covers, premiums, requests and withdrawals on the edge sleeve.
+/// @dev Random deposits, cancels, realizes, bids, donations, requests and withdrawals on a second sleeve.
 contract BackstopHandler is Test {
     Backstop public bs;
     BUSD public usd;
@@ -802,11 +682,6 @@ contract BackstopHandler is Test {
         pen = bound(pen, 0, 1500);
         uint256 seized = Math.mulDiv(Math.mulDiv(a, 1e18, 5e18, Math.Rounding.Ceil), 10_000 + pen, 10_000, Math.Rounding.Ceil);
         liq.liquidate("SIMD", simd, a, seized);
-    }
-
-    function cover(uint256 a) external {
-        ledger.setBad("SIMD", uint128(bound(a, 0, 50_000e18)));
-        bs.coverBadDebt("SIMD");
     }
 
     function premium(uint256 a) external {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 /// @notice Ethereum mainnet addresses for fork tests. Every entry was read on chain
 ///         (publicnode RPC) on 2026-10-16 around block-time 1792127100; the readings in

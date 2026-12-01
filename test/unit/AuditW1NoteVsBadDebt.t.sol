@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Test} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
@@ -35,10 +35,7 @@ contract W1NbNLedger is ICoverable {
     }
     function retire(uint256) external {}
     function ilkState(bytes32) external view returns (uint128, uint128, uint256, uint64, uint128) { return (0, 0, 0, 0, bad); }
-    // Treasury.coverBadDebt reads ledger.params().edgeIlk(ilk): this contract answers both, with no edge types.
     function params() external view returns (address) { return address(this); }
-    function edgeIlk(bytes32) external pure returns (bool) { return false; }
-    function edgeBackstop() external pure returns (address) { return address(0); }
     /// @dev Interest minted to the Treasury and reported to its meter, as LedgerBase._mintInterest does.
     function pay(bytes32 ilk, uint256 amount) external {
         usd.mint(address(treasury), amount);

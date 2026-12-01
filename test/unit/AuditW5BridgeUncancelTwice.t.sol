@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {W5Bridge} from "../utils/W5Bridge.sol";
 
@@ -27,7 +27,7 @@ contract AuditW5BridgeUncancelTwiceTest is W5Bridge {
 
     /// The auditor's sequence.
     function test_duplicateUncancelCountsOnce() public {
-        uint256 h = _send(alice, 10_000e18);
+        uint256 h = _send(alice, 40_000e18);
         assertTrue(homeEp.deliver(h)); // above C: queued
         idx.push(h);
         bytes32 k = _claimKey(homeEp, h);
@@ -36,11 +36,11 @@ contract AuditW5BridgeUncancelTwiceTest is W5Bridge {
         bytes[] memory items = new bytes[](2);
         (items[0], items[1]) = (_uncancel(h), _uncancel(h));
         _governRh(_batch(items));
-        assertEq(rh.queued(), 10_000e18);
+        assertEq(rh.queued(), 40_000e18);
         _warp(D);
         assertTrue(_tryClaim(h));
         assertEq(rh.queued(), 0, "P1: queued != sum of pending claims");
-        assertEq(rhTok.balanceOf(alice), 10_000e18);
+        assertEq(rhTok.balanceOf(alice), 40_000e18);
     }
 
     /// Property, fuzzed (n and the batch size from the seed): n claims, a subset cancelled, a BATCH of UNCANCELs naming cancelled claims with repeats: it applies,
@@ -58,7 +58,7 @@ contract AuditW5BridgeUncancelTwiceTest is W5Bridge {
 
     function _sendSome(uint256 seed, uint256 count) internal {
         for (uint256 j; j < count; ++j) {
-            uint256 a = bound(uint256(keccak256(abi.encode(seed, j))), 5_001, 6_000) * 1e18;
+            uint256 a = bound(uint256(keccak256(abi.encode(seed, j))), 20_001, 24_000) * 1e18;
             uint256 h = _send(alice, a);
             assertTrue(homeEp.deliver(h));
             idx.push(h);

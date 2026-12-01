@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Vm} from "forge-std/Vm.sol";
 import {ImdUSD} from "src/ImdUSD.sol";
@@ -11,11 +11,36 @@ import {LedgerSettlement} from "src/LedgerSettlement.sol";
 import {IPulse} from "src/LedgerBase.sol";
 import {SortedPositions} from "src/SortedPositions.sol";
 import {PositionNFT} from "src/PositionNFT.sol";
+import {MinterHub} from "src/hub/MinterHub.sol";
 
 /// @dev Tests build Parameters and Ledger as the deploy script does (audit wave 3): each module first, by the same deployer.
 /// Internal library functions run in the caller's context, so the caller is the creator of both contracts.
 library Modules {
     Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    /// @dev A minter hub with roomy totals and no rows (day 1): what a test system wires as the token's second minter.
+    /// The exotic cap sits inside the floor, as the constructor requires.
+    uint128 internal constant HUB_TOTAL = 1_000_000_000e18;
+
+    function newHub(ImdUSD token, address governor, address treasury) internal returns (MinterHub) {
+        return new MinterHub(token, governor, treasury, HUB_TOTAL, HUB_TOTAL, HUB_TOTAL, 3);
+    }
+
+    /// @dev Add one row through the hub's own 48 h proposal, then put the clock back: a test's feeds and timers do not age.
+    function addSpoke(MinterHub hub, address spoke, uint256 cap, bool exotic) internal returns (uint256 index) {
+        MinterHub.NewSpoke[] memory rows = new MinterHub.NewSpoke[](1);
+        rows[0] = MinterHub.NewSpoke(spoke, uint128(cap), exotic, 0);
+        uint256 t0 = vm.getBlockTimestamp();
+        uint8 kind = hub.ADD_SPOKE();
+        bytes memory payload = abi.encode(kind, rows);
+        address gov = hub.governor();
+        vm.prank(gov);
+        hub.propose(payload);
+        vm.warp(t0 + 48 hours);
+        hub.applyPending(kind);
+        vm.warp(t0);
+        return hub.indexOf(spoke) - 1;
+    }
 
     function newParameters(address governor, address wirer) internal returns (Parameters) {
         return new Parameters(governor, wirer, new ParametersRules(governor));

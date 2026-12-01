@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Test} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
@@ -16,8 +16,6 @@ contract W1NcPToken is ERC20 {
 }
 
 contract W1NcPParams {
-    function edgeIlk(bytes32) external pure returns (bool) { return false; }
-    function edgeBackstop() external pure returns (address) { return address(0); }
 }
 
 /// The Ledger's surface the Treasury and a sleeve use: bad debt per type, cover (burns the caller's imdUSD), revenue.

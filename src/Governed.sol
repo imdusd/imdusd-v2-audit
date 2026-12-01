@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 /// @notice One proposal at a time, held public for `TIMELOCK`, then applied by anyone.
 /// @dev v1's `Governed` with one change: the governor is an immutable constructor argument (the
@@ -53,6 +53,11 @@ abstract contract Governed {
     /// `applyPending` is permissionless, so a stranger can apply a matured proposal just before the governor's
     /// incident batch [cancel(), pause()/tighten()]; a revert here would revert the governor's instant act with it.
     function cancel() external onlyGovernor {
+        _cancelPending();
+    }
+
+    /// @dev Drop the pending proposal, if any (never reverts). `cancel` and an instant act that must drop its undoing.
+    function _cancelPending() internal {
         if (pendingEta == 0) return;
         bytes memory payload = pending;
         delete pending;

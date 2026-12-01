@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Test, console2} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -16,11 +16,10 @@ import {Treasury, ICoverable} from "../../src/Treasury.sol";
 import {Ledger} from "../../src/Ledger.sol";
 import {LedgerBase} from "../../src/LedgerBase.sol";
 import {Migrator} from "../../src/Migrator.sol";
+import {MinterHub} from "../../src/hub/MinterHub.sol";
 import {Governed} from "../../src/Governed.sol";
 import {Join} from "../../src/Join.sol";
 import {PegHook} from "../../src/peg/PegHook.sol";
-import {SwarmFeed} from "../../src/feeds/SwarmFeed.sol";
-import {CompoundHook} from "../../src/dex/CompoundHook.sol";
 import {IPoolManager} from "v4-core/src/interfaces/IPoolManager.sol";
 import {Hooks} from "v4-core/src/libraries/Hooks.sol";
 import {PoolId} from "v4-core/src/types/PoolId.sol";
@@ -54,21 +53,23 @@ contract DeployBetaForkTest is Test {
 
     // The beta parameter set, written out independently of BetaConfig.
     function _section5Line(bytes32 ilk) internal pure returns (uint256) {
-        if (ilk == "SIMD") return 0; // D2: opens on day 7 with the keeper cap (target 50k, D1-gated)
         if (ilk == "ETH" || ilk == "WSTETH") return 50_000e18;
         if (ilk == "CBBTC" || ilk == "WBTC") return 25_000e18;
         if (ilk == "S-USDS" || ilk == "S-USDC-STEAKHOUSE") return 12_500e18; // pEG's 25k carved from these
-        if (ilk == "USDC" || ilk == "USDT") return 25_000e18;
         revert("ilk not in section 5");
     }
 
-    /// @dev Blue types redeem with divisor 16 in the beta (full config 4); stables 8 and sIMD 2 as in full.
+    /// @dev Blue types redeem with divisor 16 in the beta (full config 4); stables 8 as in full.
     function _betaDivisor(bytes32 ilk, uint256 full) internal pure returns (uint256) {
         if (ilk == "ETH" || ilk == "WSTETH" || ilk == "CBBTC" || ilk == "WBTC") return 16;
         return full;
     }
 
     uint256 constant S5_TOTAL = 300_000e18;
+    uint256 constant S5_LINES = 175_000e18; // the type lines (core strip: the PEG type's 25k, the held USDC/USDT 50k and sIMD's 50k are gone)
+    uint256 constant PEG_LINE_REMOVED = 25_000e18;
+    uint256 constant HELD_LINES_REMOVED = 50_000e18;
+    uint256 constant SIMD_LINE_REMOVED = 50_000e18;
     uint256 constant S5_FLASH_CAP = 100_000e18;
     uint256 constant S5_SAVINGS = 0.35e18;
     uint256 constant S5_BUFFER_TARGET = 5_000e6;
@@ -92,11 +93,10 @@ contract DeployBetaForkTest is Test {
         assertEq(abi.encode(script.config()), abi.encode(BetaConfig.get()), "DeployBeta deploys BetaConfig");
         Deploy full = new Deploy();
         assertEq(abi.encode(full.config()), abi.encode(MainnetConfig.get()), "Deploy deploys the full config");
-        assertFalse(MainnetConfig.get().migratorClosed, "full config keeps migration open");
-        // The full config's genesis line is still max(150k, 2 x v1 supply); the beta's is 0.
-        uint256 twice = 2 * IERC20(Mainnet.V1_IMDUSD).totalSupply();
-        assertEq(full.migratorLineFor(MainnetConfig.get()), twice > 150_000e18 ? twice : 150_000e18);
-        assertEq(script.migratorLineFor(BetaConfig.get()), 0);
+        assertFalse(MainnetConfig.get().migratorClosed, "the full config is not the beta");
+        // Day 1: neither config opens migration at genesis (the Migrator's row is a hub proposal); both carry the row's cap.
+        assertEq(MainnetConfig.get().migratorLine, 150_000e18);
+        assertLe(MainnetConfig.get().migratorLine, MainnetConfig.get().hub.exoticCap, "the row fits the hub's exotic cap");
     }
 
     /// @dev Beta = full config except the beta knobs: every feed, token and non-line risk value is the full one.
@@ -109,11 +109,9 @@ contract DeployBetaForkTest is Test {
         assertEq(b.pegQuote, f.pegQuote);
         assertEq(b.savingsShare, f.savingsShare);
         assertEq(b.migratorLine, f.migratorLine, "floor kept for the day migration opens");
-        // Every full-config node, in order, then the two seat leaves the beta appends.
-        assertEq(b.feeds.length, f.feeds.length + 2, "feeds + 2 seat legs");
+        // Every full-config node, in order, and no other.
+        assertEq(b.feeds.length, f.feeds.length, "feeds");
         for (uint256 i; i < f.feeds.length; ++i) assertEq(abi.encode(b.feeds[i]), abi.encode(f.feeds[i]), "feeds");
-        assertEq(b.feeds[BetaConfig.F_SEAT_MEDIAN].kind, DeployTypes.SWARM_SEAT_MEDIAN);
-        assertEq(b.feeds[BetaConfig.F_SEAT_SPOT].kind, DeployTypes.SWARM_SEAT_SPOT);
         assertEq(b.ilks.length, f.ilks.length);
         for (uint256 i; i < b.ilks.length; ++i) {
             DeployTypes.IlkSpec memory bi = b.ilks[i];
@@ -124,46 +122,30 @@ contract DeployBetaForkTest is Test {
             bi.risk.redeemDivisor = fi.risk.redeemDivisor;
             assertEq(abi.encode(bi), abi.encode(fi), "only the line and the blue divisor differ");
         }
-        // The beta alone caps the chain (300k) and turns the sIMD grace off.
+        // The beta alone caps the chain (300k). (The sIMD grace switch left with the NHI lull.)
         assertTrue(b.chain.capped && !f.chain.capped, "beta capped, full uncapped");
         assertEq(b.chain.chainLine, S5_TOTAL);
         assertEq(f.chain.chainLine, 0);
-        assertTrue(b.graceOff && !f.graceOff, "sIMD grace off in the beta only");
     }
 
     function test_configIsSection5() public pure {
         DeployTypes.Config memory b = BetaConfig.get();
         uint256 total;
         for (uint256 i; i < b.ilks.length; ++i) total += b.ilks[i].risk.line;
-        // The PEG line counts in the chain cap, so it is inside the stated budget.
-        assertTrue(b.pegPositions.enabled);
-        assertEq(b.pegPositions.risk.line, BetaConfig.PEG_LINE);
-        total += b.pegPositions.risk.line;
-        assertEq(total + BetaConfig.SIMD_LINE_TARGET, S5_TOTAL, "total possible debt once sIMD opens, PEG included");
-        assertEq(total + BetaConfig.SIMD_LINE_TARGET, BetaConfig.TOTAL_LINES);
+        assertEq(total, S5_LINES, "total possible debt");
+        assertEq(S5_LINES + PEG_LINE_REMOVED + HELD_LINES_REMOVED + SIMD_LINE_REMOVED, BetaConfig.TOTAL_LINES, "the chain line keeps the removed types' 125k as headroom");
         assertEq(b.flashCap, S5_FLASH_CAP);
         assertEq(b.savingsShare, S5_SAVINGS);
         assertTrue(b.migratorClosed);
-        assertTrue(b.lpVault.enabled, "PegLPVault ON from day 1");
-        assertEq(b.lpVault.band, MainnetConfig.get().lpVault.band, "as the full config");
-        assertFalse(b.loopVault.enabled);
-        assertTrue(b.seats.enabled, "seats in the beta");
-        assertEq(b.seats.maxSeats, 25);
-        assertEq(b.seats.perBorrower, 3);
-        assertEq(b.seats.risk.mat, 2.5e18);
-        assertEq(b.seats.risk.line, 40_000e18);
-        assertEq(b.seats.median, BetaConfig.F_SEAT_MEDIAN);
-        assertEq(b.seats.spot, BetaConfig.F_SEAT_SPOT);
-        assertFalse(b.dex.enabled);
         assertTrue(b.poolManager != address(0) && b.pegQuote != address(0), "PegHook + FeeNotes in the beta");
     }
 
-    /// @dev Divisor 16 on the four blue types (the Parameters bound), 8 on stables, 2 on sIMD.
+    /// @dev Divisor 16 on the four blue types (the Parameters bound), 8 on stables.
     function test_betaRedemptionDivisors() public pure {
         DeployTypes.Config memory b = BetaConfig.get();
         for (uint256 i; i < b.ilks.length; ++i) {
             bytes32 k = b.ilks[i].ilk;
-            uint256 want = (k == "ETH" || k == "WSTETH" || k == "CBBTC" || k == "WBTC") ? 16 : k == "SIMD" ? 2 : 8;
+            uint256 want = (k == "ETH" || k == "WSTETH" || k == "CBBTC" || k == "WBTC") ? 16 : 8;
             assertEq(b.ilks[i].risk.redeemDivisor, want, "divisor");
         }
     }
@@ -172,9 +154,8 @@ contract DeployBetaForkTest is Test {
 
     function test_deployedMatchesBetaConfig() public view {
         DeployTypes.Config memory c = _cfg();
-        assertEq(d.params.ilkCount(), c.ilks.length + 2, "9 types + SEAT + PEG");
-        assertTrue(d.params.exists("PEG"));
-        assertTrue(d.params.exists("SEAT"));
+        assertEq(d.params.ilkCount(), c.ilks.length, "6 types");
+        assertFalse(d.params.exists("SEAT"), "the seat type left the core");
         uint256 total;
         for (uint256 i; i < c.ilks.length; ++i) {
             DeployTypes.IlkSpec memory s = c.ilks[i];
@@ -189,23 +170,15 @@ contract DeployBetaForkTest is Test {
             assertEq(address(k.median), address(d.feeds[s.median]), "median");
             assertEq(address(k.spot), address(d.feeds[s.spot]), "spot");
             assertEq(k.redeemable, s.redeemable, "redeemable");
-            assertFalse(k.auction);
         }
-        assertEq(d.params.storedRisk("PEG").line, BetaConfig.PEG_LINE, "PEG line");
-        total += d.params.storedRisk("PEG").line;
-        assertEq(total + BetaConfig.SIMD_LINE_TARGET, S5_TOTAL, "deployed lines (PEG incl.) + the day-7 sIMD line");
-        assertEq(d.params.depthIlk(), bytes32("SIMD"), "D1 rule on sIMD");
-        assertEq(d.params.depthK(), 0.8e18);
-        assertEq(d.params.depthCap(), 80_100e18, "posted cap on the measured depth");
+        assertEq(total, S5_LINES, "deployed lines");
         assertEq(d.usd.flashCap(), S5_FLASH_CAP, "flash cap");
-        assertEq(d.params.migratorLine(), 0, "migration closed");
-        assertEq(d.params.keeperCap(), 0, "keeper cap 0 at genesis");
+        assertEq(d.hub.spokeCount(), 0, "migration closed: the hub has no row, the Migrator's included");
+        assertEq(d.hub.room(address(d.migrator)), 0);
         (address sv, uint256 share) = d.params.savingsSplit();
         assertEq(sv, address(d.savings));
         assertEq(share, S5_SAVINGS);
-        assertEq(d.hook.buffer(), 0, "the buffer starts empty");
-        assertEq(d.params.bufferTarget(), 0, "its target is set by the Safe, not the script");
-        assertEq(d.usd.keeper(), address(d.hook));
+        assertFalse(d.usd.isMinter(address(d.hook)), "day 1: the hook is not a minter");
         assertEq(d.notes.count(), 0, "no fee-note series");
         assertEq(d.params.notes(), address(d.notes));
         assertEq(d.treasury.notes(), address(d.notes));
@@ -213,8 +186,6 @@ contract DeployBetaForkTest is Test {
         (bool capped, uint256 chainLine) = d.params.chainCap();
         assertTrue(capped, "chain capped at genesis");
         assertEq(chainLine, S5_TOTAL, "chain line 300k");
-        assertEq(d.params.maxLull(), 0, "no liquidation grace");
-        assertEq(d.pricer.quote("SIMD").lull, 0, "sIMD: no grace whatever the NHI");
     }
 
     /// @dev Σ debt + bad debt of every type stays within the 300k chain line. The type lines alone sum to
@@ -279,37 +250,39 @@ contract DeployBetaForkTest is Test {
         assertEq(d.treasury.governor(), safe, "treasury governor");
         assertTrue(d.params.sealed_(), "sealed");
         assertEq(d.usd.ledger(), address(d.ledger));
-        assertEq(d.usd.migrator(), address(d.migrator));
+        assertEq(d.usd.hub(), address(d.hub));
+        assertEq(d.hub.governor(), safe, "hub governor");
+        assertFalse(d.usd.isMinter(address(d.migrator)));
         assertEq(d.usd.bridgeSetter(), address(d.params));
         assertEq(d.usd.bridge(), address(0));
-        assertEq(address(d.hook.params()), address(d.params));
-        assertEq(d.hook.treasury(), address(d.treasury));
+        assertEq(d.hook.sink(), address(d.module));
 
         ParametersBase.Config memory c0 = d.params.config("ETH");
         ParametersBase.Risk memory r0 = d.params.storedRisk("ETH");
         vm.startPrank(deployer);
         vm.expectRevert(ImdUSD.AlreadySet.selector);
-        d.usd.wire(address(d.ledger), address(d.migrator), address(d.params));
+        d.usd.wire(address(d.ledger), address(d.hub), address(d.params));
         vm.expectRevert(ImdUSD.Unauthorized.selector);
         d.usd.mint(deployer, 1);
         vm.expectRevert(ParametersBase.Sealed.selector);
         d.params.addGenesisIlk("NEW", c0, r0);
-        vm.expectRevert(ParametersBase.Sealed.selector);
-        d.params.setGenesisMigratorLine(type(uint256).max);
-        vm.expectRevert(ParametersBase.Sealed.selector);
-        d.params.setGenesisKeeper(deployer);
-        assertEq(d.params.SET_MIGRATOR_LINE(), 3);
-        bytes memory openLine = abi.encode(uint8(3), uint256(1)); // SET_MIGRATOR_LINE
+        // Day 1: the Migrator's cap is its hub row; only the Safe proposes it, and kind 3 (the old line) is retired.
+        MinterHub.NewSpoke[] memory rows_ = new MinterHub.NewSpoke[](1);
+        rows_[0] = MinterHub.NewSpoke(address(d.migrator), 1, true, 0);
+        bytes memory openLine = abi.encode(d.hub.ADD_SPOKE(), rows_);
         vm.expectRevert(Governed.NotGovernor.selector);
-        d.params.propose(openLine);
+        d.hub.propose(openLine);
+        vm.stopPrank();
+        vm.prank(safe);
+        vm.expectRevert(ParametersBase.UnknownKind.selector);
+        d.params.propose(abi.encode(uint8(3), uint256(1)));
+        vm.startPrank(deployer);
         vm.expectRevert(Governed.NotGovernor.selector);
         d.treasury.propose(abi.encode(address(d.usd), deployer, uint256(1)));
         vm.expectRevert(Treasury.AlreadyWired.selector);
         d.treasury.wire(ICoverable(address(d.ledger)));
         vm.expectRevert(LedgerBase.AlreadyWired.selector);
         d.ledger.wire(deployer, deployer);
-        vm.expectRevert(PegHook.NotGovernor.selector);
-        d.hook.pullBuffer(0);
         for (uint256 i; i < d.joins.length; ++i) {
             vm.expectRevert(Join.AlreadyWired.selector);
             d.joins[i].wire(deployer);
@@ -318,55 +291,11 @@ contract DeployBetaForkTest is Test {
         assertEq(d.usd.balanceOf(deployer), 0);
     }
 
-    // ------------------------------------------------------------ seats: deployed empty, priced once the legs land
-
-    function test_seatsDeployedEmptyAndUnpriced() public view {
-        DeployTypes.Config memory c = _cfg();
-        assertEq(address(d.seatFeed.median()), address(d.feeds[c.seats.median]));
-        assertEq(address(d.seatFeed.spot()), address(d.feeds[c.seats.spot]));
-        assertEq(address(d.seatSpot.feed()), address(d.seatFeed));
-        assertEq(address(d.seatJoin.ledger()), address(d.ledger));
-        ParametersBase.Config memory pc = d.params.config("SEAT");
-        assertTrue(pc.auction && !pc.redeemable, "auction type, never redeemed");
-        assertEq(address(pc.median), address(d.seatFeed));
-        assertEq(address(pc.spot), address(d.seatSpot));
-        // Both legs are fresh leaves: empty, so the type reads 0 and is stale until the deployment relays them.
-        (uint256 v,) = d.seatFeed.latestValue();
-        assertEq(v, 0);
-        assertTrue(d.seatFeed.isStale());
-        (uint256 m,) = d.feeds[c.seats.median].latestValue();
-        assertEq(m, 0, "median leaf empty at deploy");
-        assertEq(d.seatFeed.liquidity(), 0, "no count yet");
-        // The leaves pin the production questions (the frozen request payloads).
-        assertEq(
-            SwarmFeed(address(d.feeds[c.seats.median])).expectedQuestionHash(26223897, 26274136),
-            0x9a2a1d854239023e28f96c68638808d83fc4b31c8323b1d059e2fcdb92033f85
-        );
-        assertEq(
-            SwarmFeed(address(d.feeds[c.seats.spot])).expectedQuestionHash(26223897, 26274136),
-            0xd4f124132f999070c20f5770cff09cbdad1bec6bcf7cf703375780d86ea9b72b
-        );
-    }
-
     // ------------------------------------------------------------ the modules that are OFF are not there
 
-    function test_pegLPVaultDeployedAsInFull() public view {
-        assertTrue(address(d.pegLP).code.length != 0, "PegLPVault deployed (F2)");
-        assertEq(address(d.pegLP.hook()), address(d.hook));
-        assertEq(d.pegLP.treasury(), address(d.treasury));
-        assertEq(d.pegLP.tickUpper() - d.pegLP.tickLower(), 2 * _cfg().lpVault.band);
-        assertEq(d.pegLP.totalSupply(), 0, "not seeded by the script");
-    }
-
     function test_offModulesAreNotDeployed() public view {
-        assertEq(address(d.loop), address(0), "LoopVault");
-        assertEq(address(d.dexHook), address(0), "CompoundHook");
-        assertEq(address(d.dexLens), address(0), "CompoundLens");
-        assertEq(d.curveLib, address(0));
-        assertEq(d.oracleLib, address(0));
-
         // Everything the deployer created (CREATE, nonce by nonce) is a known in-beta contract: no vault, lens or
-        // seat contract hides at a later nonce. (Non-hollow: the core alone is ~30 creates.)
+        // other contract hides at a later nonce. (Non-hollow: the core alone is ~30 creates.)
         assertGt(deployerNonce - _firstNonce(), 30, "deployer created the system");
         uint256 found;
         for (uint256 n = _firstNonce(); n < deployerNonce + 8; ++n) {
@@ -377,33 +306,9 @@ contract DeployBetaForkTest is Test {
         }
         assertEq(
             found,
-            10 + 2 + d.joins.length + _createdFeeds() + 3 + 1 + 2 + d.samplers.length + 4 + 5,
-            "every create accounted for (+ 2 modules + 3 seat contracts + PegLPVault + PositionNFT + ImdDepth + samplers + PricerOracle, 2 sleeves, Allocator + 5 peg)"
+            11 + 2 + d.joins.length + _createdFeeds() + 1 + 2 + 2,
+            "every create accounted for (core incl. the MinterHub, + 2 modules + PositionNFT + PricerOracle, the blue sleeve, the stable module and its sUSDS adapter)"
         );
-
-        // The Compound DEX hook's would-be address (same init code and mining rule as the script) is empty.
-        DeployTypes.Config memory full = MainnetConfig.get();
-        (uint160 sp,,,) =
-            StateLibrary.getSlot0(IPoolManager(full.poolManager), PoolId.wrap(full.dex.marketPoolId));
-        bytes memory init = abi.encodePacked(
-            type(CompoundHook).creationCode,
-            abi.encode(
-                IPoolManager(full.poolManager),
-                IERC4626(full.dex.vaultA),
-                IERC4626(full.dex.vaultB),
-                address(d.treasury),
-                sp
-            )
-        );
-        uint160 flags = Hooks.BEFORE_INITIALIZE_FLAG | Hooks.BEFORE_ADD_LIQUIDITY_FLAG | Hooks.BEFORE_SWAP_FLAG
-            | Hooks.BEFORE_SWAP_RETURNS_DELTA_FLAG;
-        bytes32 h = keccak256(init);
-        for (uint256 salt;; ++salt) {
-            address a = vm.computeCreate2Address(bytes32(salt), h, CREATE2_DEPLOYER);
-            if (uint160(a) & Hooks.ALL_HOOK_MASK != flags) continue;
-            assertEq(a.code.length, 0, "dex hook would-be address has code");
-            break;
-        }
     }
 
     /// @dev The deployer's first nonce of this deployment (a fresh test address: 0; a launch record: its startNonce).
@@ -419,7 +324,7 @@ contract DeployBetaForkTest is Test {
     address constant CREATE2_DEPLOYER = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
 
     function _isBetaContract(address a) internal view returns (bool) {
-        address[10] memory core = [
+        address[11] memory core = [
             address(d.usd),
             address(d.params),
             address(d.pricer),
@@ -428,48 +333,40 @@ contract DeployBetaForkTest is Test {
             address(d.redeemer),
             address(d.liquidator),
             address(d.migrator),
+            address(d.hub),
             address(d.savings),
             address(d.notes)
         ];
         for (uint256 i; i < core.length; ++i) if (a == core[i]) return true;
+        if (a == address(d.module) || a == d.module.leg(1).adapter) return true; // the stable module + its adapter
         // Audit wave 3: the delegatecall modules are deployed by the script, not inside their parents' constructors.
         if (a == address(d.params.rules()) || a == d.ledger.settlement()) return true;
         for (uint256 i; i < d.joins.length; ++i) if (a == address(d.joins[i])) return true;
         for (uint256 i; i < d.feeds.length; ++i) if (a == address(d.feeds[i])) return true;
-        for (uint256 i; i < d.samplers.length; ++i) if (a == address(d.samplers[i])) return true;
-        return a == address(d.seatJoin) || a == address(d.seatFeed) || a == address(d.seatSpot) || a == address(d.pegLP)
-            || a == address(d.ledger.nft()) || a == address(d.imdDepth) || a == address(d.backstopOracle) || a == address(d.blue)
-            || a == address(d.edge) || a == address(d.allocator) || a == address(d.pegFeed) || a == address(d.pegJoin)
-            || a == address(d.pegZap) || a == address(d.pegCollateral) || a == address(d.params.config("PEG").spot);
+        return a == address(d.ledger.nft()) || a == address(d.backstopOracle) || a == address(d.blue);
     }
 
     // ------------------------------------------------------------ the standing bid, as deployed
 
     function test_backstopDeployedAndWired() public view {
         assertEq(d.params.blueBackstop(), address(d.blue), "Parameters -> blue");
-        assertEq(d.params.edgeBackstop(), address(d.edge), "Parameters -> edge");
-        assertEq(d.params.edgePremium(), 0.2e18, "edge premium 20%");
-        assertTrue(d.backstopOracle.sealed_() && d.blue.isSealed() && d.edge.isSealed(), "sealed");
+        assertTrue(d.backstopOracle.sealed_() && d.blue.isSealed(), "sealed");
         assertEq(d.backstopOracle.params(), address(d.params), "only Parameters maps after the seal");
-        Backstop[2] memory sl = [d.blue, d.edge];
-        for (uint256 k; k < 2; ++k) {
+        Backstop[1] memory sl = [d.blue];
+        for (uint256 k; k < 1; ++k) {
             assertEq(sl[k].liquidator(), address(d.liquidator), "bids come from the real Liquidator");
             assertEq(sl[k].params(), address(d.params), "lists through Parameters");
-            assertEq(sl[k].seller(), address(d.allocator), "sells through the Allocator");
             assertEq(address(sl[k].ledger()), address(d.ledger), "the real Ledger");
         }
         DeployTypes.BackstopSpec memory b = _cfg().backstop;
         for (uint256 i; i < b.ilks.length; ++i) {
             address token = d.params.config(b.ilks[i].ilk).token;
             assertEq(d.backstopOracle.ilkOf(token), b.ilks[i].ilk, "oracle maps the token");
-            (address listed,,, bool on) = (b.ilks[i].edge ? d.edge : d.blue).ilks(b.ilks[i].ilk);
+            (address listed,, bool on) = d.blue.ilks(b.ilks[i].ilk);
             assertTrue(listed == token && on, "listed in its sleeve");
-            assertEq(d.params.edgeIlk(b.ilks[i].ilk), b.ilks[i].edge, "edge flag");
         }
-        assertTrue(d.params.edgeIlk("SIMD"), "sIMD is the edge type");
-        assertFalse(d.params.edgeIlk("ETH"), "ETH is blue");
-        assertEq(d.allocator.governor(), safe, "Allocator governor = the Safe");
-        assertEq(d.allocator.treasury(), address(d.treasury), "Allocator pays back to the Treasury");
+        (address simdListed,,) = d.blue.ilks("SIMD");
+        assertEq(simdListed, address(0), "day 1: no sleeve bids on sIMD (the edge sleeve left the core)");
     }
 
     /// @dev A covered ETH loan, on the deployed system, liquidated after a fall: the blue sleeve fills the standing bid in
@@ -530,21 +427,23 @@ contract DeployBetaForkTest is Test {
         vm.expectRevert(Migrator.OverLine.selector);
         d.migrator.toV2(1);
 
-        // The Safe proposes max(150k, 2 x v1 supply on the day); anyone applies 48h later.
-        uint256 twice = 2 * v1.totalSupply();
-        uint256 line = twice > 150_000e18 ? twice : 150_000e18;
-        bytes memory open = abi.encode(d.params.SET_MIGRATOR_LINE(), line);
+        // Day 1: the Safe proposes the Migrator's row in the minter hub (cap = the config's line, exotic); anyone applies
+        // 48h later. An instant lower by the Safe mid-flow stops new conversions and never the way back (hub P5, P6).
+        uint256 line = _cfg().migratorLine;
+        MinterHub.NewSpoke[] memory rows_ = new MinterHub.NewSpoke[](1);
+        rows_[0] = MinterHub.NewSpoke(address(d.migrator), uint128(line), true, 0);
+        bytes memory open = abi.encode(d.hub.ADD_SPOKE(), rows_);
         vm.prank(safe);
-        d.params.propose(open);
+        d.hub.propose(open);
         vm.warp(vm.getBlockTimestamp() + 48 hours - 1);
         vm.expectRevert(abi.encodeWithSelector(Governed.TooEarly.selector, vm.getBlockTimestamp() + 1));
-        d.params.applyPending();
+        d.hub.applyPending();
         vm.prank(V1_HOLDER);
         vm.expectRevert(Migrator.OverLine.selector);
         d.migrator.toV2(amount);
         vm.warp(vm.getBlockTimestamp() + 1);
-        d.params.applyPending();
-        assertEq(d.params.migratorLine(), line);
+        d.hub.applyPending();
+        assertEq(d.hub.room(address(d.migrator)), line);
 
         uint256 v1Before = v1.balanceOf(V1_HOLDER);
         vm.prank(V1_HOLDER);
@@ -552,8 +451,21 @@ contract DeployBetaForkTest is Test {
         assertEq(d.usd.balanceOf(V1_HOLDER), amount, "v2 minted 1:1");
         assertEq(v1.balanceOf(address(d.migrator)), amount, "v1 held");
         assertEq(d.migrator.outstanding(), amount);
+        assertEq(d.hub.totalUsed(), amount, "counted at the hub");
+        assertFalse(d.usd.isMinter(address(d.migrator)));
+        // The Safe lowers the row to 0 and freezes it mid-flow: no new conversion, the way back stays open.
+        vm.startPrank(safe);
+        d.hub.lowerCap(0, 0);
+        d.hub.freeze(0);
+        vm.stopPrank();
         vm.prank(V1_HOLDER);
+        vm.expectRevert(Migrator.OverLine.selector);
+        d.migrator.toV2(1);
+        vm.startPrank(V1_HOLDER);
+        d.usd.approve(address(d.migrator), amount); // the hub burns only its caller's own balance: the Migrator pulls first
         d.migrator.toV1(amount);
+        vm.stopPrank();
+        assertEq(d.hub.totalUsed(), 0);
         assertEq(v1.balanceOf(V1_HOLDER), v1Before, "and back");
         assertEq(d.usd.totalSupply(), 0);
     }
@@ -564,39 +476,13 @@ contract DeployBetaForkTest is Test {
     /// (one week of TWAP history). Day 14: first ceiling step, ETH 50k -> 100k. Parameters has ONE pending slot, so
     /// the two timelocked acts are sequential, never stacked.
     function test_safePostDeployBatch() public {
-        // 1. Buffer target (no USDC needed: the keeper fills it from its own profit).
-        bytes memory target = abi.encode(d.params.SET_BUFFER_TARGET(), S5_BUFFER_TARGET);
-        vm.prank(safe);
-        d.params.propose(target);
-        vm.warp(vm.getBlockTimestamp() + 48 hours);
-        d.params.applyPending();
-        assertEq(d.params.bufferTarget(), S5_BUFFER_TARGET, "buffer target set");
-        assertEq(IERC20(Mainnet.USDC).balanceOf(address(d.hook)), 0, "and no money moved");
-
-        // 2. Day 7: ONE proposal posts the depth, opens the sIMD line and raises the keeper cap 0 -> 50k.
-        // At the 80.1k posted 7-day low, D1 (k 0.8, Robinhood's 3k IMD line counted: E2) refuses 50k and admits 33,733.
+        // 2. Day 7: ONE proposal (a BATCH) raises another type's line. (Day 1: was the sIMD line; the sIMD type and the
+        // depth rule left the core.) It holds SET_RISK, so the ETH raise waits for it.
         vm.warp(vm.getBlockTimestamp() + 7 days);
-        // By day 7 the keeper has sampled the exit pools hourly and poked ImdDepth daily; a fork cannot age
-        // Chainlink with the warp, so the week's measured low is stood in for (test/unit/DepthMeasured.t.sol covers the
-        // measurement itself, test/fork/DepthRule.fork.t.sol reads the live pools).
-        vm.mockCall(address(d.imdDepth), abi.encodeWithSignature("depth()"), abi.encode(uint256(80_100e18)));
-        ParametersBase.Risk memory sr = d.params.storedRisk("SIMD");
-        bytes[] memory items = new bytes[](3);
-        items[0] = abi.encode(d.params.SET_DEPTH(), uint256(80_100e18));
-        sr.line = 50_000e18;
-        items[1] = abi.encode(d.params.SET_RISK(), bytes32("SIMD"), sr);
-        items[2] = abi.encode(d.params.SET_KEEPER_CAP(), S5_KEEPER_CAP_STEP);
-        bytes memory day7 = abi.encode(d.params.BATCH(), items);
-        vm.prank(safe);
-        d.params.propose(day7);
-        vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.expectRevert();
-        d.params.applyPending();
-        vm.prank(safe);
-        d.params.cancel();
-        sr.line = 33_733e18;
-        assertEq(sr.line, MainnetConfig.simdLineFor(BetaConfig.SIMD_LINE_TARGET, 80_100e18), "same as the config's math");
-        items[1] = abi.encode(d.params.SET_RISK(), bytes32("SIMD"), sr);
+        ParametersBase.Risk memory sr = d.params.storedRisk("WSTETH");
+        bytes[] memory items = new bytes[](1);
+        sr.line = 75_000e18;
+        items[0] = abi.encode(d.params.SET_RISK(), bytes32("WSTETH"), sr);
         bytes memory cap = abi.encode(d.params.BATCH(), items);
         vm.prank(safe);
         d.params.propose(cap);
@@ -609,10 +495,7 @@ contract DeployBetaForkTest is Test {
         d.params.propose(raise);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         d.params.applyPending();
-        assertEq(d.params.keeperCap(), S5_KEEPER_CAP_STEP, "keeper cap 50k");
-        assertEq(d.params.storedRisk("SIMD").line, 33_733e18, "sIMD line opened with it");
-        (bool holds,,) = d.params.depthRule();
-        assertTrue(holds);
+        assertEq(d.params.storedRisk("WSTETH").line, 75_000e18, "the batch applied");
 
         // 3. ETH ceiling x2 after two weeks of no incident.
         vm.warp(vm.getBlockTimestamp() + 5 days);
@@ -646,20 +529,18 @@ contract DeployBetaForkTest is Test {
     /// stored). `forge test --match-path test/fork/DeployBeta.t.sol --match-test test_printBetaValues -vv | grep '^BETA '`.
     function test_printBetaValues() public view {
         _p("flashCap", d.usd.flashCap());
-        _p("migratorLine", d.params.migratorLine());
-        _p("keeperCap", d.params.keeperCap());
+        _p("hub.totalCap", d.hub.totalCap());
+        _p("hub.exoticCap", d.hub.exoticCap());
+        _p("hub.exoticFloor", d.hub.exoticFloor());
+        _p("hub.reserveMultiple", d.hub.reserveMultiple());
+        _p("hub.spokeCount", d.hub.spokeCount());
         _p("savingsShare", d.params.savingsShare());
-        _p("bufferTarget", d.params.bufferTarget());
-        _p("buffer", d.hook.buffer());
         _p("noteSeries", d.notes.count());
         _p("ilkCount", d.params.ilkCount());
         _a("governor.params", d.params.governor());
         _a("governor.treasury", d.treasury.governor());
-        _a("keeperMinter", d.usd.keeper());
-        _a("module.pegLPVault", address(d.pegLP));
-        _a("module.loopVault", address(d.loop));
-        _a("module.seatJoin", address(d.seatJoin));
-        _a("module.dexHook", address(d.dexHook));
+        _a("governor.hub", d.hub.governor());
+        _a("minter.hub", d.usd.hub());
         uint256 total;
         for (uint256 i; i < d.params.ilkCount(); ++i) {
             bytes32 ilk = d.params.ilks(i);
@@ -680,7 +561,6 @@ contract DeployBetaForkTest is Test {
             _p(string.concat(k, "dust"), r.dust);
             _p(string.concat(k, "redeemFloor"), r.redeemFloor);
             _p(string.concat(k, "redeemDivisor"), r.redeemDivisor);
-            _p(string.concat(k, "redeemCap"), r.redeemCap);
             _p(string.concat(k, "redeemable"), c.redeemable ? 1 : 0);
         }
         _p("totalLines", total);

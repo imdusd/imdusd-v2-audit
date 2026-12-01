@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Modules} from "test/utils/Modules.sol";
 import {Test} from "forge-std/Test.sol";
@@ -15,7 +15,6 @@ import {Ledger, IPulse} from "src/Ledger.sol";
 import {LedgerBase} from "src/LedgerBase.sol";
 import {Redeemer} from "src/Redeemer.sol";
 import {Liquidator} from "src/Liquidator.sol";
-import {Migrator} from "src/Migrator.sol";
 import {Join} from "src/Join.sol";
 import {IFeed} from "src/interfaces/IFeed.sol";
 import {Adjust} from "src/interfaces/IPositions.sol";
@@ -59,7 +58,7 @@ contract W1PlProofPremiumLaunder is Test {
         feed = new W1PlPLFeed(2000e18);
         W1PlPLToken v1 = new W1PlPLToken();
 
-        usd = new ImdUSD(address(this), 10_000_000e18);
+        usd = new ImdUSD(address(this), 10_000_000e18, address(0));
         params = Modules.newParameters(governor, address(this));
         pricer = new Pricer(params);
         treasury = new Treasury(governor, IERC20(address(usd)), address(this));
@@ -69,8 +68,7 @@ contract W1PlProofPremiumLaunder is Test {
         Redeemer redeemer = new Redeemer(ledger);
         Liquidator liquidator = new Liquidator(ledger, pricer);
         ledger.wire(address(redeemer), address(liquidator));
-        Migrator migrator = new Migrator(IERC20(address(v1)), usd, params);
-        usd.wire(address(ledger), address(migrator), address(params));
+        usd.wire(address(ledger), address(Modules.newHub(usd, governor, address(treasury))), address(params));
         params.wire(address(ledger), address(usd));
         treasury.wire(ICoverable(address(ledger)));
 
@@ -79,12 +77,11 @@ contract W1PlProofPremiumLaunder is Test {
         params.addGenesisIlk(
             ETH,
             ParametersBase.Config({
-                token: address(weth), join: address(join), median: feed, spot: feed, nhi: IFeed(address(0)),
-                yieldRate: address(0), pegAggregator: address(0), liveSpot: IFeed(address(0)), redeemable: true, auction: false
+                token: address(weth), join: address(join), median: feed, spot: feed, yieldRate: address(0), pegAggregator: address(0), redeemable: true
             }),
             ParametersBase.Risk({
                 mat: 1.4e18, chop: 0.1e18, cut: 0.5e18, chip: 0.1e18, rateFloor: 0.01e18, yieldFee: 0, skew: 0.05e18,
-                pegFloor: 0, line: 1_000_000e18, dust: 100e18, redeemFloor: 0.005e18, redeemDivisor: 2, redeemCap: 0
+                pegFloor: 0, line: 1_000_000e18, dust: 100e18, redeemFloor: 0.005e18, redeemDivisor: 2
             })
         );
         params.seal();

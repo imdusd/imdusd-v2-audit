@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -15,7 +15,7 @@ import {Hooks} from "v4-core/src/libraries/Hooks.sol";
 import {StateLibrary} from "v4-core/src/libraries/StateLibrary.sol";
 import {System} from "./System.sol";
 import {MockERC20, MockLiveAggregator} from "./Mocks.sol";
-import {PegHook, IKeeperCap} from "../../src/peg/PegHook.sol";
+import {PegHook} from "../../src/peg/PegHook.sol";
 
 /// @dev The smallest router: one unlock per action, settling what it owes and taking what it is owed.
 contract PegRouter is IUnlockCallback {
@@ -59,7 +59,7 @@ contract PegRouter is IUnlockCallback {
 /// @dev Tries to drive the keeper from inside a PoolManager unlock (i.e. from a swap's callback context).
 contract ReentryRouter is PegRouter {
     PegHook immutable hook;
-    uint8 public mode; // 1 = provide, 2 = withdraw, 3 = sweep
+    uint8 public mode; // 3 = sweep (1 provide and 2 withdraw went with the keeper, day 1)
 
     constructor(IPoolManager pm_, PegHook hook_) PegRouter(pm_) {
         hook = hook_;
@@ -73,9 +73,10 @@ contract ReentryRouter is PegRouter {
         (bool liquidity, PoolKey memory key, bytes memory inner) = abi.decode(data, (bool, PoolKey, bytes));
         BalanceDelta d = pm.swap(key, abi.decode(inner, (SwapParams)), "");
         liquidity;
-        if (mode == 1) hook.provide();
-        else if (mode == 2) hook.withdraw();
-        else if (mode == 3) hook.sweep(key.currency0);
+        if (mode == 3) {
+            hook.sweep(key.currency0);
+            hook.sweep(key.currency1);
+        }
         _square(key.currency0, BalanceDeltaLibrary.amount0(d));
         _square(key.currency1, BalanceDeltaLibrary.amount1(d));
         return abi.encode(d);
@@ -114,17 +115,7 @@ abstract contract PegSystem is System {
     /// timelock), open the pool at $1. No liquidity: the caller adds its own.
     function _openPeg(uint256 cap) internal {
         hook = _mineHook();
-        // The keeper minter and its cap, each through the timelock.
-        bytes memory pk = abi.encode(params.SET_KEEPER(), address(hook));
-        vm.prank(governor);
-        params.propose(pk);
-        vm.warp(vm.getBlockTimestamp() + 48 hours);
-        params.applyPending();
-        bytes memory pc = abi.encode(params.SET_KEEPER_CAP(), cap);
-        vm.prank(governor);
-        params.propose(pc);
-        vm.warp(vm.getBlockTimestamp() + 48 hours);
-        params.applyPending();
+        cap; // day 1: the hook is not a minter and has no cap (the token's keeper slot is the minter hub)
 
         router = new PegRouter(pm);
         (address c0, address c1) =
@@ -135,36 +126,24 @@ abstract contract PegSystem is System {
 
     function _mineHook() internal returns (PegHook h) {
         if (address(quoteUsd) == address(0)) quoteUsd = new MockLiveAggregator(8, 1e8);
-        bytes memory args = abi.encode(
-            pm, address(usd), address(usdc), address(treasury), IKeeperCap(address(params)), address(quoteUsd), QUOTE_MAX_AGE
-        );
+        address sink = _tollSink();
+        bytes memory args = abi.encode(pm, address(usd), address(usdc), sink);
         bytes32 initHash = keccak256(abi.encodePacked(type(PegHook).creationCode, args));
         uint160 flags = Hooks.BEFORE_INITIALIZE_FLAG | Hooks.AFTER_SWAP_FLAG | Hooks.AFTER_SWAP_RETURNS_DELTA_FLAG;
         for (uint256 salt;; ++salt) {
             address a = vm.computeCreate2Address(bytes32(salt), initHash, address(this));
             if (uint160(a) & Hooks.ALL_HOOK_MASK == flags && a.code.length == 0) {
-                h = new PegHook{salt: bytes32(salt)}(
-                    pm,
-                    address(usd),
-                    address(usdc),
-                    address(treasury),
-                    IKeeperCap(address(params)),
-                    address(quoteUsd),
-                    QUOTE_MAX_AGE
-                );
+                h = new PegHook{salt: bytes32(salt)}(pm, address(usd), address(usdc), sink);
                 require(address(h) == a, "mined address");
                 return h;
             }
         }
     }
 
-    /// @dev Set the buffer target through the timelock, the way the Safe does after launch.
-    function _setBufferTarget(uint256 target) internal {
-        bytes memory pb = abi.encode(params.SET_BUFFER_TARGET(), target);
-        vm.prank(governor);
-        params.propose(pb);
-        vm.warp(vm.getBlockTimestamp() + 48 hours);
-        params.applyPending();
+    /// @dev Where the hook's toll goes: the stable module in the suites that have one (PegHook.t.sol); the Treasury stands
+    /// in for it elsewhere (the hook only needs an address).
+    function _tollSink() internal virtual returns (address) {
+        return address(treasury);
     }
 
     function _fund(address to, uint256 stableAmt, uint256 quoteAmt) internal virtual {
@@ -208,10 +187,10 @@ abstract contract PegSystem is System {
         _moveTo(ticks);
     }
 
+    /// @dev The hook neither mints nor burns nor holds a token: the supply is what was dealt (no positions in these tests).
     function _assertKeeperSolvent() internal view {
-        assertGe(usdc.balanceOf(address(hook)), hook.principal() + hook.buffer(), "keeper USDC >= outstanding at $1 + buffer");
-        // Supply equation, peg keeper term: dealt imdUSD + keeper outstanding (no positions in these tests). imdUSD the
-        // buffer bought is HELD by the Treasury, so it is part of the dealt supply: no extra term.
-        assertEq(usd.totalSupply(), baseSupply + hook.outstanding(), "supply == base + keeper outstanding");
+        assertEq(usdc.balanceOf(address(hook)), 0, "the hook holds no quote token");
+        assertEq(usd.balanceOf(address(hook)), 0, "the hook holds no imdUSD");
+        assertEq(usd.totalSupply(), baseSupply, "supply == what was dealt");
     }
 }

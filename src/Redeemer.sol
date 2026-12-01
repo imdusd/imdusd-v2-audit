@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -24,11 +24,7 @@ import {Pulse} from "./Pulse.sol";
 /// mint or burn, the lowest supply of the last 1-2 hours), not `totalSupply()`, so neither a flash mint, nor debt borrowed
 /// and repaid in the same transaction (review T1; audit wave 2), nor in the same block or consecutive blocks (audit wave
 /// 3) dilutes them.
-/// Payout is at the quote's `payout`: max(median, spot, live pool) on a type with a live leg.
-/// WINDOW CAP: a type with `redeemCap != 0` admits at most that much imdUSD per rolling window, counted
-/// in BUCKET-second buckets over WINDOW + BUCKET, so every 2h window, however aligned, sees at most the cap
-/// (the counted span is 10 min longer than 2h: conservative). An over-size request is filled up to what
-/// the window has left, and reverts only when nothing is left.
+/// Payout is at the quote's `payout`.
 /// SEQUENCER GRACE: on a chain with a Pulse (Robinhood, 4663) redemption is refused exactly when
 /// the Liquidator holds a seizure: while `Pulse.inGrace()` reads true, i.e. inside the grace after a silence longer than the
 /// gap, and in the first block back before any poke has ended that silence (a pending long gap reads as a grace). Borrowers
@@ -39,10 +35,6 @@ contract Redeemer is TransientReentrancyGuard {
     uint256 public constant FEE_CAP = 0.05e18;
     /// @notice A never-redeemed type's base rate when it goes live (`decayedBaseRate`).
     uint256 public constant LISTING_BASE = 0.005e18;
-    uint256 public constant WINDOW = 2 hours;
-    uint256 public constant BUCKET = 10 minutes;
-    /// @dev Buckets summed per check: the current one and the WINDOW / BUCKET before it.
-    uint256 private constant SPAN = WINDOW / BUCKET + 1;
     /// @dev v1's per-second decay factor (half-life ~12h).
     uint256 private constant SECOND_DECAY = 999983955055097432;
 
@@ -60,15 +52,12 @@ contract Redeemer is TransientReentrancyGuard {
     }
 
     mapping(bytes32 ilk => Rate) public rates;
-    /// @notice imdUSD redeemed against a type in each BUCKET (keyed by block.timestamp / BUCKET).
-    mapping(bytes32 ilk => mapping(uint256 bucket => uint256)) public redeemedIn;
 
     error NotRedeemable();
     error NotPriced();
     error FeeTooHigh(uint256 fee);
     error NothingRedeemed();
     error ZeroAmount();
-    error WindowFull();
     error CollateralTooLow(uint256 collateral);
     error SequencerGrace();
 
@@ -108,27 +97,11 @@ contract Redeemer is TransientReentrancyGuard {
         return Math.mulDiv(base, _pow(SECOND_DECAY, block.timestamp - since), 1e18);
     }
 
-    /// @notice imdUSD that may still be redeemed against `ilk` now (type(uint256).max when uncapped).
-    function windowLeft(bytes32 ilk) public view returns (uint256) {
-        uint256 cap = params.storedRisk(ilk).redeemCap;
-        if (cap == 0) return type(uint256).max;
-        uint256 used = redeemedInWindow(ilk);
-        return used >= cap ? 0 : cap - used;
-    }
-
-    /// @notice imdUSD redeemed against `ilk` in the counted span (the current bucket and the WINDOW before it).
-    function redeemedInWindow(bytes32 ilk) public view returns (uint256 used) {
-        uint256 b = block.timestamp / BUCKET;
-        for (uint256 i; i < SPAN && i <= b; ++i) {
-            used += redeemedIn[ilk][b - i];
-        }
-    }
-
     /// @notice Redeem up to `amount` imdUSD against `ilk`, visiting at most `maxPositions` positions.
-    /// Burns only what was actually redeemed, and never more than the type's window has left.
+    /// Burns only what was actually redeemed.
     /// `minCollateralOut`: reverts if the collateral received is less. With max-of-legs payout prices a front-runner
     /// can move the payout price up between quote and inclusion; `maxFee` alone does not bound that. It bounds the TOTAL
-    /// out, so a fill cut short by the window or by `maxPositions` counts against it: size it for what you expect to fill.
+    /// out, so a fill cut short by `maxPositions` counts against it: size it for what you expect to fill.
     function redeem(bytes32 ilk, uint256 amount, uint256 maxFee, uint256 maxPositions, uint256 minCollateralOut)
         external
         nonReentrant
@@ -140,11 +113,6 @@ contract Redeemer is TransientReentrancyGuard {
         Pricer.Quote memory q = pricer.quote(ilk);
         if (!q.priced || q.payout == 0) revert NotPriced();
         ParametersBase.Risk memory r = params.storedRisk(ilk);
-        if (r.redeemCap != 0) {
-            uint256 left = windowLeft(ilk);
-            if (left == 0) revert WindowFull();
-            if (amount > left) amount = left;
-        }
         uint256 fee = _fee(ilk, amount, r);
         if (fee > maxFee) revert FeeTooHigh(fee);
 
@@ -162,7 +130,6 @@ contract Redeemer is TransientReentrancyGuard {
         // base, `ImdUSD.feeBase()`).
         uint256 supplyBefore = ImdUSD(address(token)).feeBase();
         ledger.burnFrom(msg.sender, redeemed);
-        if (r.redeemCap != 0) redeemedIn[ilk][block.timestamp / BUCKET] += redeemed;
 
         uint256 next = decayedBaseRate(ilk) + Math.mulDiv(redeemed, 1e18, supplyBefore) / r.redeemDivisor;
         rates[ilk] = Rate(uint192(Math.min(next, FEE_CAP)), uint64(block.timestamp));

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
+
+import {LzPaths} from "../../script/LzPaths.sol";
 
 import {Test, console2} from "forge-std/Test.sol";
 import {ImdBridge, IMintableBurnable} from "../../src/bridge/ImdBridge.sol";
@@ -25,7 +27,7 @@ contract BridgeInboundDelayEndpointForkTest is Test {
     uint32 constant RH = 30416;
     uint32 constant LOCAL = 30101;
     uint256 constant FORK_BLOCK = 26_418_627;
-    uint256 constant L = 50_000e18; // per path, the launch value
+    uint256 constant L = 200_000e18; // per path per DAY: a harness limit of 2 x QUEUE_BREAKER (as 50,000 was to 25,000)
     uint256 constant ENFORCED_GAS = 250_000;
 
     address safe = makeAddr("safe");
@@ -49,7 +51,7 @@ contract BridgeInboundDelayEndpointForkTest is Test {
         tok = new ForkTok();
         bridge = new ImdBridge(ILayerZeroEndpointV2(address(EP)), IMintableBurnable(address(tok)), safe, makeAddr("treasury"));
         _launch();
-        C = bridge.DEFAULT_INSTANT_CAP();
+        C = LzPaths.INSTANT_CAP;
         big = C + 1_000e18;
     }
 
@@ -158,7 +160,7 @@ contract BridgeInboundDelayEndpointForkTest is Test {
         _verify(h);
         assertTrue(_exec(h));
         assertEq(tok.balanceOf(alice), 0);
-        vm.warp(vm.getBlockTimestamp() + bridge.DEFAULT_DELAY() - 1);
+        vm.warp(vm.getBlockTimestamp() + LzPaths.CLAIM_DELAY - 1);
         vm.expectRevert();
         _claim(1);
         vm.warp(vm.getBlockTimestamp() + 1);
@@ -177,7 +179,7 @@ contract BridgeInboundDelayEndpointForkTest is Test {
     function test_fork_pauseStopsEveryClaim() public {
         Pkt memory i = _pkt(1, alice, C, false);
         Pkt memory h = _pkt(2, alice, big, false);
-        Pkt memory f = _pkt(3, attacker, L - C - big, true);
+        Pkt memory f = _pkt(3, attacker, LzPaths.QUEUE_BREAKER - big, true); // exactly B queued with h: the breaker stays open
         _verify(i);
         _verify(h);
         _verify(f);
@@ -188,7 +190,7 @@ contract BridgeInboundDelayEndpointForkTest is Test {
         assertFalse(tripped);
         vm.prank(safe);
         bridge.pause(RH);
-        vm.warp(vm.getBlockTimestamp() + bridge.DEFAULT_DELAY());
+        vm.warp(vm.getBlockTimestamp() + LzPaths.CLAIM_DELAY);
         vm.expectRevert(abi.encodeWithSelector(ImdBridge.PathPaused.selector, RH));
         _claim(3);
         vm.prank(safe);
@@ -203,12 +205,13 @@ contract BridgeInboundDelayEndpointForkTest is Test {
     /// The queue breaker: an honest and a forged large transfer queue past QUEUE_BREAKER, so the path
     /// trips in the forger's own lzReceive; with nobody acting, no claim runs, even 30 days on. The Safe cancels the
     /// forgery; RESET_BREAKER (48h, not earlier) releases the trip and the honest claim runs; the forgery stays dead.
-    /// QUEUE_BREAKER (50,000) equals the inbound limit L, so the forgery comes as two messages 12 h apart
-    /// (half the limit refilled, the same breaker window).
+    /// The forgery comes as two messages 12 h apart, inside the same breaker window (written when QUEUE_BREAKER equalled the
+    /// inbound limit L, 50,000; the harness's L is 2 x QUEUE_BREAKER since 2026-11-30). The honest transfer is `big` (above
+    /// the instant cap: queued).
     function test_fork_trippedPathStopsClaimsUntilTimelockedReset() public {
-        uint256 rest = bridge.DEFAULT_QUEUE_BREAKER() - 6_000e18 + 1e18; // with h, one unit past the breaker
+        uint256 rest = LzPaths.QUEUE_BREAKER - big + 1e18; // with h, one unit past the breaker
         uint256 first = rest / 2 / 1e18 * 1e18;
-        Pkt memory h = _pkt(1, alice, 6_000e18, false);
+        Pkt memory h = _pkt(1, alice, big, false);
         Pkt memory f1 = _pkt(2, attacker, first, true);
         Pkt memory f = _pkt(3, attacker, rest - first, true);
         _verify(h);
@@ -252,7 +255,7 @@ contract BridgeInboundDelayEndpointForkTest is Test {
         vm.warp(vm.getBlockTimestamp() + 1);
         bridge.applyPending();
         _claim(1);
-        assertEq(tok.balanceOf(alice), 6_000e18);
+        assertEq(tok.balanceOf(alice), big);
         vm.expectRevert();
         _claim(2);
         vm.expectRevert();

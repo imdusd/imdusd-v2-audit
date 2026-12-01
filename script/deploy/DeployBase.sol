@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Script} from "forge-std/Script.sol";
 import {ImdUSD} from "../../src/ImdUSD.sol";
@@ -12,52 +12,54 @@ import {Pulse} from "../../src/Pulse.sol";
 import {Redeemer} from "../../src/Redeemer.sol";
 import {Liquidator} from "../../src/Liquidator.sol";
 import {Migrator} from "../../src/Migrator.sol";
+import {MinterHub} from "../../src/hub/MinterHub.sol";
 import {Join} from "../../src/Join.sol";
 import {SavingsVault} from "../../src/SavingsVault.sol";
 import {IFeed} from "../../src/interfaces/IFeed.sol";
 import {RateFeed} from "../../src/feeds/RateFeed.sol";
 import {ChainlinkFeed} from "../../src/feeds/ChainlinkFeed.sol";
 import {ProductFeed} from "../../src/feeds/ProductFeed.sol";
-import {LivePoolPrice} from "../../src/feeds/LivePoolPrice.sol";
-import {ProvenPoolPrice} from "../../src/feeds/ProvenPoolPrice.sol";
-import {ImdDepth} from "../../src/feeds/ImdDepth.sol";
-import {DepthSampler} from "../../src/feeds/DepthSampler.sol";
 import {Backstop} from "../../src/backstop/Backstop.sol";
 import {PricerOracle} from "../../src/backstop/PricerOracle.sol";
-import {Allocator} from "../../src/peg/Allocator.sol";
 import {PoolId} from "v4-core/src/types/PoolId.sol";
 import {PoolKey} from "v4-core/src/types/PoolKey.sol";
 import {Hooks} from "v4-core/src/libraries/Hooks.sol";
 import {PegHook} from "../../src/peg/PegHook.sol";
+import {StableModule} from "../../src/peg/StableModule.sol";
 import {FeeNotes} from "../../src/peg/FeeNotes.sol";
-import {PegLPVault} from "../../src/earn/PegLPVault.sol";
-import {LoopVault} from "../../src/earn/LoopVault.sol";
-import {SeatJoin} from "../../src/seats/SeatJoin.sol";
-import {SwarmFeed} from "../../src/feeds/SwarmFeed.sol";
-import {FeedTraits} from "../../src/feeds/FeedTraits.sol";
-import {SwarmQuestions} from "../../src/feeds/SwarmFeeds.sol";
-import {SeatFeed, SeatSpotLeg} from "../../src/feeds/SeatFeed.sol";
-import {CompoundHook} from "../../src/dex/CompoundHook.sol";
-import {CompoundLens} from "../../src/dex/CompoundLens.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
+import {MarketCalendar2} from "../../src/stocks/MarketCalendar2.sol";
+import {StockOracle} from "../../src/stocks/StockOracle.sol";
+import {MorphoLender} from "../../src/morpho/MorphoLender.sol";
+import {StockMarketSeeder} from "../../src/morpho/StockMarketSeeder.sol";
+import {StockLiquidator} from "../../src/morpho/StockLiquidator.sol";
+import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
 import {DeployTypes} from "../DeployConfig.sol";
-import {PegShareFeed} from "../../src/earn/PegShareFeed.sol";
-import {PegCollateral} from "../../src/earn/PegCollateral.sol";
-import {PegPositionZap} from "../../src/earn/PegPositionZap.sol";
-import {MarketCalendar} from "../../src/feeds/MarketCalendar.sol";
-import {MarketHoursFeed} from "../../src/feeds/MarketHoursFeed.sol";
-import {StockVault} from "../../src/stocks/StockVault.sol";
-import {StockJoin} from "../../src/stocks/StockJoin.sol";
 
 /// @notice What every deploy stage shares: the `Deployed` record, the per-transaction gas log and the CREATE2 mining.
-/// It names contract TYPES only and holds no creation code, so a stage that inherits it embeds (and, for the DEX,
-/// links) nothing it does not deploy itself. script/Deploy.s.sol is every stage in order (one run); the launch scripts
-/// (not included in this snapshot) are one stage each.
+/// It names contract TYPES only and holds no creation code, so a stage that inherits it embeds nothing it does not deploy.
 ///
-/// Every stage function can be re-run: a contract already in `d` with code and the checked wiring is kept, one with no
-/// code is deployed, and one with code but other wiring stops the run (`Mismatch`) for a person to decide. Each step
-/// checks the fields it names, not every property of the contract. A fresh `Deployed` (all zero) therefore runs every
-/// step exactly as the single-run deploy always did.
+/// PREFIX-OR-ABANDON: every stage is a PURE PLAN. A stage always deploys every piece it names, in order, from
+/// the deployer's next nonce; it never reads a record and never adopts an existing contract. So the whole launch is a
+/// function of (config, deployer, start nonce) and every address is createAddress(deployer, startNonce + k). Resuming is
+/// not done here: deploy/mainnet/launch.sh sends the plan's transactions one by one and continues only from an exact
+/// prefix (script/launch/Prefix.s.sol), or stops for good. The one CREATE2 piece (the toll hook) is the exception that
+/// a stranger may place first: its init code fixes its address and code, so a present, identical hook is the plan's own.
+interface IMulticall3 {
+    struct Call3 {
+        address target;
+        bool allowFailure;
+        bytes callData;
+    }
+
+    struct Result {
+        bool success;
+        bytes returnData;
+    }
+
+    function aggregate3(Call3[] calldata calls) external payable returns (Result[] memory);
+}
+
 abstract contract DeployBase is Script {
     struct Deployed {
         ImdUSD usd;
@@ -67,6 +69,7 @@ abstract contract DeployBase is Script {
         Ledger ledger;
         Redeemer redeemer;
         Liquidator liquidator;
+        MinterHub hub;
         Migrator migrator;
         SavingsVault savings;
         FeeNotes notes;
@@ -75,38 +78,22 @@ abstract contract DeployBase is Script {
         IFeed[] feeds;
         Join[] joins;
         // optional modules (zero when switched off)
-        PegLPVault pegLP;
-        LoopVault loop;
-        SeatJoin seatJoin;
-        SeatFeed seatFeed;
-        SeatSpotLeg seatSpot;
-        CompoundHook dexHook;
-        CompoundLens dexLens;
-        PoolKey dexKey;
-        address curveLib;
-        address oracleLib;
         // chain-specific: zero on mainnet
         Pulse pulse;
         ImdBridge bridge;
-        // stock tokens: Robinhood only, one entry per StocksSpec.types
-        MarketCalendar calendar;
-        StockVault[] stockVaults;
-        StockJoin[] stockJoins;
-        MarketHoursFeed[] stockFeeds; // the session-gated Chainlink leg
-        RateFeed[] stockPrices; // the type's price: vault share rate x stockFeeds[i]
-        // The measured IMD depth (mainnet; zero/empty elsewhere)
-        ImdDepth imdDepth;
-        DepthSampler[] samplers;
         // The standing bid (zero when the config has no backstop)
         PricerOracle backstopOracle;
         Backstop blue;
-        Backstop edge;
-        Allocator allocator;
-        // Peg positions (zero when off)
-        PegShareFeed pegFeed;
-        Join pegJoin;
-        PegPositionZap pegZap;
-        PegCollateral pegCollateral;
+        // the stable module (zero when the config has no launch legs)
+        StableModule module;
+        // fixed loans, stage 6 on Ethereum (zero elsewhere)
+        FixedLoans fixedLoans;
+        // the Morpho lender, stage 6 on 4663 (zero / empty elsewhere)
+        MarketCalendar2 calendar;
+        StockOracle[] stockOracles;
+        MorphoLender lender;
+        StockMarketSeeder seeder;
+        StockLiquidator stockLiquidator;
     }
 
     /// @notice One broadcast transaction's gas, estimated from inside the simulation: the gas the call or create used
@@ -119,9 +106,12 @@ abstract contract DeployBase is Script {
 
     GasRow[] internal _gasLog;
 
+    /// @dev Who creates the contracts of this run (set by stage 1). The stable module's adapters are deployed for the
+    /// module's address before the module exists, so that address is computed from this account's nonce.
+    address internal _creator;
+
     /// @notice The CREATE2 salts the mining found (recorded so a verifier can re-derive each hook's address).
     bytes32 internal _pegHookSalt;
-    bytes32 internal _dexHookSalt;
 
     function gasLog() external view returns (GasRow[] memory) {
         return _gasLog;
@@ -134,131 +124,21 @@ abstract contract DeployBase is Script {
     function _rec(string memory label, uint256 g0, uint256 dataLen) internal {
         uint256 used = g0 - gasleft();
         _gasLog.push(GasRow(label, used + 21_000 + 16 * dataLen));
+        _afterTx();
     }
+
+    /// @dev A no-op in every deploy (a test hook: the launch-prefix fork test moves the clock between transactions).
+    function _afterTx() internal virtual {}
 
     uint256 internal constant CALL_DATA = 400; // calldata bound for a plain call (wire, register, initialize)
 
-    error ModuleNeeds(string module, string what);
     error WrongChain(uint256 expected, uint256 actual);
-    /// @notice A deploy on chain 4663 whose governor has no code (zero until the 4663 Safe exists).
+    /// @notice A deploy on a real chain whose governor has no code (on an L2: until the Safe is created there, SafeEverywhere).
     error NoSafe(uint256 chainId, address governor);
-    error LibraryMissing(address lib);
-    error BadDexPrice(uint160 sqrtPriceX96);
+    /// @notice A real chain's config whose endpoint is not that chain's EndpointV2 (LzChains) or does not answer its eid.
+    error BadEndpoint(uint256 chainId, address endpoint);
     error HookNotDeployed();
     error BadNode(uint256 index);
-    /// @notice An EXISTING feed that does not prove a capped stale allowance.
-    error UncappedExistingFeed(uint256 index, address feed);
-    /// @notice A recorded contract has code but is not wired the way this deployment needs: a person decides.
-    error Mismatch(string what);
-
-    /// @notice True when `a` has code: the only proof a recorded contract exists (a failed broadcast still records it).
-    function _has(address a) internal view returns (bool) {
-        return a.code.length != 0;
-    }
-
-    /// @dev Used as `_has(a) && _ok(<a is wired right>, "name")`: the `&&` skips the wiring reads when `a` has no code
-    /// (they would revert), and a recorded contract with code but the wrong wiring stops the run.
-    function _ok(bool wiredRight, string memory what) internal pure returns (bool) {
-        if (!wiredRight) revert Mismatch(what);
-        return true;
-    }
-
-    /// @notice True when the contract at `f` is node `n` over the feeds already built (same checks as Deploy.t.sol's
-    /// test_everyFeedMatchesItsNode).
-    function _feedIs(DeployTypes.FeedNode memory n, address f, IFeed[] memory built) internal view returns (bool) {
-        if (n.kind == DeployTypes.CHAINLINK) {
-            return ChainlinkFeed(f).aggregator() == n.source && ChainlinkFeed(f).tokenDecimals() == n.decimals
-                && ChainlinkFeed(f).maxAge() == n.maxAge;
-        }
-        if (n.kind == DeployTypes.PRODUCT) {
-            return address(ProductFeed(f).a()) == address(built[n.a]) && address(ProductFeed(f).b()) == address(built[n.b]);
-        }
-        if (n.kind == DeployTypes.RATE) {
-            return RateFeed(f).rateSource() == n.source && RateFeed(f).selector() == n.selector
-                && RateFeed(f).passOneE18() == n.passOneE18 && address(RateFeed(f).underlying()) == address(built[n.a])
-                && RateFeed(f).maxGrowthPerSecond() == n.cap;
-        }
-        if (n.kind == DeployTypes.LIVE_POOL) {
-            // A ProvenPoolPrice answers the same three getters for the same pool (audit wave 3, low): a LivePoolPrice is the
-            // one that never ages (maxAge = 2^64 - 1, its pure constant) and has no `provenBlock()`.
-            (bool proven,) = f.staticcall(abi.encodeWithSignature("provenBlock()"));
-            return !proven && LivePoolPrice(f).maxAge() == type(uint64).max && address(LivePoolPrice(f).manager()) == n.source
-                && PoolId.unwrap(LivePoolPrice(f).poolId()) == n.poolId && LivePoolPrice(f).baseIsToken0() == n.passOneE18;
-        }
-        if (n.kind == DeployTypes.PROVEN_POOL) {
-            return ProvenPoolPrice(f).manager() == n.source && PoolId.unwrap(ProvenPoolPrice(f).poolId()) == n.poolId
-                && ProvenPoolPrice(f).baseIsToken0() == n.passOneE18 && ProvenPoolPrice(f).maxAge() == n.maxAge
-                && FeedTraits.proven(IFeed(f)); // price design C: the trait the Pricer's twin rule reads
-        }
-        // Every swarm leaf: its lifetime and cap, its question and its signer (a resume used to adopt on code alone).
-        bytes memory q = _swarmQuestion(n.kind);
-        if (q.length == 0) return false;
-        return SwarmFeed(f).maxAge() == n.maxAge && SwarmFeed(f).maxDeviationBps() == n.cap
-            && SwarmFeed(f).attester() == SwarmQuestions.ATTESTER && SwarmFeed(f).relayer() == address(0)
-            && SwarmFeed(f).MAX_ALLOWANCE_BPS() <= STALE_ALLOWANCE_CEILING && _clampLeaf(f)
-            && SwarmFeed(f).expectedQuestionHash(1, 2) == keccak256(abi.encodePacked(q, "1", ',"toBlock":', "2", "}}"));
-    }
-
-    /// @dev Price design C: a leaf built with the clamp rule answers `followOf`; a leaf built before it (the epoch rejection
-    /// rule and its way back) does not, so a resume never adopts one.
-    function _clampLeaf(address f) internal view returns (bool) {
-        (bool ok, bytes memory ret) = f.staticcall(abi.encodeWithSignature("followOf(uint256)", uint256(1)));
-        return ok && ret.length == 32;
-    }
-
-    /// @notice True when node `i` is a proven pool price or priced through one with no attester in its path (the Pricer's
-    /// twin trait, design C). The deployed feed must report the same through `FeedTraits.proven` (LaunchBase._checkFeeds).
-    /// Mirrors ProductFeed.proven() (audit wave 4, C5): a product is proven only when one input is and the other is
-    /// attester-free (proven, or a feed that answers no `converged()`: Chainlink, a live pool). An EXISTING node is read as
-    /// not free (unknown here), so a product over one fails the launch check rather than passing on the contract's word.
-    function _provenAtDeploy(DeployTypes.FeedNode[] memory nodes, uint256 i) internal pure returns (bool) {
-        DeployTypes.FeedNode memory n = nodes[i];
-        if (n.kind == DeployTypes.PROVEN_POOL) return true;
-        if (n.kind == DeployTypes.PRODUCT) {
-            return (_provenAtDeploy(nodes, n.a) && _attesterFreeAtDeploy(nodes, n.b))
-                || (_provenAtDeploy(nodes, n.b) && _attesterFreeAtDeploy(nodes, n.a));
-        }
-        // A RATE node's rate source is an address outside the graph (a vault); RateFeed.proven() also needs it attester-free
-        // (audit wave 5, low). The launch check compares this with the contract's own trait, so a rate source with an attester
-        // in it (a swarm leaf) reads proven here and not on chain, and the launch refuses the graph.
-        if (n.kind == DeployTypes.RATE) return _provenAtDeploy(nodes, n.a);
-        return false;
-    }
-
-    /// @dev FeedTraits.attesterFree at deploy: proven, or a node kind whose contract answers no `converged()`.
-    function _attesterFreeAtDeploy(DeployTypes.FeedNode[] memory nodes, uint256 i) internal pure returns (bool) {
-        uint8 k = nodes[i].kind;
-        return k == DeployTypes.CHAINLINK || k == DeployTypes.LIVE_POOL || _provenAtDeploy(nodes, i);
-    }
-
-    function _swarmQuestion(uint8 kind) internal pure returns (bytes memory) {
-        if (kind == DeployTypes.SWARM_PRICE) return SwarmQuestions.PRICE;
-        if (kind == DeployTypes.SWARM_SPOT) return SwarmQuestions.SPOT;
-        if (kind == DeployTypes.SWARM_NHI) return SwarmQuestions.NHI;
-        if (kind == DeployTypes.SWARM_SEAT_MEDIAN) return SwarmQuestions.SEAT_MEDIAN;
-        if (kind == DeployTypes.SWARM_SEAT_SPOT) return SwarmQuestions.SEAT_SPOT;
-        return "";
-    }
-
-    /// @notice v2's stale allowance ceiling (src/feeds/SwarmFeed.sol). A feed read as-is must prove it is under
-    /// it. v1's feeds answer 1,000,000 (100x); v1's SharePriceFeed and anything else with no such getter cannot prove it.
-    uint256 internal constant STALE_ALLOWANCE_CEILING = 20_000;
-
-    function _allowanceCapped(address feed) internal view returns (bool) {
-        (bool ok, bytes memory ret) = feed.staticcall(abi.encodeWithSignature("MAX_ALLOWANCE_BPS()"));
-        return ok && ret.length == 32 && abi.decode(ret, (uint256)) <= STALE_ALLOWANCE_CEILING;
-    }
-
-    /// @notice True when node `i` is a swarm leaf or priced through one: it reads 0 until the first relay.
-    function _emptyAtDeploy(DeployTypes.FeedNode[] memory nodes, uint256 i) internal pure returns (bool) {
-        DeployTypes.FeedNode memory n = nodes[i];
-        if (_swarmQuestion(n.kind).length != 0) return true;
-        if (n.kind == DeployTypes.PROVEN_POOL) return true; // empty until the keeper's first prove (audit wave 2)
-        if (n.kind == DeployTypes.PRODUCT) return _emptyAtDeploy(nodes, n.a) || _emptyAtDeploy(nodes, n.b);
-        if (n.kind == DeployTypes.RATE) return _emptyAtDeploy(nodes, n.a);
-        return false;
-    }
-
     function _ilkConfig(DeployTypes.IlkSpec memory s, address join, IFeed[] memory feeds)
         internal
         pure
@@ -269,12 +149,9 @@ abstract contract DeployBase is Script {
             join: join,
             median: feeds[s.median],
             spot: feeds[s.spot],
-            nhi: s.nhi == DeployTypes.NONE ? IFeed(address(0)) : feeds[s.nhi],
             yieldRate: s.yieldRate == DeployTypes.NONE ? address(0) : address(feeds[s.yieldRate]),
             pegAggregator: s.pegAggregator,
-            liveSpot: s.liveSpot == DeployTypes.NONE ? IFeed(address(0)) : feeds[s.liveSpot],
-            redeemable: s.redeemable,
-            auction: false
+            redeemable: s.redeemable
         });
     }
 
@@ -290,8 +167,12 @@ abstract contract DeployBase is Script {
         revert NeedsDeployChain();
     }
 
-    function _deployStocks(DeployTypes.Config memory, Deployed memory, address) internal virtual {
-        revert NeedsDeployChain();
+    /// @notice Stage 7: the ImdBridge. NOT a minter (SET_BRIDGE is the Safe's file B1) and NO path (file B2, created paused).
+    function _stageBridge(DeployTypes.Config memory cfg, Deployed memory d) internal {
+        if (!cfg.bridge.enabled) return;
+        uint256 g = gasleft();
+        d.bridge = _newBridge(cfg.bridge.endpoint, address(d.usd), cfg.governor, address(d.treasury));
+        _rec("ImdBridge", g, type(ImdBridge).creationCode.length + 160);
     }
 
     // ---- CREATE2 through the deterministic deployer (both v4 hooks)
@@ -299,8 +180,23 @@ abstract contract DeployBase is Script {
     /// @dev Foundry's deterministic CREATE2 deployer (present on mainnet and on every fork).
     address internal constant CREATE2_DEPLOYER = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
 
-    /// @dev Mine a salt whose CREATE2 address carries exactly `flags` as its permission bits and has no code, then
-    /// deploy through the deterministic deployer (so the address is the same whoever broadcasts).
+    /// @dev Multicall3 (the same address on Ethereum, Base and 4663; checked on each chain, R5 table).
+    address internal constant MULTICALL3 = 0xcA11bde05977b3631167028862bE2a173976CA11;
+
+    /// @dev A plan call that a stranger may have made first WITH THE SAME EFFECT (the toll hook's CREATE2 from its
+    /// public init code; the pool's initialize, whose price the hook pins): sent through Multicall3 with allowFailure, so it
+    /// mines with status 1 whether the inner call succeeds or finds the effect already there; the caller then checks the
+    /// effect itself. The plan stays the same transaction list whatever a stranger did (and before or after the plan block).
+    function _callAllowingDone(address target, bytes memory data) internal {
+        IMulticall3.Call3[] memory c = new IMulticall3.Call3[](1);
+        c[0] = IMulticall3.Call3(target, true, data);
+        IMulticall3(MULTICALL3).aggregate3(c);
+    }
+
+    /// @dev Mine the FIRST salt whose CREATE2 address carries exactly `flags` as its permission bits (a pure function of the
+    /// init code), then deploy through the deterministic deployer (the address is the same whoever broadcasts), the call
+    /// wrapped by _callAllowingDone: if that address already has code it is the same init code at the same salt, so the
+    /// same contract (L1's one adoption), and the wrapped call mines as a no-op. Always one planned transaction.
     function _create2Mined(bytes memory init, uint160 flags, string memory label)
         internal
         returns (address a, bytes32 salt_)
@@ -308,11 +204,11 @@ abstract contract DeployBase is Script {
         bytes32 initHash = keccak256(init);
         for (uint256 salt;; ++salt) {
             a = _create2Address(bytes32(salt), initHash);
-            if (uint160(a) & Hooks.ALL_HOOK_MASK != flags || a.code.length != 0) continue;
+            if (uint160(a) & Hooks.ALL_HOOK_MASK != flags) continue;
             uint256 g = gasleft();
-            (bool ok,) = CREATE2_DEPLOYER.call(abi.encodePacked(bytes32(salt), init));
-            _rec(label, g, init.length + 32);
-            if (!ok || a.code.length == 0) revert HookNotDeployed();
+            _callAllowingDone(CREATE2_DEPLOYER, abi.encodePacked(bytes32(salt), init));
+            _rec(label, g, init.length + 32 + 200);
+            if (a.code.length == 0) revert HookNotDeployed();
             return (a, bytes32(salt));
         }
     }

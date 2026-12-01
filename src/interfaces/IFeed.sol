@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 /// @notice A numeric feed in v1's convention (`ISwarmFeed`, byte-identical), so v2 reads v1's live feeds as-is.
 /// @dev Every PRICE in v2 is "USD per 1e18 raw units of the token, 1e18-scaled". That makes collateral

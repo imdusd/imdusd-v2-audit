@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {W5Bridge} from "../utils/W5Bridge.sol";
 
@@ -9,12 +9,12 @@ import {W5Bridge} from "../utils/W5Bridge.sol";
 /// allowance: instant Received, no Queued. The response is procedural, the VOID SWEEP: before any reopening the Safe voids
 /// every forged payload the endpoint stores for the path. A forgery the Safe only HELD now always queues when it runs
 /// (a review before wave 5b), so a hold is a delay, not a void: the claim it becomes must be cancelled within D.
-/// BOUND (launch C 5,000, D 12 h):
+/// BOUND (launch C 10,000, D 12 h):
 ///   Safe acts within D (pause, or C 0 + a cutoff at or before the first forged Queued) AND sweeps before reopening:
-///     forged mints <= C x (1 + D / 1 day) = 7,500, across any number of reopenings;
+///     forged mints <= C x (1 + D / 1 day) = 15,000, across any number of reopenings;
 ///   without the sweep: + at most C x (1 + D'/ 1 day) per reopening, D' = the Safe's time to answer the first forged
 ///     Received after it (the allowance restarts empty and holds at most C at any moment);
-///   no human action at all: 4C + B in any 72 h (70,000), as before.
+///   no human action at all: 4C + B in any 72 h (140,000 at launch).
 contract AuditW5BridgeIncidentBoundTest is W5Bridge {
     uint256[] stock;
 
@@ -24,12 +24,12 @@ contract AuditW5BridgeIncidentBoundTest is W5Bridge {
         _warp(1 days);
     }
 
-    /// The incident: forged 5,000 runs at once, the Safe pauses within D; a stockpile is verified meanwhile; DVN fix; UNPAUSE.
+    /// The incident: forged C runs at once, the Safe pauses within D; a stockpile is verified meanwhile; DVN fix; UNPAUSE.
     function _incident(uint256 pieces, bool sweep) internal {
-        (, bool ok) = _forgeRun(5_000e18); // instant: the first forged Received
+        (, bool ok) = _forgeRun(C); // instant: the first forged Received
         assertTrue(ok);
         _warp(D);
-        (, ok) = _forgeRun(2_500e18); // within D, still instant (the allowance refilled C x D / 1 day)
+        (, ok) = _forgeRun(C * D / 1 days); // within D, still instant (the allowance refilled C x D / 1 day)
         assertTrue(ok);
         vm.prank(safe);
         rh.pause(HOME);
@@ -74,14 +74,14 @@ contract AuditW5BridgeIncidentBoundTest is W5Bridge {
         _drain();
         uint256 after_ = rhTok.balanceOf(attacker) - before;
         assertGt(after_, 0, "the residual is real");
-        // the reviewer's arithmetic: without the sweep the incident total passes the 7,500 bound (here the whole 20,000)
-        assertGt(rhTok.balanceOf(attacker), C + C * D / 1 days, "P3's 7,500 needs the sweep");
+        // the reviewer's arithmetic: without the sweep the incident total passes the C x (1 + D / 1 day) bound
+        assertGt(rhTok.balanceOf(attacker), C + C * D / 1 days, "P3's C x (1 + D / 1 day) needs the sweep");
         assertLe(after_, C * (vm.getBlockTimestamp() - t0) / 1 days, "faster than C per day after the reopening");
     }
 
     /// A forgery the Safe only held runs at the hold's end as a claim; cancelled within D it never mints.
     function test_heldForgeryQueuesAtExpiry() public {
-        uint256 f = _forge(4_000e18);
+        uint256 f = _forge(16_000e18);
         (uint64 n,) = _origin(f);
         vm.prank(safe);
         rh.hold(HOME, n);

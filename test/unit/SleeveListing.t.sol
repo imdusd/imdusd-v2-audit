@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
@@ -20,7 +20,7 @@ contract SleeveListingTest is System {
     bytes32 constant ETH = "ETH";
     bytes32 constant WBTC = "WBTC"; // registered at genesis, NOT covered at genesis
     bytes32 constant SIMD = "SIMD";
-    bytes32 constant LATE = "LATE"; // an edge-kind type, covered later
+    bytes32 constant LATE = "LATE"; // a type covered later
 
     MockERC20 weth;
     MockERC20 wbtc;
@@ -28,7 +28,6 @@ contract SleeveListingTest is System {
     MockERC20 late;
     PricerOracle oracle;
     Backstop blue;
-    Backstop edge;
 
     function setUp() public {
         vm.warp(1_800_000_000);
@@ -38,32 +37,28 @@ contract SleeveListingTest is System {
         late = new MockERC20("LATE", 18);
         _deploySystem(IERC20(address(new MockERC20("imdUSDv1", 18))));
         MockFeed f = new MockFeed(2000e18);
-        _addIlk(ETH, address(weth), f, f, IFeed(address(0)), address(0), address(0), true, _risk(1.4e18, 1_000_000e18));
-        _addIlk(WBTC, address(wbtc), f, f, IFeed(address(0)), address(0), address(0), true, _risk(1.5e18, 1_000_000e18));
+        _addIlk(ETH, address(weth), f, f, address(0), address(0), true, _risk(1.4e18, 1_000_000e18));
+        _addIlk(WBTC, address(wbtc), f, f, address(0), address(0), true, _risk(1.5e18, 1_000_000e18));
         ParametersBase.Risk memory ir = _risk(1.7e18, 1_000_000e18);
         ir.chop = 0.2e18;
-        _addIlk(SIMD, address(simd), f, f, IFeed(address(0)), address(0), address(0), true, ir);
-        _addIlk(LATE, address(late), f, f, IFeed(address(0)), address(0), address(0), true, ir);
+        _addIlk(SIMD, address(simd), f, f, address(0), address(0), true, ir);
+        _addIlk(LATE, address(late), f, f, address(0), address(0), true, ir);
 
         oracle = new PricerOracle(pricer, address(params));
         oracle.setIlk(address(weth), ETH);
         oracle.setIlk(address(simd), SIMD);
         oracle.seal();
-        blue = new Backstop(IERC20(address(usd)), ILedgerCover(address(ledger)), IBackstopOracle(address(oracle)), false, "blue", "bB");
-        edge = new Backstop(IERC20(address(usd)), ILedgerCover(address(ledger)), IBackstopOracle(address(oracle)), true, "edge", "bE");
-        blue.wire(address(liquidator), address(params), address(0));
-        edge.wire(address(liquidator), address(params), address(0));
-        blue.addIlk(ETH, address(weth), 0, 1e30, 0);
-        edge.addIlk(SIMD, address(simd), 20_000e18, 1e30, 0);
+        blue = new Backstop(IERC20(address(usd)), ILedgerCover(address(ledger)), IBackstopOracle(address(oracle)), "blue", "bB");
+        blue.wire(address(liquidator), address(params));
+        blue.addIlk(ETH, address(weth));
+        blue.addIlk(SIMD, address(simd));
         blue.seal();
-        edge.seal();
-        params.setGenesisBackstops(address(blue), address(edge), 0.2e18);
-        params.setGenesisEdgeIlk(SIMD);
+        params.setGenesisBackstops(address(blue));
         params.seal();
     }
 
-    function _list(bytes32 ilk, bool isEdge, uint128 genesisLine) internal {
-        bytes memory p = abi.encode(params.ADD_SLEEVE_ILK(), ilk, isEdge, genesisLine, uint128(2e8), uint128(uint256(2e8) / 1 days));
+    function _list(bytes32 ilk) internal {
+        bytes memory p = abi.encode(params.ADD_SLEEVE_ILK(), ilk);
         vm.prank(governor);
         params.propose(p);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
@@ -85,35 +80,24 @@ contract SleeveListingTest is System {
     }
 
     function test_addSleeveIlkCoversALaterType() public {
-        (address listed,,,) = blue.ilks(WBTC);
+        (address listed,,) = blue.ilks(WBTC);
         assertEq(listed, address(0), "not covered at genesis");
-        _list(WBTC, false, 0);
-        (address t,, uint128 gl, bool on) = blue.ilks(WBTC);
+        _list(WBTC);
+        (address t,, bool on) = blue.ilks(WBTC);
         assertTrue(t == address(wbtc) && on, "listed in blue");
-        assertEq(gl, 0, "blue has no bootstrap");
         assertEq(oracle.ilkOf(address(wbtc)), WBTC, "oracle maps the token");
-        assertFalse(params.edgeIlk(WBTC), "blue type is not edge");
         assertGt(blue.bidRoom(WBTC) + 1, 0);
-    }
-
-    function test_addSleeveIlkEdgeFlagsTheType() public {
-        _list(LATE, true, 5_000e18);
-        (address t,, uint128 gl, bool on) = edge.ilks(LATE);
-        assertTrue(t == address(late) && on);
-        assertEq(gl, 5_000e18, "bootstrap allowance");
-        assertTrue(params.edgeIlk(LATE), "edge type: first loss, premium, summed capacity");
-        assertEq(params.edgeIlkCount(), 2);
     }
 
     function test_addSleeveIlkValidation() public {
         uint8 k = params.ADD_SLEEVE_ILK(); // read first: an expectRevert must hit propose itself
         vm.startPrank(governor);
         vm.expectRevert(ParametersBase.UnknownIlk.selector);
-        params.propose(abi.encode(k, bytes32("NOPE"), false, uint128(0), uint128(1), uint128(0)));
+        params.propose(abi.encode(k, bytes32("NOPE")));
         vm.expectRevert(ParametersBase.BadConfig.selector); // ETH is already in blue
-        params.propose(abi.encode(k, ETH, false, uint128(0), uint128(1), uint128(0)));
-        vm.expectRevert(ParametersBase.BadConfig.selector); // SIMD sits in edge: never in two sleeves
-        params.propose(abi.encode(k, SIMD, false, uint128(0), uint128(1), uint128(0)));
+        params.propose(abi.encode(k, ETH));
+        vm.expectRevert(ParametersBase.BadConfig.selector); // SIMD too: a live listing is never listed twice
+        params.propose(abi.encode(k, SIMD));
         vm.stopPrank();
     }
 
@@ -124,42 +108,39 @@ contract SleeveListingTest is System {
         assertEq(blue.MAX_TOKENS(), 10, "ParametersRules.SLEEVE_MAX_TOKENS");
         assertEq(blue.MAX_ILKS(), 12, "ParametersRules.SLEEVE_MAX_ILKS");
         uint8 k = params.ADD_SLEEVE_ILK();
-        assertEq(blue.ilkCount(), 1);
+        assertEq(blue.ilkCount(), 2);
         vm.mockCall(address(blue), abi.encodeWithSelector(Backstop.ilkCount.selector), abi.encode(blue.MAX_ILKS()));
         vm.prank(governor);
         vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, WBTC, false, uint128(0), uint128(2e8), uint128(0)));
+        params.propose(abi.encode(k, WBTC));
     }
 
     function test_disableSleeveIlkIsInstantAndGovernorOnly() public {
         vm.expectRevert(GovernedByKind.NotGovernor.selector);
-        params.disableSleeveIlk(ETH, false);
+        params.disableSleeveIlk(ETH);
         vm.prank(governor);
-        params.disableSleeveIlk(ETH, false);
-        (,,, bool on) = blue.ilks(ETH);
+        params.disableSleeveIlk(ETH);
+        (,, bool on) = blue.ilks(ETH);
         assertFalse(on, "no standing bid on ETH");
         assertEq(blue.bidRoom(ETH), 0);
     }
 
-    /// Disabling an edge type used to be final (no re-listing; its borrowing frozen for good).
-    /// The same timelocked ADD_SLEEVE_ILK now lists it again.
+    /// Disabling a type used to be final (no re-listing). The same timelocked ADD_SLEEVE_ILK now lists it
+    /// again.
     function test_disabledSleeveIlkCanBeRelisted() public {
         vm.prank(governor);
-        params.disableSleeveIlk(SIMD, true);
-        assertEq(edge.edgeCapacity(SIMD, 0), 0, "disabled: no edge capacity");
-        _list(SIMD, true, 7_000e18);
-        (address t,, uint128 gl, bool on) = edge.ilks(SIMD);
+        params.disableSleeveIlk(SIMD);
+        assertEq(blue.bidRoom(SIMD), 0, "disabled: no room");
+        _list(SIMD);
+        (address t,, bool on) = blue.ilks(SIMD);
         assertTrue(t == address(simd) && on, "re-listed");
-        assertEq(gl, 7_000e18, "fresh bootstrap");
-        assertEq(edge.edgeCapacity(SIMD, 0), 7_000e18);
-        assertEq(params.edgeIlkCount(), 1, "not flagged twice");
-        assertEq(edge.ilkList(0), SIMD);
+        assertEq(blue.ilkList(1), SIMD);
         vm.expectRevert();
-        edge.ilkList(1); // not listed twice
+        blue.ilkList(2); // not listed twice
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.prank(governor);
         vm.expectRevert(ParametersBase.BadConfig.selector); // live again: not re-listable
-        params.propose(abi.encode(k, SIMD, true, uint128(0), uint128(1), uint128(0)));
+        params.propose(abi.encode(k, SIMD));
     }
 
     // ---------------------------------------------------------------- listing checked at propose
@@ -171,84 +152,15 @@ contract SleeveListingTest is System {
         for (uint256 i = blue.tokenCount(); i < blue.MAX_TOKENS(); ++i) {
             MockERC20 t = new MockERC20("FILL", 18);
             vm.prank(address(params));
-            blue.addIlk(bytes32(uint256(0x100 + i)), address(t), 0, 1e30, 0);
+            blue.addIlk(bytes32(uint256(0x100 + i)), address(t));
         }
         assertEq(blue.tokenCount(), blue.MAX_TOKENS(), "blue is full");
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.prank(governor);
         vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, WBTC, false, uint128(0), uint128(1), uint128(0)));
+        params.propose(abi.encode(k, WBTC));
     }
 
-    /// (b) An edge listing of a type that already carries debt adds it to every edge type's SUM bound. Above the
-    /// edge sleeve's capacity that froze sIMD borrowing at apply; now it is refused at propose. Within capacity it lists.
-    function test_panelG3_edgeListingOverCapacityRefused() public {
-        address alice = makeAddr("alice");
-        late.mint(alice, 100e18);
-        vm.startPrank(alice);
-        late.approve(address(ledger), type(uint256).max);
-        ledger.open(LATE, 0, Adjust(int256(10e18), int256(5_000e18), 0.05e18, 0, 0, false, type(uint256).max, address(0)));
-        vm.stopPrank();
-        uint8 k = params.ADD_SLEEVE_ILK();
-        vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, LATE, true, uint128(1_000e18), uint128(2e8), uint128(0))); // capacity 1,000 < 5,000 debt
-        _list(LATE, true, 10_000e18); // within the 10,000 bootstrap and SIMD's ~20,000: lists
-        assertTrue(params.edgeIlk(LATE));
-    }
-
-    // ---------------------------------------------------------------- re-check: listing and re-listing
-
-    function _borrowOn(bytes32 ilk, MockERC20 token, string memory who, uint256 debt) private {
-        MockFeed(address(params.config(ilk).median)).set(2000e18); // fresh after any timelock's warp
-        address a = makeAddr(who);
-        token.mint(a, 100e18);
-        vm.startPrank(a);
-        token.approve(address(ledger), type(uint256).max);
-        ledger.open(ilk, 0, Adjust(int256(10e18), int256(debt), 0.05e18, 0, 0, false, type(uint256).max, address(0)));
-        vm.stopPrank();
-    }
-
-    /// With debt on the type: a disabled edge type re-lists. Its own debt counts once and its own capacity of 0
-    /// (it is disabled) does not refuse it.
-    function test_RD_relistDisabledEdgeTypeWithDebt() public {
-        _borrowOn(SIMD, simd, "simdBorrower", 5_000e18);
-        vm.prank(governor);
-        params.disableSleeveIlk(SIMD, true);
-        uint8 k = params.ADD_SLEEVE_ILK();
-        vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector); // 5,000 debt over a 4,000 line: still bounded
-        params.propose(abi.encode(k, SIMD, true, uint128(4_000e18), uint128(2e8), uint128(0)));
-        _list(SIMD, true, 6_000e18); // fits only if its debt is counted once (5,000; twice would be 10,000)
-        (,,, bool on) = edge.ilks(SIMD);
-        assertTrue(on, "re-listed");
-        assertEq(params.edgeIlkCount(), 1);
-        _borrowOn(SIMD, simd, "simdBorrower2", 500e18); // the Ledger's own sum bound agrees: it can borrow again
-    }
-
-    /// A disabled edge type no longer blocks listing another edge type with debt: its capacity of 0 is no bound on anyone.
-    function test_RD_disabledEdgeTypeDoesNotBlockOtherListing() public {
-        _borrowOn(SIMD, simd, "simdBorrower", 5_000e18);
-        _borrowOn(LATE, late, "lateBorrower", 1_000e18);
-        vm.prank(governor);
-        params.disableSleeveIlk(SIMD, true);
-        _list(LATE, true, 7_000e18);
-        assertTrue(params.edgeIlk(LATE));
-        _borrowOn(LATE, late, "lateBorrower2", 500e18);
-    }
-
-    /// But a disabled type's debt still counts: the Ledger's SUM bound (`_checkEdge`) reads every edge type, so a listing
-    /// that fits only by ignoring it would stop borrowing on the new type at once.
-    function test_RD_disabledEdgeTypeDebtStillCounts() public {
-        _borrowOn(SIMD, simd, "simdBorrower", 5_000e18);
-        _borrowOn(LATE, late, "lateBorrower", 1_000e18);
-        vm.prank(governor);
-        params.disableSleeveIlk(SIMD, true);
-        uint8 k = params.ADD_SLEEVE_ILK();
-        vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, LATE, true, uint128(2_000e18), uint128(2e8), uint128(0))); // 6,000 sum over a 2,000 line
-    }
 
     // ---------------------------------------------------------------- re-check: a reverting feed and the instant cap
 
@@ -309,12 +221,9 @@ contract SleeveListingTest is System {
             join: address(j),
             median: IFeed(address(new MockFeed(2000e18))),
             spot: IFeed(address(spot)),
-            nhi: IFeed(address(0)),
             yieldRate: address(0),
             pegAggregator: address(0),
-            liveSpot: IFeed(address(0)),
-            redeemable: true,
-            auction: false
+            redeemable: true
         });
     }
 
@@ -336,9 +245,9 @@ contract SleeveListingTest is System {
     function test_R2_disableCancelsPendingRelist() public {
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.startPrank(governor);
-        params.disableSleeveIlk(SIMD, true);
-        params.propose(abi.encode(k, SIMD, true, uint128(0), uint128(1e27), uint128(1e22)));
-        params.disableSleeveIlk(SIMD, true); // the incident
+        params.disableSleeveIlk(SIMD);
+        params.propose(abi.encode(k, SIMD));
+        params.disableSleeveIlk(SIMD); // the incident
         vm.stopPrank();
         (, uint256 eta) = params.pendingOf(k);
         assertEq(eta, 0, "cancelled");
@@ -351,34 +260,11 @@ contract SleeveListingTest is System {
     function test_R2_disableLeavesAnotherTypesListing() public {
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.startPrank(governor);
-        params.propose(abi.encode(k, WBTC, false, uint128(0), uint128(1e27), uint128(1e22)));
-        params.disableSleeveIlk(ETH, false);
+        params.propose(abi.encode(k, WBTC));
+        params.disableSleeveIlk(ETH);
         vm.stopPrank();
         (, uint256 eta) = params.pendingOf(k);
         assertGt(eta, 0, "another type's listing stays");
     }
 
-    /// Second re-check: the listing's room reads netVested, as edgeCapacity does. Booked bad debt stands behind nothing.
-    function test_R2_edgeListingRoomNetsBookedBadDebt() public {
-        address fundr = makeAddr("funder");
-        weth.mint(fundr, 100e18);
-        vm.startPrank(fundr);
-        weth.approve(address(ledger), type(uint256).max);
-        ledger.open(ETH, 0, Adjust(int256(10e18), int256(3_000e18), 0.05e18, 0, 0, false, type(uint256).max, address(0)));
-        usd.approve(address(edge), type(uint256).max);
-        edge.deposit(3_000e18, fundr);
-        vm.stopPrank();
-        vm.warp(vm.getBlockTimestamp() + 2 days);
-        edge.realize(fundr);
-        _borrowOn(LATE, late, "lateBorrower", 1_000e18);
-        vm.mockCall(
-            address(ledger),
-            abi.encodeWithSignature("ilkState(bytes32)", SIMD),
-            abi.encode(uint128(0), uint128(0), uint256(0), uint64(0), uint128(2_900e18))
-        );
-        uint8 k = params.ADD_SLEEVE_ILK();
-        vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector); // vested 3,000 would give 9,000 of room; net of the loss ~300
-        params.propose(abi.encode(k, LATE, true, uint128(500e18), uint128(2e8), uint128(0)));
-    }
 }

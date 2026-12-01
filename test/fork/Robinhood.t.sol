@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
+
+import {ForkGuard} from "../utils/ForkGuard.sol";
 
 import {Test, Vm} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -8,6 +10,7 @@ import {DeployRobinhood} from "../../script/DeployRobinhood.s.sol";
 import {DeployChain} from "../../script/DeployChain.s.sol";
 import {DeployBase} from "../../script/deploy/DeployBase.sol";
 import {DeployTypes, RobinhoodConfig, BetaConfig} from "../../script/DeployConfig.sol";
+import {LzChains, LzPaths} from "../../script/LzPaths.sol";
 import {Ledger} from "../../src/Ledger.sol";
 import {LedgerBase} from "../../src/LedgerBase.sol";
 import {ParametersBase} from "../../src/ParametersBase.sol";
@@ -15,7 +18,6 @@ import {Parameters} from "../../src/Parameters.sol";
 import {Redeemer} from "../../src/Redeemer.sol";
 import {ImdBridge, IMintableBurnable as IMintableBurnableMin} from "../../src/bridge/ImdBridge.sol";
 import {ILayerZeroEndpointV2 as ILayerZeroEndpointV2Min} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
-import {SwarmFeed} from "../../src/feeds/SwarmFeed.sol";
 import {IFeed} from "../../src/interfaces/IFeed.sol";
 import {MessagingFee, Origin} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
 import {SendParam} from "layerzero-v2/oft/interfaces/IOFT.sol";
@@ -43,7 +45,7 @@ abstract contract RobinhoodFork is Test {
     function _forkRobinhood() internal returns (uint256 id) {
         string memory rpc = vm.envOr("ROBINHOOD_RPC_URL", string(""));
         if (bytes(rpc).length == 0) {
-            vm.skip(true);
+            vm.skip(ForkGuard.skipOk());
             return 0;
         }
         id = vm.createSelectFork(rpc);
@@ -56,13 +58,6 @@ abstract contract RobinhoodFork is Test {
         c.governor = safe;
         Deploy script = new DeployChain();
         d = script.deployAs(c, deployer);
-    }
-
-    /// @dev The IMD median, spot and NHI as the swarm would attest them (values from mainnet's live v1 feeds, 2026-10-21).
-    function _mockSwarm(uint256 imdEth, uint256 nhi) internal {
-        _mockFeed(address(d.feeds[RobinhoodConfig.F_IMD_ETH]), imdEth);
-        _mockFeed(address(d.feeds[RobinhoodConfig.F_IMD_ETH_SPOT]), imdEth);
-        _mockFeed(address(d.feeds[RobinhoodConfig.F_NHI]), nhi);
     }
 
     function _mockFeed(address f, uint256 v) internal {
@@ -106,10 +101,9 @@ abstract contract RobinhoodFork is Test {
     }
 
     function _supplyHolds() internal {
-        bytes32[3] memory ilks = [bytes32("ETH"), "S-USDG", "IMD"];
-        uint256 sum = d.ledger.reserveBacked() + d.migrator.outstanding();
-        if (address(d.hook) != address(0)) sum += d.hook.outstanding(); // the peg keeper's term
-        for (uint256 i; i < 3; ++i) {
+        bytes32[2] memory ilks = [bytes32("ETH"), "S-USDG"];
+        uint256 sum = d.ledger.reserveBacked() + d.hub.totalUsed() - d.hub.totalCovered();
+        for (uint256 i; i < 2; ++i) {
             d.ledger.accrue(ilks[i]);
             (uint128 debt,,,, uint128 bad) = d.ledger.ilkState(ilks[i]);
             sum += uint256(debt) + bad;
@@ -125,23 +119,13 @@ abstract contract RobinhoodFork is Test {
         d.params.applyPending();
         // one BATCH: the path, both library pins, and this OApp's own executor + DVN config on them (the
         // endpoint's default for a new OApp is a dead DVN)
-        bytes memory batch = RobinhoodConfig.launchBatch4663(
-            abi.encode(uint8(1), eid, peer, outLimit, uint256(1 days), inLimit, uint256(1 days), RobinhoodConfig.enforcedOptions())
+        bytes memory batch = LzPaths.batchWith(LzChains.ROBINHOOD, LzChains.ETHEREUM,
+            abi.encode(uint8(1), eid, peer, outLimit, uint256(1 days), inLimit, uint256(1 days), LzPaths.enforcedOptions(LzChains.ROBINHOOD))
         );
         vm.prank(safe);
         d.bridge.propose(batch);
         _keepAlive(48 hours);
         d.bridge.applyPending();
-    }
-
-    /// @dev The Safe's later act: the IMD type opens at line 0 and is raised to 3,000 by SET_RISK (48h)
-    /// built from the live stored risk (RobinhoodConfig.imdLineRaise).
-    function _openImdLine() internal {
-        bytes memory raise = RobinhoodConfig.imdLineRaise(d.params.storedRisk("IMD")); // read before the prank
-        vm.prank(safe);
-        d.params.propose(raise);
-        _keepAlive(48 hours);
-        d.params.applyPending(uint8(1)); // SET_RISK
     }
 
     /// @dev Warp with the keeper poking the Pulse every 10 minutes, and Chainlink kept fresh.
@@ -175,10 +159,6 @@ abstract contract RobinhoodFork is Test {
 contract RobinhoodForkTest is RobinhoodFork {
     bytes32 constant ETH = "ETH";
     bytes32 constant SUSDG = "S-USDG";
-    bytes32 constant IMD = "IMD";
-    // mainnet v1 IMD/ETH spot and NHI as read 2026-10-21 (order of magnitude is what matters here)
-    uint256 constant IMD_ETH = 2.4e15;
-    uint256 constant NHI = 0.98e18;
 
     function setUp() public {
         _forkRobinhood();
@@ -187,11 +167,9 @@ contract RobinhoodForkTest is RobinhoodFork {
         _freshChainlink();
         deal(RobinhoodConfig.WETH, alice, 100e18);
         deal(RobinhoodConfig.USDG, alice, 100_000e6);
-        deal(RobinhoodConfig.IMD, alice, 10_000e18);
         _approve(RobinhoodConfig.WETH);
         _approve(RobinhoodConfig.USDG);
         _approve(RobinhoodConfig.STEAKHOUSE_USDG);
-        _approve(RobinhoodConfig.IMD);
     }
 
     // ------------------------------------------------------------ the deployment
@@ -237,18 +215,19 @@ contract RobinhoodForkTest is RobinhoodFork {
         assertEq(d.params.governor(), safe);
         assertEq(d.treasury.governor(), safe);
         assertEq(d.bridge.governor(), safe);
-        assertEq(address(d.bridge.endpoint()), RobinhoodConfig.LZ_ENDPOINT);
-        assertEq(d.params.ilkCount(), 3 + RobinhoodConfig.stocks().types.length, "ETH, S-USDG, IMD + the 3b stock types");
+        assertEq(address(d.bridge.endpoint()), LzChains.robinhood().endpoint);
+        assertEq(d.params.ilkCount(), 2, "ETH, S-USDG (day 1: no IMD type)");
         assertTrue(d.params.chainCapped());
         assertEq(d.params.chainLine(), RobinhoodConfig.CHAIN_LINE);
         assertEq(address(d.ledger.pulse()), address(d.pulse));
         assertEq(address(d.liquidator.pulse()), address(d.pulse));
         assertEq(d.pulse.gap(), 15 minutes);
         assertEq(d.pulse.grace(), 1 hours);
-        assertEq(d.params.migratorLine(), 0, "no v1 on 4663");
+        assertEq(d.hub.spokeCount(), 0, "no v1 on 4663, and no hub row for anything at genesis");
+        assertEq(d.usd.hub(), address(d.hub));
         assertEq(d.usd.bridge(), address(0), "minter only after the Safe's SET_BRIDGE");
-        assertEq(d.usd.keeper(), address(d.hook), "the peg hook is the keeper minter, cap 0");
-        assertEq(d.params.keeperCap(), 0);
+        assertFalse(d.usd.isMinter(address(d.hook)), "day 1: the peg hook is not a minter");
+        assertTrue(d.usd.isMinter(address(d.hub)) && d.usd.isMinter(address(d.ledger)), "minters: Ledger and hub");
         address[5] memory contracts =
             [address(d.params), address(d.treasury), address(d.ledger), address(d.bridge), address(d.pulse)];
         for (uint256 i; i < 5; ++i) {
@@ -265,8 +244,6 @@ contract RobinhoodForkTest is RobinhoodFork {
         (uint256 share,) = d.feeds[RobinhoodConfig.F_SUSDG].latestValue();
         assertGt(share, 1e18, "steakUSDG > $1 per share");
         assertLt(share, 1.1e18);
-        assertTrue(d.feeds[RobinhoodConfig.F_IMD_USD].isStale(), "swarm feeds inert until their first attestation");
-        assertEq(SwarmFeed(address(d.feeds[RobinhoodConfig.F_IMD_ETH])).blockClockChainId(), 1);
     }
 
     // ------------------------------------------------------------ round trip on every pair
@@ -297,50 +274,14 @@ contract RobinhoodForkTest is RobinhoodFork {
         assertLe(IERC20(RobinhoodConfig.USDG).balanceOf(alice), 100_100e6, "at most the unharvested dust of the yield");
     }
 
-    function test_imdLineZeroAtGenesisThenRaisedBySafe() public {
-        assertEq(d.params.storedRisk(IMD).line, 0, "IMD listed at line 0");
-        assertTrue(d.params.exists(IMD), "the type stays listed");
-        _mockSwarm(IMD_ETH, NHI);
-        vm.expectRevert(LedgerBase.CeilingExceeded.selector);
-        _adjust(IMD, 5_000e18, 1_000e18, false);
-        ParametersBase.Risk memory before = d.params.storedRisk(IMD);
-        _openImdLine();
-        ParametersBase.Risk memory r = d.params.storedRisk(IMD);
-        assertEq(r.line, RobinhoodConfig.IMD_LINE, "raised to 3,000");
-        assertEq(r.line, 3_000e18);
-        before.line = r.line;
-        assertEq(abi.encode(r), abi.encode(before), "only the line moved");
-        _mockSwarm(IMD_ETH, NHI);
-        _adjust(IMD, 5_000e18, 1_000e18, false);
-        assertEq(d.usd.balanceOf(alice), 1_000e18);
-    }
-
-    function test_roundTripImdFromMainnetAttestations() public {
-        _openImdLine();
-        vm.expectRevert(LedgerBase.NotPriced.selector);
-        _adjust(IMD, 1_000e18, 1_000e18, false);
-        _mockSwarm(IMD_ETH, NHI);
-        _adjust(IMD, 5_000e18, 1_000e18, false); // ~ $29k of IMD at 2.4e15 ETH x ~$2,440
-        assertEq(d.usd.balanceOf(alice), 1_000e18);
-        assertFalse(d.params.config(IMD).redeemable, "no live pool leg on 4663: not redeemable");
-        assertEq(d.pricer.quote(IMD).mat, 1.7e18, "NHI-linked: 170% at NHI 0.98");
-        assertEq(d.pricer.quote(IMD).lull, 6 hours, "and v1's 6h grace between mark and bite");
-        _repayAll(IMD, -5_000e18, false);
-        assertEq(IERC20(RobinhoodConfig.IMD).balanceOf(alice), 10_000e18);
-        _supplyHolds();
-    }
-
     // ------------------------------------------------------------ caps and limits
 
     function test_chainLineAcrossTypes() public {
-        _openImdLine();
-        _mockSwarm(IMD_ETH, NHI);
-        _adjust(ETH, 50e18, int256(_net(20_000e18)), false); // each type up to its line, upfront fee included
-        _adjust(IMD, 5_000e18, int256(_net(3_000e18)), false);
+        _adjust(ETH, 50e18, int256(_net(20_000e18)), false); // ETH up to its line, upfront fee (F1) included
         // What the 30k chain line has left, net of the borrow's own fee.
         uint256 used;
-        bytes32[3] memory ks = [ETH, SUSDG, IMD];
-        for (uint256 i; i < 3; ++i) {
+        bytes32[2] memory ks = [ETH, SUSDG];
+        for (uint256 i; i < 2; ++i) {
             (uint128 dt,,,, uint128 bad) = d.ledger.ilkState(ks[i]);
             used += uint256(dt) + bad;
         }
@@ -353,10 +294,10 @@ contract RobinhoodForkTest is RobinhoodFork {
 
     function test_outboundLimitOnTheRealEndpoint() public {
         bytes32 peer = bytes32(uint256(uint160(makeAddr("mainnet bridge"))));
-        _openBridge(RobinhoodConfig.MAINNET_EID, peer, RobinhoodConfig.OUT_LIMIT, RobinhoodConfig.IN_LIMIT);
+        _openBridge(LzChains.ETHEREUM_EID, peer, LzPaths.LIMIT, LzPaths.LIMIT);
         _adjust(ETH, 50e18, 19_900e18, false); // under the 20k ETH line once its upfront fee is added
         vm.deal(alice, 1 ether);
-        SendParam memory p = SendParam(RobinhoodConfig.MAINNET_EID, bytes32(uint256(uint160(alice))), 10_000e18, 0, _opts(), "", "");
+        SendParam memory p = SendParam(LzChains.ETHEREUM_EID, bytes32(uint256(uint160(alice))), 10_000e18, 0, _opts(), "", "");
         MessagingFee memory fee = d.bridge.quoteSend(p, false); // the real EndpointV2 + default send library quote
         assertGt(fee.nativeFee, 0);
         vm.prank(alice);
@@ -443,7 +384,7 @@ contract RobinhoodMainnetLzTest is RobinhoodFork {
         rhFork = _forkRobinhood();
         string memory mrpc = vm.envOr("MAINNET_RPC_URL", string(""));
         if (!live || bytes(mrpc).length == 0) {
-            vm.skip(true);
+            vm.skip(ForkGuard.skipOk());
             return;
         }
         _deployRobinhood();
@@ -462,7 +403,7 @@ contract RobinhoodMainnetLzTest is RobinhoodFork {
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         m.params.applyPending();
         bytes memory batch =
-            RobinhoodConfig.launchBatchMainnet(RobinhoodConfig.robinhoodPathOnMainnet(_b32(address(d.bridge))));
+            LzPaths.launchBatch(LzChains.ETHEREUM, LzChains.ROBINHOOD, _b32(address(d.bridge)));
         vm.prank(MAINNET_SAFE);
         m.bridge.propose(batch);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
@@ -470,12 +411,12 @@ contract RobinhoodMainnetLzTest is RobinhoodFork {
         // a review before wave 5b: a path's instant allowance starts EMPTY once it can first mint (SET_BRIDGE applied, path set) and
         // refills over a day; the round trip below runs on paths open a day (the launch day itself: AuditW5BridgeLaunchOrder)
         vm.warp(vm.getBlockTimestamp() + 1 days);
-        assertEq(m.bridge.availableInstant(RobinhoodConfig.EID), RobinhoodConfig.INSTANT_CAP, "mainnet: full allowance");
+        assertEq(m.bridge.availableInstant(LzChains.ROBINHOOD_EID), LzPaths.INSTANT_CAP, "mainnet: full allowance");
         // 4663's Safe
         vm.selectFork(rhFork);
-        _openBridge(RobinhoodConfig.MAINNET_EID, _b32(address(m.bridge)), RobinhoodConfig.OUT_LIMIT, RobinhoodConfig.IN_LIMIT);
+        _openBridge(LzChains.ETHEREUM_EID, _b32(address(m.bridge)), LzPaths.LIMIT, LzPaths.LIMIT);
         _keepAlive(1 days); // the same on 4663 (feeds kept fresh)
-        assertEq(d.bridge.availableInstant(RobinhoodConfig.MAINNET_EID), RobinhoodConfig.INSTANT_CAP, "4663: full allowance");
+        assertEq(d.bridge.availableInstant(LzChains.ETHEREUM_EID), LzPaths.INSTANT_CAP, "4663: full allowance");
         deal(RobinhoodConfig.WETH, alice, 100e18);
         _approve(RobinhoodConfig.WETH);
         vm.deal(alice, 1 ether);
@@ -506,7 +447,7 @@ contract RobinhoodMainnetLzTest is RobinhoodFork {
             if (logs[i].topics[0] == PACKET_SENT) (payload, options,) = abi.decode(logs[i].data, (bytes, bytes, address));
         }
         require(payload.length > 113, "no PacketSent");
-        assertEq(options, RobinhoodConfig.enforcedOptions(), "the real endpoint carries the enforced 250k lzReceive gas");
+        assertEq(options, LzPaths.enforcedOptions(LzChains.ROBINHOOD), "the real endpoint carries the enforced 250k lzReceive gas");
         // PacketV1Codec: version(1) nonce(8) srcEid(4) sender(32) dstEid(4) receiver(32) | guid(32) | message
         assembly {
             nonce := shr(192, mload(add(payload, 33)))
@@ -518,7 +459,7 @@ contract RobinhoodMainnetLzTest is RobinhoodFork {
 
     function test_roundTripBetweenRobinhoodAndEthereum() public {
         _adjust("ETH", 10e18, 5_000e18, false);
-        (uint64 n1, bytes32 g1, bytes memory msg1) = _sendAndCapture(d.bridge, RobinhoodConfig.MAINNET_EID, 2_000e18);
+        (uint64 n1, bytes32 g1, bytes memory msg1) = _sendAndCapture(d.bridge, LzChains.ETHEREUM_EID, 2_000e18);
         assertEq(d.usd.balanceOf(alice), 3_000e18);
         _supplyHolds(); // 4663: supply == debt (5,000 + its upfront fee) + received 0 - sent 2,000
         uint256 rhSupply = d.usd.totalSupply();
@@ -527,18 +468,18 @@ contract RobinhoodMainnetLzTest is RobinhoodFork {
         vm.selectFork(ethFork);
         uint256 before = m.usd.totalSupply();
         vm.prank(MAINNET_ENDPOINT);
-        m.bridge.lzReceive(Origin(RobinhoodConfig.EID, _b32(address(d.bridge)), n1), g1, msg1, address(0), "");
+        m.bridge.lzReceive(Origin(LzChains.ROBINHOOD_EID, _b32(address(d.bridge)), n1), g1, msg1, address(0), "");
         assertEq(m.usd.balanceOf(alice), 2_000e18);
         assertEq(m.usd.totalSupply(), before + 2_000e18);
         assertEq(m.usd.totalSupply() + rhSupply, rhDebt, "across chains: supply == 4663's debt");
         // and back, through mainnet's real endpoint
         vm.deal(alice, 1 ether);
-        (uint64 n2, bytes32 g2, bytes memory msg2) = _sendAndCapture(m.bridge, RobinhoodConfig.EID, 2_000e18);
+        (uint64 n2, bytes32 g2, bytes memory msg2) = _sendAndCapture(m.bridge, LzChains.ROBINHOOD_EID, 2_000e18);
         assertEq(m.usd.totalSupply(), before);
 
         vm.selectFork(rhFork);
-        vm.prank(RobinhoodConfig.LZ_ENDPOINT);
-        d.bridge.lzReceive(Origin(RobinhoodConfig.MAINNET_EID, _b32(address(m.bridge)), n2), g2, msg2, address(0), "");
+        vm.prank(LzChains.robinhood().endpoint);
+        d.bridge.lzReceive(Origin(LzChains.ETHEREUM_EID, _b32(address(m.bridge)), n2), g2, msg2, address(0), "");
         assertEq(d.usd.balanceOf(alice), 5_000e18);
         _supplyHolds();
         _repayAll("ETH", -10e18, false);

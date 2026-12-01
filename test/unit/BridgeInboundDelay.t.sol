@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
+
+import {LzPaths} from "../../script/LzPaths.sol";
 
 import {W4Bridge} from "../utils/W4Bridge.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
@@ -15,7 +17,7 @@ import {Origin} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol"
 ///  D7 Supply: `received` counts at claim; `queued` = Σ pending; the limiter is metered at receipt and never refunded.
 ///  D8 A claim is keyed by its origin's GUID, not the packet's guid field: a forger cannot take or block an honest key.
 contract BridgeInboundDelayTest is W4Bridge {
-    /// @dev The harness's limit per path (the launch value); C and D are read from the bridge, never
+    /// @dev The harness's limit per path (the launch value since 2026-11-17, per DAY here; the launch's window is 4 days); C and D are read from the bridge, never
     /// hard-coded: C = DELAY_THRESHOLD (the instant cap), D = DELAY.
     uint256 constant L = 50_000e18;
     uint256 C;
@@ -37,7 +39,7 @@ contract BridgeInboundDelayTest is W4Bridge {
     function setUp() public {
         _setUpW4();
         _openBoth(L);
-        (C, D) = (rh.DEFAULT_INSTANT_CAP(), rh.DEFAULT_DELAY());
+        (C, D) = (LzPaths.INSTANT_CAP, LzPaths.CLAIM_DELAY);
         big = C + 1_000e18;
     }
 
@@ -52,9 +54,9 @@ contract BridgeInboundDelayTest is W4Bridge {
     }
 
     function test_constants() public view {
-        assertEq(rh.DEFAULT_INSTANT_CAP(), 5_000e18, "the launch value");
-        assertEq(rh.DEFAULT_DELAY(), 12 hours, "the launch value");
-        assertLt(rh.DEFAULT_DELAY(), rh.TIMELOCK(), "an early release would never beat waiting");
+        assertEq(LzPaths.INSTANT_CAP, 10_000e18, "5,000 from 2026-11-17; halved per path 2026-11-25; 10,000 2026-11-30");
+        assertEq(LzPaths.CLAIM_DELAY, 12 hours, "12 h");
+        assertLt(LzPaths.CLAIM_DELAY, rh.TIMELOCK(), "an early release would never beat waiting");
     }
 
     /// D2 + events: Queued at receipt (before anything is spendable), Claimed by a stranger after DELAY.
@@ -157,12 +159,13 @@ contract BridgeInboundDelayTest is W4Bridge {
     function test_pauseBlocksClaimsUntilUnpaused() public {
         assertTrue(homeEp.deliver(_send(alice, C))); // uses the instant allowance, so both below queue
         uint256 h = _send(alice, big);
-        // the next nonce; with h, all the inbound limit leaves after the instant part (L - C), under QUEUE_BREAKER, so the
-        // breaker stays open and only the pause stops the claims (the breaker is BridgeBreaker's)
+        // the next nonce; with h, the rest of the inbound limit queued (under QUEUE_BREAKER: the breaker stays open and only
+        // the pause stops the claims; the breaker is BridgeBreaker's). Was QUEUE_BREAKER - big; since 2026-11-30 the breaker
+        // (100,000) is above the harness's whole limit (50,000), so the limit is what fills here.
         uint256 f = _forge(L - C - big);
         assertTrue(homeEp.deliver(f));
         assertTrue(homeEp.deliver(h));
-        assertLe(rh.queued(), rh.DEFAULT_QUEUE_BREAKER());
+        assertLe(rh.queued(), LzPaths.QUEUE_BREAKER);
         (,, bool tripped,,,,) = rh.breakers(HOME);
         assertFalse(tripped);
         vm.prank(safe);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {TwoChains} from "../utils/TwoChains.sol";
 import {MockLzEndpoint, MockMessageLib} from "../utils/MockLzEndpoint.sol";
@@ -331,7 +331,7 @@ contract BridgeReviewTest is TwoChains {
     function test_reviewF3_withoutVoidingTheForgedPacketMintsAfterReopening() public {
         // the finding as it stood: pause + reopen does nothing for an already-verified packet
         _open();
-        (uint256 i,,) = _forged(40_000e18);
+        (uint256 i,,) = _forged(20_000e18);
         vm.prank(safe);
         rh.bridge.pause(HOME_EID);
         assertFalse(homeEp.deliver(i));
@@ -339,19 +339,19 @@ contract BridgeReviewTest is TwoChains {
         assertTrue(homeEp.deliver(i), "verified payload still executable");
         // above DELAY_THRESHOLD it is queued, not minted; uncancelled, anyone claims it after DELAY
         assertEq(rh.usd.balanceOf(attacker), 0);
-        assertEq(rh.bridge.queued(), 40_000e18);
-        // QUEUE_BREAKER 50,000 (whales): 40,000 queued is under the breaker, so the path stays open and
+        assertEq(rh.bridge.queued(), 20_000e18);
+        // (QUEUE_BREAKER, whales; 100,000 per path since 2026-11-30): 20,000 queued is under the breaker, so the path stays open and
         // the finding's end state needs only the Safe not cancelling within DELAY: anyone claims it then
-        assertLe(rh.bridge.queued(), rh.bridge.DEFAULT_QUEUE_BREAKER());
+        assertLe(rh.bridge.queued(), LzPaths.QUEUE_BREAKER);
         (,, bool tripped,,,,) = rh.bridge.breakers(HOME_EID);
         assertFalse(tripped);
         bytes32 k = _claimKey(homeEp, i);
-        _warp(rh.bridge.DEFAULT_DELAY() - 1);
+        _warp(LzPaths.CLAIM_DELAY - 1);
         vm.expectRevert();
         rh.bridge.claim(HOME_EID, k); // not due: the Safe's DELAY to cancel
         _warp(1);
         rh.bridge.claim(HOME_EID, k);
-        assertEq(rh.usd.balanceOf(attacker), 40_000e18);
+        assertEq(rh.usd.balanceOf(attacker), 20_000e18);
     }
 
     function test_reviewF3_timelockedBurnAndSkipOnlyOnAPausedPath() public {
@@ -575,13 +575,14 @@ contract BridgeReviewTest is TwoChains {
 }
 
 import {RobinhoodConfig} from "../../script/DeployConfig.sol";
+import {LzChains, LzPaths} from "../../script/LzPaths.sol";
 
 library RobinhoodConfigProbe {
     function batch4663() internal pure returns (bytes memory) {
-        return RobinhoodConfig.launchBatch4663(RobinhoodConfig.mainnetPath(bytes32(uint256(1))));
+        return LzPaths.launchBatch(LzChains.ROBINHOOD, LzChains.ETHEREUM, bytes32(uint256(1)));
     }
 
     function batchMainnet() internal pure returns (bytes memory) {
-        return RobinhoodConfig.launchBatchMainnet(RobinhoodConfig.robinhoodPathOnMainnet(bytes32(uint256(1))));
+        return LzPaths.launchBatch(LzChains.ETHEREUM, LzChains.ROBINHOOD, bytes32(uint256(1)));
     }
 }

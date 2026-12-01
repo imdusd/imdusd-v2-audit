@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Modules} from "test/utils/Modules.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -111,17 +111,17 @@ contract CoreTest is System {
         );
 
         _deploySystem(IERC20(address(v1)));
-        ethJoin = _addIlk(ETH, address(weth), ethMedian, ethSpot, IFeed(address(0)), address(0), address(0), true, _risk(1.4e18, 1_000_000e18));
+        ethJoin = _addIlk(ETH, address(weth), ethMedian, ethSpot, address(0), address(0), true, _risk(1.4e18, 1_000_000e18));
         ParametersBase.Risk memory sr = _risk(1.08e18, 1_000_000e18);
         sr.chop = 0.05e18;
         sr.yieldFee = 0.1e18;
         sr.pegFloor = 0.98e18;
         sr.rateFloor = 0.005e18;
-        vaultJoin = _addIlk(SUSDC, address(vault), IFeed(address(vaultRate)), IFeed(address(vaultRate)), IFeed(address(0)), address(vaultRate), address(usdcPeg), true, sr);
+        vaultJoin = _addIlk(SUSDC, address(vault), IFeed(address(vaultRate)), IFeed(address(vaultRate)), address(vaultRate), address(usdcPeg), true, sr);
         ParametersBase.Risk memory ir = _risk(1.7e18, 1_000_000e18);
         ir.chop = 0.2e18;
-        _addIlk(SIMD, address(simd), simdFeed, simdFeed, nhi, address(0), address(0), true, ir);
-        params.setGenesisMigratorLine(1_000_000e18);
+        _addIlk(SIMD, address(simd), simdFeed, simdFeed, address(0), address(0), true, ir);
+        _openMigrator(1_000_000e18);
         params.seal();
 
         for (uint256 i; i < 4; ++i) {
@@ -162,7 +162,7 @@ contract CoreTest is System {
 
     function _assertSupply() internal {
         bytes32[3] memory ilks = [ETH, SUSDC, SIMD];
-        uint256 sum = ledger.reserveBacked() + migrator.outstanding() + _keeperOutstanding();
+        uint256 sum = ledger.reserveBacked() + _hubUsed();
         for (uint256 i; i < 3; ++i) {
             ledger.accrue(ilks[i]);
             (uint128 d,,,, uint128 bad) = ledger.ilkState(ilks[i]);
@@ -680,83 +680,6 @@ contract CoreTest is System {
         liquidator.liquidate(_pid(ETH, alice));
     }
 
-    function test_nhiGraceBeforeBite() public {
-        // sIMD at $5, NHI 0.98 -> mat 170%, grace 6h
-        _open(alice, SIMD, 1_000e18, 2_900e18, 0.05e18);
-        _open(dave, ETH, 100e18, 50_000e18, 0.05e18);
-        simdFeed.set(4e18);
-        vm.prank(dave);
-        liquidator.bark(_pid(SIMD, alice));
-        vm.prank(dave);
-        vm.expectRevert(abi.encodeWithSelector(Liquidator.InGrace.selector, block.timestamp + 6 hours));
-        liquidator.bite(_pid(SIMD, alice));
-        vm.warp(block.timestamp + 6 hours);
-        _refresh();
-        vm.prank(dave);
-        liquidator.bite(_pid(SIMD, alice));
-        assertEq(ledger.debtOf(_pid(SIMD, alice)), 0);
-    }
-
-    /// @dev Beta: Parameters.maxLull caps the NHI grace. 0 = sIMD is bitten in the same call as the mark;
-    /// the timelock restores the 6h schedule without a redeploy, and nothing above 6h is accepted.
-    function test_maxLullCapsTheNhiGrace() public {
-        assertEq(params.maxLull(), 6 hours, "default = v1 schedule");
-        uint8 kind = params.SET_MAX_LULL(); // read before vm.prank: a getter call would consume the prank
-        vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(kind, uint64(6 hours + 1)));
-        vm.prank(governor);
-        params.propose(abi.encode(kind, uint64(0)));
-        vm.warp(vm.getBlockTimestamp() + 48 hours);
-        _refresh();
-        params.applyPending();
-        assertEq(params.maxLull(), 0);
-        assertEq(pricer.quote(SIMD).lull, 0, "no grace at NHI 0.98");
-
-        _open(alice, SIMD, 1_000e18, 2_900e18, 0.05e18);
-        _open(dave, ETH, 100e18, 50_000e18, 0.05e18);
-        simdFeed.set(4e18);
-        vm.prank(dave);
-        liquidator.liquidate(_pid(SIMD, alice)); // mark + bite in one call
-        assertEq(ledger.debtOf(_pid(SIMD, alice)), 0);
-
-        vm.prank(governor);
-        params.propose(abi.encode(kind, uint64(6 hours)));
-        vm.warp(vm.getBlockTimestamp() + 48 hours);
-        _refresh();
-        params.applyPending();
-        assertEq(pricer.quote(SIMD).lull, 6 hours, "grace restored by the timelock");
-        nhi.set(0.725e18); // halfway down the schedule: 3h, under the cap
-        assertEq(pricer.quote(SIMD).lull, 3 hours);
-
-        vm.expectRevert(ParametersBase.Sealed.selector); // the genesis setter, after seal
-        params.setGenesisMaxLull(0);
-    }
-
-    function test_genesisMaxLull() public {
-        Parameters p = Modules.newParameters(governor, address(this));
-        vm.prank(alice);
-        vm.expectRevert(ParametersBase.Unauthorized.selector);
-        p.setGenesisMaxLull(0);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        p.setGenesisMaxLull(6 hours + 1);
-        p.setGenesisMaxLull(0);
-        assertEq(p.maxLull(), 0);
-    }
-
-    function test_staleNhiStopsEverything() public {
-        _open(alice, SIMD, 1_000e18, 2_000e18, 0.05e18);
-        nhi.setStale(true);
-        vm.prank(alice);
-        vm.expectRevert(LedgerBase.NotPriced.selector);
-        ledger.open(SIMD, 0, Adjust(0, 100e18, 0, 0, 0, false, type(uint256).max, address(0)));
-        vm.expectRevert(Liquidator.NotPriced.selector);
-        liquidator.bark(_pid(SIMD, alice));
-        // Repaying is always allowed.
-        vm.prank(alice);
-        ledger.open(SIMD, 0, Adjust(0, -100e18, 0, 0, 0, false, type(uint256).max, address(0)));
-    }
-
     // ------------------------------------------------------------ pricing
 
     function test_skewBlocksBorrowingLiquidatesOnMedian() public {
@@ -885,10 +808,16 @@ contract CoreTest is System {
         v1.approve(address(migrator), type(uint256).max);
         migrator.toV2(1_000e18);
         assertEq(usd.balanceOf(alice), 1_000e18);
+        // Day 1: the Migrator is a hub spoke. The hub burns only its caller's own balance, so `toV1` pulls with an allowance.
+        vm.expectRevert();
+        migrator.toV1(400e18);
+        usd.approve(address(migrator), 400e18);
         migrator.toV1(400e18);
         vm.stopPrank();
         assertEq(v1.balanceOf(alice), 400e18);
         assertEq(migrator.outstanding(), 600e18);
+        assertEq(hub.usedOf(hub.indexOf(address(migrator)) - 1), 600e18, "the hub's row counts the same");
+        assertFalse(usd.isMinter(address(migrator)), "the Migrator is not a minter");
         _assertSupply();
     }
 
@@ -926,7 +855,10 @@ contract CoreTest is System {
         vm.expectRevert(ImdUSD.Unauthorized.selector);
         usd.mint(alice, 1);
         vm.expectRevert(ImdUSD.AlreadySet.selector);
-        usd.wire(address(ledger), address(migrator), address(params));
+        usd.wire(address(ledger), address(hub), address(params));
+        // Day 1: exactly the Ledger and the hub (no bridge is set in this system).
+        assertTrue(usd.isMinter(address(ledger)) && usd.isMinter(address(hub)));
+        assertFalse(usd.isMinter(address(migrator)) || usd.isMinter(address(params)) || usd.isMinter(address(0)));
     }
 
     // ------------------------------------------------------------ governance

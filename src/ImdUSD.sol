@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {ERC20Permit} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Permit.sol";
@@ -8,16 +8,18 @@ import {IERC3156FlashBorrower} from "@openzeppelin/contracts/interfaces/IERC3156
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
-/// @notice imdUSD (v2). Minted only by its Ledger, the v1 Migrator, one peg keeper and (where set) one bridge.
-/// @dev No owner, upgrade, pause, blocklist or rescue. Four minters, each fixed once:
-///  - `ledger` and `migrator` are wired once by the deployer, in the deploy transaction sequence, and the
+/// @notice imdUSD (v2). Minted only by its Ledger, the minter hub and one bridge.
+/// @dev No owner, upgrade, pause, blocklist or rescue. Three minters, each fixed once; nothing can add, replace or remove
+/// one (day 1):
+///  - `ledger` and `hub` are wired once by the deployer, in the deploy transaction sequence, and the
 ///    wirer has no other power (v1's deferred `setVault` pattern).
 ///  - `bridge` is set once by `bridgeSetter` (the timelocked Parameters contract, so adding a bridge
 ///    minter is public for 48h first). It is meant for LayerZero's `MintBurnOFTAdapter`,
 ///    which calls `mint`/`burn` with the `IMintableBurnable` signatures below; rate limits and peers live
 ///    in the adapter, so this token stays the same on every chain.
-///  - `keeper` is set once by Parameters: the v4 peg hook (src/peg/PegHook.sol), capped by `Parameters.keeperCap`.
-///    At genesis the wirer names it (`setGenesisKeeper`, no timelock, before the seal); afterwards SET_KEEPER (48h).
+///  - `hub` is the MinterHub (src/hub/MinterHub.sol): it mints only for a spoke with a row in it, inside that row's cap and
+///    the hub's totals; every spoke (the stable module, the IMD house, the v1 Migrator, ...) arrives there by a 48 h
+///    proposal. It took the slot of the peg keeper; the Migrator is no longer a minter of its own.
 /// Payments: EIP-2612 permit, EIP-3009 transfer/receive-with-authorization (x402 facilitators settle
 /// these gaslessly; the `bytes` overloads accept ERC-1271 signers), ERC-3156 flash mint at zero fee up
 /// to `flashCap` IN FLIGHT AT ANY MOMENT: loans in flight are counted in transient storage (`flashOutstanding`), so
@@ -37,6 +39,10 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
     address public immutable wirer;
     /// @notice Most imdUSD flash-minted and not yet repaid at any moment of a transaction.
     uint256 public immutable flashCap;
+    /// @notice This chain's LayerZero EndpointV2: the only endpoint a bridge minter may use (`checkBridge`). Given by the deploy
+    /// config, so the token knows no chain by number. Zero = this token can NEVER have a bridge (offline tests; the deploy
+    /// plan refuses it: StageCore `BadEndpoint`).
+    address public immutable lzEndpoint;
     /// @dev Transient slot holding the flash loans in flight: keccak256("imdusd.flashOutstanding").
     uint256 private constant FLASH_SLOT = 0x43bba977711567fa248257e733d781f48e8e6b2665846d63f26d68e91b5ab029;
     /// @dev Transient slot holding `totalSupply() + 1` before the transaction's first mint or burn (0: none yet):
@@ -44,17 +50,16 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
     uint256 private constant TX_SUPPLY_SLOT = 0x654c867b2e0cd8bac45bebbff143cd6989a37592126a64fcb154d5200677e52f;
 
     address public ledger;
-    address public migrator;
     address public bridge;
-    /// @notice The peg keeper: mints only against USDC it receives above $1, burns what it buys back.
-    address public keeper;
+    /// @notice The minter hub: mints for its spokes inside their caps, burns only what its caller holds.
+    address public hub;
     /// @notice The redemption fee base's window (audit wave 3): `feeBase` is at most the lowest supply in the current and the
     /// previous FEE_BASE_WINDOW bucket, so debt counts in a redemption's fee only once it has stood for 1-2 hours.
     uint256 public constant FEE_BASE_WINDOW = 1 hours;
     /// @dev The supply's low water mark per bucket: bucket (32 bits, timestamp / FEE_BASE_WINDOW) | lowest supply in that
     /// bucket so far (112) | lowest supply in the bucket before it (112). Moved only by mints and burns.
     uint256 private _lows;
-    /// @notice The address allowed to call `setBridge` and `setKeeper` exactly once each (wired: Parameters).
+    /// @notice The address allowed to call `setBridge` exactly once (wired: Parameters).
     address public bridgeSetter;
 
     bytes32 public constant TRANSFER_WITH_AUTHORIZATION_TYPEHASH = keccak256(
@@ -77,50 +82,44 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
     error AuthorizationAlreadyUsed();
     error InvalidSignature();
 
-    event Wired(address ledger, address migrator);
+    event Wired(address ledger, address hub);
     event BridgeSet(address bridge);
-    event KeeperSet(address keeper);
     event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
     event AuthorizationCanceled(address indexed authorizer, bytes32 indexed nonce);
 
-    constructor(address wirer_, uint256 flashCap_) ERC20("imdUSD", "imdUSD") ERC20Permit("imdUSD") {
-        if (wirer_ == address(0)) revert InvalidMinter();
+    constructor(address wirer_, uint256 flashCap_, address lzEndpoint_) ERC20("imdUSD", "imdUSD") ERC20Permit("imdUSD") {
+        if (wirer_ == address(0) || (lzEndpoint_ != address(0) && lzEndpoint_.code.length == 0)) revert InvalidMinter();
         wirer = wirer_;
         flashCap = flashCap_;
+        lzEndpoint = lzEndpoint_;
     }
 
     // ---------------------------------------------------------------- minters
 
-    function wire(address ledger_, address migrator_, address bridgeSetter_) external {
+    function wire(address ledger_, address hub_, address bridgeSetter_) external {
         if (msg.sender != wirer) revert Unauthorized();
         if (ledger != address(0)) revert AlreadySet();
-        if (ledger_.code.length == 0 || migrator_.code.length == 0 || bridgeSetter_.code.length == 0) {
+        if (ledger_.code.length == 0 || hub_.code.length == 0 || bridgeSetter_.code.length == 0) {
             revert InvalidMinter();
         }
         ledger = ledger_;
-        migrator = migrator_;
+        hub = hub_;
         bridgeSetter = bridgeSetter_;
-        emit Wired(ledger_, migrator_);
+        emit Wired(ledger_, hub_);
     }
-
-    /// @notice LayerZero EndpointV2 on Ethereum and on Robinhood Chain (LayerZero's deployments; script/DeployConfig.sol).
-    address public constant LZ_ENDPOINT_ETHEREUM = 0x1a44076050125825900e736c501f859c50fE728c;
-    address public constant LZ_ENDPOINT_ROBINHOOD = 0x6F475642a6e85809B1c36Fa62763669b1b48DD5B;
 
     /// @notice The bridge already set (0 if none), after checking that `b` is wired to THIS chain (fixed before audit wave 5): its
     /// `token()` is this imdUSD, its `governor()` the governor of Parameters (the Safe), its `treasury()` the Ledger's
-    /// Treasury, and its `endpoint()` LayerZero's EndpointV2 on Ethereum / Robinhood Chain (on any other chain, a contract).
-    /// Reverts `InvalidMinter` otherwise, or if a view is missing. Parameters calls it at SET_BRIDGE's propose and
+    /// Treasury, and its `endpoint()` this chain's LayerZero EndpointV2 (`lzEndpoint`, fixed at deploy; zero refuses every
+    /// bridge). Reverts `InvalidMinter` otherwise, or if a view is missing. Parameters calls it at SET_BRIDGE's propose and
     /// `setBridge` at apply. It reads the candidate's own views: a contract written to report this wiring passes, so a
     /// bridge that is not ImdBridge's code is still caught only by reading it in the 48 h before SET_BRIDGE applies.
     function checkBridge(address b) public view returns (address) {
         if (b.code.length == 0) revert InvalidMinter();
         IBridgeWiring w = IBridgeWiring(b);
-        address ep = w.endpoint();
-        address want = block.chainid == 1 ? LZ_ENDPOINT_ETHEREUM : block.chainid == 4663 ? LZ_ENDPOINT_ROBINHOOD : address(0);
         if (
-            w.token() != address(this) || w.governor() != IBridgeWiring(bridgeSetter).governor()
-                || w.treasury() != IBridgeWiring(ledger).treasury() || (want == address(0) ? ep.code.length == 0 : ep != want)
+            lzEndpoint == address(0) || w.endpoint() != lzEndpoint || w.token() != address(this)
+                || w.governor() != IBridgeWiring(bridgeSetter).governor() || w.treasury() != IBridgeWiring(ledger).treasury()
         ) revert InvalidMinter();
         return bridge;
     }
@@ -132,19 +131,9 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
         emit BridgeSet(bridge_);
     }
 
-    /// @notice Set the peg keeper minter once, by Parameters (`bridgeSetter`): at genesis by the wirer before the seal
-    /// (`setGenesisKeeper`, no timelock), otherwise through the 48h SET_KEEPER proposal.
-    function setKeeper(address keeper_) external {
-        if (msg.sender != bridgeSetter) revert Unauthorized();
-        if (keeper != address(0)) revert AlreadySet();
-        if (keeper_.code.length == 0) revert InvalidMinter();
-        keeper = keeper_;
-        emit KeeperSet(keeper_);
-    }
-
     function isMinter(address account) public view returns (bool) {
         return account != address(0)
-            && (account == ledger || account == migrator || account == bridge || account == keeper);
+            && (account == ledger || account == bridge || account == hub);
     }
 
     /// @notice Mint, by a minter. Returns true for LayerZero's `IMintableBurnable`.
@@ -157,7 +146,7 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
     /// @notice Burn from `from` without an allowance, by a minter (each minter only burns on an action
     /// `from` initiated through it, as v1's vault does, with one exception: the Ledger burns a Backstop sleeve's
     /// imdUSD as the standing bid's payment in a liquidation anyone may call, within the room the sleeve opened for
-    /// that bid). Returns true for `IMintableBurnable`.
+    /// that bid; the hub burns only its caller's balance or its own reserve). Returns true for `IMintableBurnable`.
     function burn(address from, uint256 amount) external returns (bool) {
         if (!isMinter(msg.sender)) revert Unauthorized();
         _burn(from, amount);

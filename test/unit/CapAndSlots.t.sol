@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {System} from "../utils/System.sol";
-import {SeatSystem} from "../utils/SeatSystem.sol";
-import {MockERC20, MockFeed, MockSeatFeed} from "../utils/Mocks.sol";
-import {MockSeatNFT, MockAgentAdapter} from "../utils/SeatMocks.sol";
+import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {ParametersBase} from "../../src/ParametersBase.sol";
 import {Parameters} from "../../src/Parameters.sol";
 import {GovernedByKind} from "../../src/GovernedByKind.sol";
@@ -16,7 +14,6 @@ import {LedgerBase} from "../../src/LedgerBase.sol";
 import {_pid} from "../utils/Pid.sol";
 import {Pricer} from "../../src/Pricer.sol";
 import {IFeed} from "../../src/interfaces/IFeed.sol";
-import {IImdAgentAdapter} from "../../src/seats/SeatAccount.sol";
 
 /// @notice A per-type BORROW price ceiling, and one pending proposal per kind.
 contract CapAndSlotsTest is System {
@@ -43,10 +40,10 @@ contract CapAndSlotsTest is System {
         simdFeed = new MockFeed(5e18);
         nhi = new MockFeed(0.98e18);
         _deploySystem(IERC20(address(new MockERC20("imdUSDv1", 18))));
-        _addIlk(ETH, address(weth), ethMedian, ethSpot, IFeed(address(0)), address(0), address(0), true, _risk(1.4e18, 1_000_000e18));
+        _addIlk(ETH, address(weth), ethMedian, ethSpot, address(0), address(0), true, _risk(1.4e18, 1_000_000e18));
         ParametersBase.Risk memory ir = _risk(1.7e18, 1_000_000e18);
         ir.chop = 0.2e18;
-        _addIlk(SIMD, address(simd), simdFeed, simdFeed, nhi, address(0), address(0), true, ir);
+        _addIlk(SIMD, address(simd), simdFeed, simdFeed, address(0), address(0), true, ir);
         params.seal();
         for (uint256 i; i < 3; ++i) {
             address u = [alice, bob, dave][i];
@@ -105,10 +102,12 @@ contract CapAndSlotsTest is System {
         assertEq(params.cap(ETH), 1500e18);
         params.lowerCap(ETH, 1200e18); // lower: instant
         assertEq(params.cap(ETH), 1200e18);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
+        uint256 r4Before105 = uint256(params.cap(ETH)); // not a lowering = a no-op, never a revert
         params.lowerCap(ETH, 1200e18); // not lower
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
+        assertEq(uint256(params.cap(ETH)), r4Before105, "no-op");
+        uint256 r4Before107 = uint256(params.cap(ETH)); // not a lowering = a no-op, never a revert
         params.lowerCap(ETH, 1300e18); // a raise is not instant
+        assertEq(uint256(params.cap(ETH)), r4Before107, "no-op");
         vm.expectRevert(ParametersBase.OutOfBounds.selector);
         params.lowerCap(ETH, 0); // never removed
         vm.expectRevert(ParametersBase.UnknownIlk.selector);
@@ -309,10 +308,10 @@ contract CapAndSlotsTest is System {
 
     function test_slots_twoKindsPendingAtOnceAppliedIndependently() public {
         uint8 brake = params.SET_UNBACKED_BRAKE();
-        uint8 lull = params.SET_MAX_LULL();
+        uint8 lull = params.SET_TARGET(); // was SET_MAX_LULL (kind 20, retired with the NHI lull)
         _propose(abi.encode(brake, uint64(0.02e18)));
         _skip(1 days);
-        _propose(abi.encode(lull, uint64(1 hours)));
+        _propose(abi.encode(lull, ETH, uint64(0.1e18)));
         assertEq(params.pendingKinds(), (uint256(1) << brake) | (uint256(1) << lull));
         // The no-argument forms refuse to guess.
         _skip(1 days);
@@ -333,7 +332,7 @@ contract CapAndSlotsTest is System {
         params.applyPending(lull);
         _skip(1 days);
         params.applyPending(); // one left: the no-argument form works again
-        assertEq(params.maxLull(), 1 hours);
+        assertEq(params.targetBuffer(ETH), 0.1e18);
         assertEq(params.pendingKinds(), 0);
         assertEq(params.pendingEta(), 0);
         assertEq(params.pending().length, 0);
@@ -347,7 +346,7 @@ contract CapAndSlotsTest is System {
         ParametersBase.Risk memory s = params.risk(SIMD);
         s.line = 2_000_000e18;
         bytes memory other = abi.encode(params.SET_RISK(), SIMD, s);
-        uint8 lull = params.SET_MAX_LULL();
+        uint8 lull = params.SET_TARGET(); // was SET_MAX_LULL (kind 20, retired with the NHI lull)
         uint8 setRisk = params.SET_RISK();
         vm.prank(governor);
         vm.expectRevert(GovernedByKind.ProposalPending.selector);
@@ -357,25 +356,27 @@ contract CapAndSlotsTest is System {
         vm.prank(governor);
         params.cancel(setRisk);
         _propose(other);
+        // Day 1 (hub P5): cancelling an empty slot is a no-op, not a revert, and touches no other slot.
         vm.prank(governor);
-        vm.expectRevert(GovernedByKind.NothingPending.selector);
         params.cancel(lull);
+        (, uint256 etaOther) = params.pendingOf(abi.decode(other, (uint8)));
+        assertGt(etaOther, 0, "another kind's proposal is untouched");
     }
 
     function test_slots_expiryIsPerSlot() public {
         uint8 brake = params.SET_UNBACKED_BRAKE();
-        uint8 lull = params.SET_MAX_LULL();
+        uint8 lull = params.SET_TARGET(); // was SET_MAX_LULL (kind 20, retired with the NHI lull)
         _propose(abi.encode(brake, uint64(0.02e18)));
         (, uint256 brakeEta) = params.pendingOf(brake);
         _skip(10 days);
-        _propose(abi.encode(lull, uint64(1 hours)));
+        _propose(abi.encode(lull, ETH, uint64(0.1e18)));
         (, uint256 lullEta) = params.pendingOf(lull);
         vm.warp(brakeEta + 14 days + 1);
         vm.expectRevert(abi.encodeWithSelector(GovernedByKind.Expired.selector, brakeEta));
         params.applyPending(brake);
         assertLe(block.timestamp, lullEta + 14 days);
         params.applyPending(lull); // its own clock: still live
-        assertEq(params.maxLull(), 1 hours);
+        assertEq(params.targetBuffer(ETH), 0.1e18);
         // The expired one keeps its slot (and lock) until cancelled.
         vm.prank(governor);
         vm.expectRevert(GovernedByKind.ProposalPending.selector);
@@ -386,17 +387,19 @@ contract CapAndSlotsTest is System {
     }
 
     function test_slots_batchLocksItsKinds() public {
-        uint8 cap = params.SET_KEEPER_CAP();
+        uint8 cap = params.SET_CAP(); // was SET_BUFFER_TARGET (kind 14, retired with the peg keeper's buffer)
         uint8 brake = params.SET_UNBACKED_BRAKE();
-        uint8 lull = params.SET_MAX_LULL();
+        uint8 lull = params.SET_TARGET(); // was SET_MAX_LULL (kind 20, retired with the NHI lull)
         uint8 batch = params.BATCH();
         ParametersBase.Risk memory r = params.risk(ETH);
         r.line = 2_000_000e18;
 
+        vm.prank(governor);
+        params.lowerCap(ETH, 1_000_000e18); // a first ceiling (instant), so a raise can be proposed
         // A kind pending alone cannot also ride in a batch.
-        _propose(abi.encode(cap, uint256(1_000e18)));
+        _propose(abi.encode(cap, ETH, uint256(1_500_000e18)));
         bytes[] memory items = new bytes[](2);
-        items[0] = abi.encode(cap, uint256(2_000e18));
+        items[0] = abi.encode(cap, ETH, uint256(2_000_000e18));
         items[1] = abi.encode(brake, uint64(0.02e18));
         vm.prank(governor);
         vm.expectRevert(GovernedByKind.ProposalPending.selector);
@@ -414,19 +417,19 @@ contract CapAndSlotsTest is System {
         params.propose(abi.encode(setRisk, ETH, r));
         vm.expectRevert(GovernedByKind.ProposalPending.selector);
         params.propose(abi.encode(batch, items)); // one batch at a time
-        params.propose(abi.encode(lull, uint64(1 hours))); // an unrelated kind is free
+        params.propose(abi.encode(lull, ETH, uint64(0.1e18))); // an unrelated kind is free
         vm.stopPrank();
 
         _skip(48 hours);
         params.applyPending(batch);
         assertEq(params.risk(ETH).line, 2_000_000e18);
         assertEq(params.unbackedBrake(), 0.02e18);
-        // Its locks are released; the lone keeper cap and lull are still pending on their own.
+        // Its locks are released; the lone cap raise and lull are still pending on their own.
         assertEq(params.locked(), (uint256(1) << cap) | (uint256(1) << lull));
         _propose(abi.encode(brake, uint64(0.03e18)));
         params.applyPending(cap);
         params.applyPending(lull);
-        assertEq(params.keeperCap(), 1_000e18);
+        assertEq(params.cap(ETH), 1_500_000e18);
     }
 
     function test_slots_batchMayCarryTheSameKindTwice() public {
@@ -460,54 +463,5 @@ contract CapAndSlotsTest is System {
         vm.stopPrank();
         assertEq(params.pendingKinds(), 0, "the batch carried SET_CAP on ETH: cancelled");
         assertEq(params.cap(ETH), 900e18);
-    }
-}
-
-/// @notice The cap on a seat type (04): the seat's USD price is capped for borrowing only.
-contract SeatCapTest is SeatSystem {
-    bytes32 constant ETH = "ETH";
-
-    MockSeatNFT nft;
-    MockFeed ethFeed;
-    MockSeatFeed median;
-    MockFeed spot;
-    address alice = makeAddr("alice");
-
-    function setUp() public {
-        vm.warp(1_800_000_000);
-        nft = new MockSeatNFT();
-        MockAgentAdapter adapter = new MockAgentAdapter();
-        ethFeed = new MockFeed(2000e18);
-        median = new MockSeatFeed(2e18, 150); // $4,000 a seat
-        median.setMaxAge(26 hours);
-        spot = new MockFeed(2e18);
-        _deploySystem(IERC20(address(new MockERC20("v1", 18))));
-        _addIlk(ETH, address(new MockERC20("WETH", 18)), ethFeed, ethFeed, IFeed(address(0)), address(0), address(0), true, _risk(1.4e18, 10_000_000e18));
-        _addSeatIlk(IERC721(address(nft)), IImdAgentAdapter(address(adapter)), median, spot, ethFeed, 40_000e18);
-        params.seal();
-        nft.mint(alice, 1);
-        vm.prank(alice);
-        nft.setApprovalForAll(address(seatJoin), true);
-    }
-
-    function _net(uint256 max) internal pure returns (uint256) {
-        return max * 365 days / (365 days + 0.08e18 * 7 days / 1e18) / 1e18 * 1e18;
-    }
-
-    function test_cap_onSeatType() public {
-        vm.prank(governor);
-        params.lowerCap(SEAT, 2_000e18); // $2,000 a seat for borrowing, market $4,000
-        Pricer.Quote memory q = pricer.quote(SEAT);
-        assertEq(q.borrow, 2_000e18);
-        assertGt(q.low, q.borrow);
-        vm.startPrank(alice);
-        seatJoin.deposit(1);
-        // 40% of $4,000 would be $1,600; at the cap it is $800.
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
-        ledger.open(SEAT, 0, Adjust(1e18, int256(_net(1_600e18)), 0.08e18, 0, 0, false, type(uint256).max, address(0)));
-        ledger.open(SEAT, 0, Adjust(1e18, int256(_net(800e18)), 0.08e18, 0, 0, false, type(uint256).max, address(0)));
-        vm.stopPrank();
-        (bool ok,) = ledger.healthy(_pid(SEAT, alice));
-        assertTrue(ok);
     }
 }

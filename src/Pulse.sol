@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 /// @notice A sequencer-outage grace for chains with no Chainlink L2 sequencer-uptime feed (Robinhood Chain).
 /// @dev The chain's own liveness, seen from inside: every core action (the Ledger's accrual, the Liquidator's mark and

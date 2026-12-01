@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import "forge-std/Test.sol";
 import {RateManager, IManagedLedger} from "src/managers/RateManager.sol";

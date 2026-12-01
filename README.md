@@ -1,5 +1,78 @@
 # imdUSD v2: audit snapshot
 
+## Day 1 (this snapshot: audit wave 6)
+
+This snapshot is the DAY-1 build of v2, "hub and spokes". It changes the single-Ledger design that the later sections
+describe (as audited in waves 1-5b); where the two differ, this section is right. No launch date is set and nothing
+here is deployed.
+
+- **Token.** `ImdUSD` has exactly three minters, each fixed once: the chain's core `Ledger` and the `MinterHub` (both
+  wired by the deployer), and one bridge, set once through `Parameters`' 48 h `SET_BRIDGE` and checked by
+  `ImdUSD.checkBridge` against the token's immutable LayerZero endpoint (`lzEndpoint`, a constructor argument) and this
+  chain's Parameters, Ledger, Safe and Treasury. The old peg keeper slot is gone and the v1 `Migrator` is no longer a
+  minter: it is a hub spoke. No owner, upgrade, pause or rescue.
+- **Core: blue chips only, one per chain (Ethereum, Robinhood Chain 4663, Base).** `Ledger` (+ `LedgerSettlement`),
+  `Pricer`, `Liquidator`, `Redeemer`, `Treasury`, `Parameters` (+ `ParametersRules`), `SavingsVault`, the blue `Backstop`
+  sleeve and its standing bid, Chainlink-priced types only (Ethereum: ETH, wstETH, cbBTC, WBTC, sUSDS and a USDC
+  MetaMorpho vault; 4663: ETH and staked USDG; Base: ETH, cbBTC, wstETH). Stripped out of the core (into the house, or
+  removed): swarm-priced feeds, NHI, the depth rule, the twin rule, the live payout leg, seats, stock tokens, `writeOff`,
+  the edge sleeve, the Allocator, PEG positions. Day-1 changes in the core: the unbacked brake also reads the hub
+  (`LedgerBase._checkBrake`: core bad debt less Treasury imdUSD, plus `hub.unbacked()` less
+  `min(exoticMargin, hub.exoticUnbacked())`, against `unbackedBrake x circulating()`; `Parameters.exoticMargin`, kind
+  28); the standing bid runs as a self-call inside a try (`Liquidator.standingBid`), so any revert in it falls back to
+  the caller path; every instant lower clamps and never reverts on a value that already stands, and drops the pending
+  proposal that would undo it; retired kinds are refused, alone and in a BATCH.
+- **Minter hub** (`src/hub/MinterHub.sol`). One governed contract, one row per spoke (16 for its life): a cap per row, a
+  total cap, and an exotic cap over the exotic rows. `used_s = outstanding_s + bad_s + covered_s`. A spoke mints inside
+  its room and burns its own balance; it reports losses (`reportLoss`), which the pooled reserve (spokes' fee shares,
+  `payReserve`) pays at once, non-exotic rows first; a reserve-paid loss stays counted against its row as `covered`
+  (no room comes back) until imdUSD is paid back into the reserve (`repayReserve`, anyone; the spoke's `restore`) or the
+  Safe releases it (`RELEASE_COVERED`, 48 h). The Safe can mark a suspected loss (`markLoss`) and freeze a row at once.
+  It deploys with its totals and no rows: every spoke arrives by a 48 h `ADD_SPOKE`.
+- **Spokes.**
+  - **Stable module** (`src/peg/StableModule.sol`, `ERC4626Adapter.sol`): 1:1 mint and exit against USDC and USDS
+    (Ethereum), USDG (4663) and USDC (Base). Minting only while the stable's Chainlink feed is fresh and in band, and was
+    in band over the reopen delay; exits always open (no pause), at a fee that rises as the liquid reserve falls. A leg's
+    reserve beyond its idle buffer may sit in one listed ERC-4626 vault through an adapter (sUSDS on Ethereum). The
+    imdUSD/stable pool's `PegHook` is FEE-ONLY now: it charges the toll on swaps away from $1 and sweeps it to the module
+    (no keeper mint, no buffer, no TWAP).
+  - **IMD house** (`src/house/`, Ethereum only): the audited v2 core of waves 1-5b, re-homed as an exotic hub spoke for
+    sIMD and identity.md seat loans. It mints only through `hub.mint` on a borrow, books interest (never minted), is
+    NOT redeemable (no Redeemer), and keeps its own `Parameters`, `Pricer`, `Treasury`, `Liquidator`, the swarm-priced
+    feeds, the depth rule, the seat auctions and the edge sleeve's first loss (paid in kind only inside
+    `Ledger.reportLoss`). It lends nothing new while it owes the hub anything. `src/house/{dex,earn,peg,stocks}`,
+    `managers/RateManager`, `SavingsVault`, `Pulse`, `MarketHoursFeed`, `MarketCalendar` and `Backstop.sell` are not
+    deployed with it.
+  - **Fixed loans** (`src/spokes/FixedLoans.sol`, Ethereum only): imdUSD lent against sIMD for a fixed term at a price
+    governance sets; no feed, no liquidation. After expiry and a grace anyone forfeits a loan and its shares sell by a
+    falling-price lot; a lot's loss is reported to the hub.
+  - **Morpho lender** (`src/morpho/`) with the stock oracle (`src/stocks/StockOracle.sol`, `MarketCalendar2.sol`): on
+    4663 it mints imdUSD into Morpho markets of Robinhood stock tokens. NOT IN WAVE 6 (its off-market-hours rule is
+    not decided). Base deploys a blue-chip lender with no market and no hub row.
+  - **Migrator** (v1 -> v2, 1:1), an exotic spoke, added last and small.
+- **Bridge** (`src/bridge/ImdBridge.sol`): the wave-5 bridge, with several routes. Topology is a star: every chain links
+  to Ethereum only (`script/LzPaths.sol` declares chains and paths; `script/launch/BridgeBatch.s.sol` writes each path's
+  Safe files). Every limit, meter, breaker, delay and hold is per path; one pending proposal slot is shared.
+- **Governance.** A 2-of-3 Safe per chain (no guardian, no separate freezer): every loosening waits 48 h and is
+  re-validated at apply, every tightening is instant.
+
+**Wave 6 panels** (each objective names its files and its BUILD line): 1 the hub and the core's day-1 changes, 2 the
+stable module and the toll, 3 the IMD house as deployed, 4 fixed loans, 5 the bridge (a re-check). Not in this wave: the
+Morpho lender and stock oracle, the keepers, the launch tooling.
+
+**Launch numbers are PLACEHOLDERS.** Every cap, line, limit, seed minimum, margin and fee in the launch configs
+(`script/DeployConfig.sol`, `script/LzPaths.sol`) that governance has not yet set is marked `PLACEHOLDER(...)` in the
+source. A placeholder's size is not a finding; a property that fails at a value governance may set is.
+
+**No rehearsal of the day-1 launch has been run.** The fork suites deploy the day-1 configs on forks of each chain, but
+the staged launch (deploy, the Safe's files, opening the bridge) has not been rehearsed end to end, and the launch
+tooling is not in this repository.
+
+The rest of this README up to "Audit history" describes the v2 core as audited in waves 1-5b; that code now lives on
+as the blue-chip core plus the house, and its launch plan (12-07, a beta) is superseded by this section.
+
+## Before day 1 (waves 1-5b)
+
 imdUSD v2 is a modular, over-collateralised CDP stablecoin. One multi-collateral `Ledger` keeps every position. Each
 borrower sets their own interest rate, and imdUSD is redeemable against the lowest-rate positions first, in the style of
 Liquity v2, with a per-type decaying redemption fee. Collateral is priced by `Pricer` from two legs per type: Chainlink
@@ -97,24 +170,32 @@ not public).
 
 ## Build and test
 
-Requires Foundry 1.9 (solc 0.8.26, `via_ir`, `bytecode_hash = "none"`). Dependencies are vendored under `lib/`; no
+Requires Foundry 1.9 (solc 0.8.38, `via_ir`, `bytecode_hash = "none"`). Dependencies are vendored under `lib/`; no
 network is needed for the offline suites.
 
 ```bash
 forge build                                                    # solc via_ir: a clean build takes a long time
-forge test --no-match-path 'test/fork/*'                       # offline: unit + invariant suites (1,613 tests)
-forge build --use solar && forge test --use solar --no-match-path 'test/fork/*'   # fast dev loop (see below)
+forge test --no-match-path 'test/*fork/*'                      # offline: unit + invariant suites (1,632 tests)
+forge build --use solar && forge test --use solar --no-match-path 'test/*fork/*'   # fast dev loop (see below)
+
+# One panel's suites (the BUILD line of each wave-6 objective), e.g. the hub:
+forge test --use solar --match-path 'test/{unit/{MinterHub,AuditD1ExoticMargin,AuditD1ReserveOrder,AuditD1BidFallback,AuditD1InstantLowers,AuditD1Layout}.t.sol,invariant/HubInvariants.t.sol}'
 
 # Fork suites: one file at a time, single-threaded (in parallel, set-up calls hit RPC rate limits)
 MAINNET_RPC_URL=<archive rpc> forge test --match-path test/fork/Deploy.t.sol --threads 1
-MAINNET_RPC_URL=<archive rpc> forge test --match-path test/fork/DeployBeta.t.sol --threads 1
+BASE_RPC_URL=<rpc> MAINNET_RPC_URL=<rpc> forge test --match-path test/fork/BasePaths.fork.t.sol --threads 1
 ROBINHOOD_RPC_URL=<rpc> forge test --match-path test/fork/Robinhood.t.sol --threads 1
+
+# Mutation checks (each row edits the source, runs the suites under Solar and restores the file with git checkout):
+python3 -I test/fixtures/fixed-loans/mutants.py      # also test/fixtures/{hub,stable-module,morpho-lender}/mutants.py
 ```
 
 `--use solar` builds in seconds and is fine for iterating, but Solar has accepted syntax that solc rejects; confirm
-anything you rely on with solc. Fork suites without their RPC variable skip. The Robinhood suites
-(`Robinhood*.t.sol`) need `ROBINHOOD_RPC_URL`; every other fork file needs `MAINNET_RPC_URL` (an archive node for the
-files that pin a block).
+anything you rely on with solc. Fork suites skip when their RPC variable is unset (`REQUIRE_FORK=1` makes them fail
+instead): `MAINNET_RPC_URL` (an archive node for the files that pin a block), `BASE_RPC_URL`, `ROBINHOOD_RPC_URL`.
+Layout: `test/unit`, `test/invariant`, `test/fork` hold the core, hub, spokes and bridge suites; `test/house/` the
+house's (the audited suites of waves 1-5b, re-homed); `test/diff/` a differential fuzz of the core strip against a
+frozen copy of the pre-strip system (`test/diff/before/`). The default profile's `fs_permissions` are read-only.
 
 ## Audit history
 
@@ -132,12 +213,31 @@ and are folded into the judges'. None of these is a third-party audit firm.
 | 4 | 2026-11-15 | Public audit, wave 4: price design C, the LayerZero bridge, Robinhood stock tokens | `67eadea` | [`0cb1541e`](https://explorer.imd.fun/jobs/0cb1541e-5d63-4866-815a-425703d326e1) [`34e546c2`](https://explorer.imd.fun/jobs/34e546c2-837d-46c9-8a21-0671ec934a8b) [`549dae1c`](https://explorer.imd.fun/jobs/549dae1c-abf5-4fad-9d13-d4571492dd9b) | price 0 / 0 / 2 / 4 / 0; bridge 0 / 2 / 1 / 9 / 2; stocks 0 / 2 / 2 / 4 / 1 | In `422a337` (the fifth commit); tests `AuditW4*`, each with a property test that fails on `67eadea`; the bridge then moved to holds with no guardian (`BridgeHold.t.sol`). |
 | 4k | 2026-11-15 | Public audit of the v2 keeper (an off-chain process with no on-chain rights), in [imdusd/imdusd-v2-keeper-audit](https://github.com/imdusd/imdusd-v2-keeper-audit) | `e53d362` | [`ae48df88`](https://explorer.imd.fun/jobs/ae48df88-ca87-40e8-b8c2-5ed739b81de5) | 0 / 2 / 8 / 2 / 1 | Fixed, with the judge's proofs kept as regression tests; published as the keeper repository's second commit. |
 | 5 | 2026-11-18 | Public audit, wave 5: four panels (the bridge and its Safe batches, Robinhood Chain core and stocks, a price re-check, the keeper) | `422a337` (keeper `f30a9d0`) | [`74838ad4`](https://explorer.imd.fun/jobs/74838ad4-d315-4e51-a299-0a67060f493e) [`ec9fe0d5`](https://explorer.imd.fun/jobs/ec9fe0d5-bd7a-4f65-8810-7b6cdf3223cc) [`a25568fd`](https://explorer.imd.fun/jobs/a25568fd-be59-4392-9008-91c77729bd94) [`76be5a3d`](https://explorer.imd.fun/jobs/76be5a3d-63b6-41b6-8331-0b711566dd39) | bridge 0 / 0 / 2 / 6 / 1; stocks 0 / 0 / 3 / 3 / 0; price 0 / 1 / 2 / 1 / 2; keeper 0 / 4 / 10 / 10 / 1 (5 high / 17 medium / 20 low in all) | Contracts in this snapshot (the sixth commit); tests `AuditW5Bridge*`, `AuditW5Price*`, `AuditW5Stock*`, each with a property test that fails on `422a337`; then a review of the fixes, whose findings are fixed here too. Keeper fixes go to the keeper repository. |
-| 5b | 2026-11 | Public audit, wave 5b: re-check of the wave-5 fixes | this snapshot | (pending) | | |
+| 5b | 2026-11 | Public audit, wave 5b: re-check of the wave-5 fixes | `07b1a00` | not run (superseded by the day-1 build) | | The bridge re-check moved into wave 6 (panel 5). |
+| 6 | 2026-12 | Public audit, wave 6: the day-1 build: the hub and the core's day-1 changes, the stable module and the toll, the IMD house as deployed, fixed loans, the bridge (re-check) | this snapshot | (pending) | | |
 
 The "Known issues" and "What changed since" sections below list, wave by wave, what each audit found that we accept and
 what each snapshot changed.
 
-## Audit scope
+## Audit scope (wave 6, day 1)
+
+Five panels; each objective names its files, properties and BUILD line. nSLOC by the rule below (whole files).
+
+| Panel | Contracts | nSLOC |
+|---|---|---|
+| 1. Hub and core changes | `src/hub/MinterHub.sol`, `IMinterHub.sol`; `src/ImdUSD.sol` (minters, `lzEndpoint`, `checkBridge`); the core's day-1 changes in `LedgerBase` (`_checkBrake`), `Parameters` / `ParametersBase` / `ParametersRules` (`exoticMargin`, instant lowers, retired kinds), `Liquidator` (`standingBid`) | 474 + 267 + 1,136 |
+| 2. Stable module and toll | `src/peg/StableModule.sol`, `IStableModule.sol`, `ERC4626Adapter.sol`, `PegHook.sol` | 1,011 |
+| 3. IMD house, as deployed | `src/house/` except `dex/`, `earn/`, `peg/`, `stocks/`, `managers/`, `SavingsVault`, `Pulse`, `MarketHoursFeed`, `MarketCalendar` (and `Backstop.sell`, not reachable); vendored `src/house/vendor/optimism` | 5,536 + 349 vendored |
+| 4. Fixed loans | `src/spokes/FixedLoans.sol` | 444 |
+| 5. Bridge (re-check) | `src/bridge/ImdBridge.sol`, `ImdUSD.checkBridge`, `script/LzPaths.sol`, `script/launch/BridgeBatch.s.sol` | 775 + 419 |
+
+Not in wave 6: `src/morpho/` and `src/stocks/` (978 nSLOC; parked), the keepers, the launch tooling. Compile-only, out
+of scope: `script/launch/LaunchBase.sol` and `script/launch/SafeBatch.s.sol` (BridgeBatch imports them). Out of scope:
+`test/`, `lib/`, `script/` other than the files named, unless a finding in scope reaches through them; the deploy
+scripts (`script/deploy/Stage*.sol`, `script/house/`) are worth reading for what is set at genesis and what is left
+to governance.
+
+## Audit scope (waves 4-5b, kept for reference)
 
 nSLOC per area: Solidity source lines left after removing `//` and `/* */` comments and blank lines, counted per file
 with a small script (the same rule as `cloc`'s code lines; pragma and import lines count). This rule gives slightly
@@ -290,6 +390,73 @@ reading for the wiring (`script/deploy/Stage*.sol`): what is set at genesis and 
 ## Known issues and accepted risks
 
 Items below are known and do not need to be reported unless you find a materially worse consequence.
+
+### Known issues of the day-1 build (added for wave 6)
+
+Hub and core:
+
+- `ImdUSD.checkBridge` trusts the candidate's own views: a contract written to report the right wiring passes. It is
+  caught only by reading the candidate during `SET_BRIDGE`'s 48 h.
+- There is no instant way to lower a capped chain's line (only `SET_CHAIN_LINE`, 48 h).
+- The hub has 16 rows for its life; a row is never reused.
+- On the standing-bid (sleeve) path the liquidator is paid only the marker's chip (10% of the penalty), so on Ethereum
+  at high gas small positions are left to the keeper (dust is 100 imdUSD).
+- The mark quirk: covering a marked row's bad debt raises the braked amount by at most the reserve burned.
+- `restore` is the spoke's own word: it turns its bad debt back into outstanding with no burn, and its covered loss
+  back by a hub mint into the reserve of at most what the reserve burned for it.
+
+Stable module and toll:
+
+- The three wave-1 toll lows are accepted (job `561e7d5b-d64f-4233-9443-9761bd51546c`): a push split into pieces pays
+  about a third of the toll; a swap that ends past $1 pays on its whole amount; exact-output swaps pay about 4% less at
+  the cap.
+- An unreadable feed round (a new phase's first round, `updatedAt` 0) ends the round history the reopen delay reads.
+- An unreadable vault makes a leg's reserve and `assets()` read idle only, with no flag.
+- A listed adapter is trusted code: it may hold up to 80% of a leg's reserve.
+- An exit reads no feed: the dearer stable's premium over $1 is not bounded by the module.
+- A false `reportLoss` or `abandonVault` by the Safe spends hub reserve (and halts the leg).
+- With two legs halted, one leg's loss blocks the other's REOPEN until it is settled or released.
+
+IMD house:
+
+- One wei of sIMD sent to the house `Join` in a block (`addFor`) makes that block's `viaAsset` unwraps revert (sIMD's
+  one-block hold).
+- In the in-kind first loss, a token that cannot be priced or sent is skipped, and that part is never owed by the
+  sleeve again (the Treasury's imdUSD, the reserve and the hub take it in order).
+- House liquidation pay vs mainnet gas: on the standing-bid path the caller earns the chip (2% of the repay on SIMD),
+  on the caller path about 10%; SIMD dust is 100 imdUSD, so in a crash with high gas small positions are left to the
+  keeper.
+- EDGE SLEEVE LISTING RULE (governance, not checkable on chain; `Backstop.addIlk`'s NatSpec and the operator runbook):
+  the edge sleeve lists only collateral tokens whose transfer hands control to nobody (no hooks, callbacks or
+  calling-out transfers). Day 1 lists sIMD only. Every in-kind reentrancy found so far needed a token that calls out.
+
+Fixed loans:
+
+- The protocol is short a put on sIMD (accepted), bounded by the spoke's hub cap.
+- The borrower may buy her own lot.
+- `lowerLendPrice(0)` is final: a raise is at most +25% of the price in force, which never leaves 0.
+- Opening is not guaranteed: a stranger can use up the daily bucket and the surge limit for the fee.
+- Operator duty (the operator runbook, not public): the Safe sells the unsold shares a lot sends to the Treasury and
+  repays the reserve with `repayReserve`.
+
+Bridge:
+
+- The rule that in-limit traffic cannot trip a path (`L x (1 + 4 days / window) <= B`) lives in `script/LzPaths.sol`
+  and the keeper, not in the contract: a `SET_PATH`, `SET_DELAY` or `tighten` can break it.
+- Before `SET_BRIDGE` applies, inbound messages queue; an OPEN path's matured claims then all pay at `SET_BRIDGE` (the
+  launch files keep every path paused until then).
+- One pending proposal slot is shared by every path (a `tighten` fails a multi-path `SET_DELAY` BATCH).
+- Raising a path's enforced `lzReceive` gas is a `SET_PATH` on a set path, which restarts the instant allowance empty:
+  about a day of honest inbound transfers queue for the delay.
+- The contract's confirmation floor (20 from chains other than Ethereum) is seconds on Base and 4663; the real figures
+  (9,000 / 18,000) are only in `script/LzPaths.sol`, so a later `SET_CONFIG` between the two would pass the contract.
+- A path opened at one end before the other strands senders until the far end's UNPAUSE applies (the two B3 files are
+  applied together).
+
+Launch: every launch number that governance still has to set is a `PLACEHOLDER` (see "Day 1"), and no day-1 rehearsal
+has been run.
+
+### Known issues of the core before day 1 (waves 1-5b)
 
 - The unbacked-supply brake stops new debt but not the peg keeper's mint, which is bounded only by `keeperCap`.
 - Governed raises of lines, depth and `mat` have no per-step size bound beyond the timelock; the migrator line is not
@@ -824,6 +991,19 @@ Stock tokens:
   silence alert (critical well before 6 days) is; on a volatile ticker (MSTR, CRCL, TSLA) an unalerted dead feed could
   miss a move beyond the mat's buffer. `CL_MAX_AGE` (25 h) stays for the non-stock feeds (the peg quote feed and the
   other Chainlink nodes).
+
+### What changed since the wave-5b snapshot (07b1a00)
+
+The ninth commit of this repository is the day-1 build (see "Day 1"). Briefly: the core was stripped to blue chips and
+its swarm, depth, seat, stock, edge-sleeve, Allocator and PEG mechanisms moved with the audited code into `src/house/`
+(an exotic hub spoke); new `src/hub/` (MinterHub), `src/peg/StableModule.sol` + `ERC4626Adapter.sol`, a fee-only
+`PegHook`, `src/spokes/FixedLoans.sol`, `src/morpho/` + `src/stocks/StockOracle.sol` / `MarketCalendar2.sol` (not in
+wave 6); `ImdUSD` minters are Ledger, hub and one bridge, with an immutable `lzEndpoint`; the bridge serves several
+paths, declared in `script/LzPaths.sol` (a star on Ethereum), with launch values raised per path; Base is a third
+chain; the compiler is solc 0.8.38 (v4-core's `PoolManager.sol` pragma widened to `^0.8.26`, lib/v4-core/PROVENANCE.md).
+Removed from the snapshot with the old layout: `script/launch/Safe4663.s.sol` (the Safe on 4663 is now created by the
+launch tooling, not public). Every fix from two internal reviews and from the framing reviews before wave 6 is in, each
+with a test (`AuditD1*`, `AuditW6*`, `ConfirmR*`; mutation checks under `test/fixtures/*/mutants.py`).
 
 ### What changed since the seventh commit (0a471c8)
 

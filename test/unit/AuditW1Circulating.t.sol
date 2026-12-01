@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Modules} from "test/utils/Modules.sol";
 import {Test} from "forge-std/Test.sol";
@@ -16,7 +16,6 @@ import {Ledger} from "src/Ledger.sol";
 import {IPulse} from "src/LedgerBase.sol";
 import {Redeemer} from "src/Redeemer.sol";
 import {Liquidator} from "src/Liquidator.sol";
-import {Migrator} from "src/Migrator.sol";
 import {Join} from "src/Join.sol";
 import {IFeed} from "src/interfaces/IFeed.sol";
 import {Adjust} from "src/interfaces/IPositions.sol";
@@ -105,7 +104,7 @@ contract AuditW1CirculatingTest is Test {
     CiReceiver recv;
 
     function setUp() public {
-        usd = new ImdUSD(address(this), 100_000e18);
+        usd = new ImdUSD(address(this), 100_000e18, address(0));
         minter = new CiMinter();
         usd.wire(address(minter), address(new CiMinter()), address(new CiMinter()));
         minter.mint(usd, address(this), 1_000_000e18);
@@ -146,7 +145,7 @@ contract AuditW1CirculatingTest is Test {
     /// End to end on the Ledger: the borrower repays its debt with a flash loan; circulating() inside is the real supply.
     function test_ledgerRepayInsideALoanDoesNotDeflateCirculating() public {
         vm.warp(1_800_000_000);
-        ImdUSD u = new ImdUSD(address(this), 100_000e18);
+        ImdUSD u = new ImdUSD(address(this), 100_000e18, address(0));
         Parameters params = Modules.newParameters(makeAddr("gov"), address(this));
         Pricer pricer = new Pricer(params);
         Treasury treasury = new Treasury(makeAddr("gov"), IERC20(address(u)), address(this));
@@ -154,7 +153,7 @@ contract AuditW1CirculatingTest is Test {
         Ledger ledger = Modules.newLedger(u, params, pricer, address(treasury), address(this), IPulse(address(0)), nft);
         nft.bind(address(ledger));
         ledger.wire(address(new Redeemer(ledger)), address(new Liquidator(ledger, pricer)));
-        u.wire(address(ledger), address(new Migrator(IERC20(address(new CiTok())), u, params)), address(params));
+        u.wire(address(ledger), address(Modules.newHub(u, makeAddr("gov"), address(treasury))), address(params));
         params.wire(address(ledger), address(u));
         treasury.wire(ICoverable(address(ledger)));
         CiTok weth = new CiTok();
@@ -164,13 +163,11 @@ contract AuditW1CirculatingTest is Test {
         params.addGenesisIlk(
             "ETH",
             ParametersBase.Config({
-                token: address(weth), join: address(join), median: feed, spot: feed, nhi: IFeed(address(0)),
-                yieldRate: address(0), pegAggregator: address(0), liveSpot: IFeed(address(0)), redeemable: true,
-                auction: false
+                token: address(weth), join: address(join), median: feed, spot: feed, yieldRate: address(0), pegAggregator: address(0), redeemable: true
             }),
             ParametersBase.Risk({
                 mat: 1.5e18, chop: 0.1e18, cut: 0.5e18, chip: 0.1e18, rateFloor: 0.01e18, yieldFee: 0, skew: 0.05e18,
-                pegFloor: 0, line: 1_000_000e18, dust: 100e18, redeemFloor: 0.005e18, redeemDivisor: 16, redeemCap: 0
+                pegFloor: 0, line: 1_000_000e18, dust: 100e18, redeemFloor: 0.005e18, redeemDivisor: 16
             })
         );
         params.seal();

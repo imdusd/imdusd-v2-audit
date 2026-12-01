@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {W5Bridge} from "../utils/W5Bridge.sol";
 import {Origin} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
@@ -29,7 +29,7 @@ contract AuditW5BridgeUnblockClassTest is W5Bridge {
 
     /// UNVOID: a voided payload brought back runs; it must not mint at once.
     function test_unvoidedPayloadQueues() public {
-        uint256 f = _forge(5_000e18);
+        uint256 f = _forge(20_000e18);
         bytes32 h = _hash(f);
         vm.prank(safe);
         rh.voidPayload(h);
@@ -37,12 +37,12 @@ contract AuditW5BridgeUnblockClassTest is W5Bridge {
         _governRh(abi.encode(uint8(11), _hash(f)));
         assertTrue(homeEp.deliver(f));
         assertEq(rhTok.balanceOf(attacker), 0, "an unvoided payload minted at once");
-        assertEq(rh.queued(), 5_000e18);
+        assertEq(rh.queued(), 20_000e18);
     }
 
     /// RELEASE with the held hash (48 h, inside the hold): queued, not minted.
     function test_releasedPayloadQueues() public {
-        uint256 f = _forge(5_000e18);
+        uint256 f = _forge(20_000e18);
         (uint64 n,) = _origin(f);
         vm.prank(safe);
         rh.hold(HOME, n);
@@ -53,14 +53,14 @@ contract AuditW5BridgeUnblockClassTest is W5Bridge {
 
     /// A hold's expiry (72 h, no human act): queued, not minted.
     function test_expiredHoldQueues() public {
-        uint256 f = _forge(5_000e18);
+        uint256 f = _forge(20_000e18);
         (uint64 n,) = _origin(f);
         vm.prank(safe);
         rh.hold(HOME, n);
         _warp(72 hours);
         assertTrue(homeEp.deliver(f));
         assertEq(rhTok.balanceOf(attacker), 0, "an auto-released hold minted at once");
-        assertEq(rh.queued(), 5_000e18);
+        assertEq(rh.queued(), 20_000e18);
     }
 
     /// A SET_PATH that only shortens the inbound window: packets held back by RateLimited run at once into a full meter.
@@ -69,7 +69,7 @@ contract AuditW5BridgeUnblockClassTest is W5Bridge {
         _warp(1 days);
         (, bool ok) = _forgeRun(LIM); // the inbound limit used up (queued: above C)
         assertTrue(ok);
-        uint256 s = _forge(5_000e18);
+        uint256 s = _forge(20_000e18);
         assertFalse(homeEp.deliver(s), "RateLimited");
         bytes memory p = abi.encode(uint8(1), HOME, _b32(address(home)), LIM, uint256(1 days), LIM, uint256(1 hours), bytes(""));
         _governRh(p); // inbound window 1 day -> 1 hour: the limit refilled long before the apply
@@ -82,7 +82,7 @@ contract AuditW5BridgeUnblockClassTest is W5Bridge {
     function testFuzz_unblockedPacketWithinTheRate(uint8 route, uint256 t) public {
         route = uint8(bound(route, 0, 5));
         t = bound(t, 0, 2 days);
-        uint256 f = _forge(2_000e18);
+        uint256 f = _forge(8_000e18);
         (uint64 n,) = _origin(f);
         bytes32 h = _hash(f);
         if (route == 0) {

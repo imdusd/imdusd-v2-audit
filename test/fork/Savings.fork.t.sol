@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -118,7 +118,7 @@ contract SavingsForkTest is Test {
         (uint128 debt2,,,, uint128 bad) = d.ledger.ilkState(ilk);
         assertEq(
             d.usd.totalSupply(),
-            uint256(debt2) + bad + d.ledger.reserveBacked() + d.migrator.outstanding() + d.hook.outstanding(),
+            uint256(debt2) + bad + d.ledger.reserveBacked() + d.hub.totalUsed() - d.hub.totalCovered(),
             "supply"
         );
     }

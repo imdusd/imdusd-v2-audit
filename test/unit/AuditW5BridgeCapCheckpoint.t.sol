@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {W5Bridge} from "../utils/W5Bridge.sol";
 
@@ -13,16 +13,16 @@ contract AuditW5BridgeCapCheckpointTest is W5Bridge {
         _setUpW5();
     }
 
-    /// The judge's sequence: a raise to 60,000 proposed; at ETA - 2 h a 5,000 message fills the meter; at ETA it applies.
+    /// The judge's sequence: a raise to 240,000 proposed (x4 with the 2026-11-30 numbers); at ETA - 2 h a C message fills the meter; at ETA it applies.
     function test_raisedCapDoesNotDecayThePastAtTheNewRate() public {
-        _proposeRh(_setDelayP(60_000e18, D, B, 0));
+        _proposeRh(_setDelayP(240_000e18, D, B, 0));
         _warp(46 hours);
-        (, bool ok) = _forgeRun(5_000e18);
+        (, bool ok) = _forgeRun(C);
         assertTrue(ok);
         assertEq(rh.availableInstant(HOME), 0, "full");
         _warp(2 hours);
         rh.applyPending();
-        uint256 expected = 60_000e18 - (5_000e18 - uint256(5_000e18) * 2 / 24);
+        uint256 expected = 240_000e18 - (C - C * 2 / 24);
         assertLe(rh.availableInstant(HOME), expected, "raise freed more than its headroom");
     }
 
@@ -31,8 +31,8 @@ contract AuditW5BridgeCapCheckpointTest is W5Bridge {
     function testFuzz_capChangeFreesNothingAtOnce(uint256 newCap, uint256 fill, uint256 gap, uint256 t, bool instant)
         public
     {
-        newCap = bound(newCap, 0, 200_000) * 1e18;
-        fill = bound(fill, 10, 5_000) * 1e18;
+        newCap = bound(newCap, 0, 800_000) * 1e18;
+        fill = bound(fill, 10, 20_000) * 1e18;
         (, bool ok) = _forgeRun(fill);
         assertTrue(ok);
         if (instant) {

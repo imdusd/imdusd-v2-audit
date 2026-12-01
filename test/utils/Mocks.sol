@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {ERC4626} from "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
@@ -50,7 +50,7 @@ contract MockUSDG is MockERC20 {
 }
 
 /// @notice A settable feed. `set` stamps it now; `setStale` forces staleness; `setMaxAge` changes its life (1 hour
-/// by default; the seat median leaf lives 26 hours).
+/// by default).
 contract MockFeed is IFeed {
     /// @dev Stage 2 refuses an EXISTING feed that does not prove a capped stale allowance.
     uint256 public constant MAX_ALLOWANCE_BPS = 20_000;
@@ -84,33 +84,6 @@ contract MockFeed is IFeed {
 
     function isStale() external view returns (bool) {
         return stale || value == 0 || block.timestamp - at > maxAge;
-    }
-}
-
-/// @notice A seat median leaf: a MockFeed that also carries the attestation's figure (distinct seats sold).
-contract MockSeatFeed is MockFeed {
-    uint256 public latestFigure;
-
-    constructor(uint256 v, uint256 figure) MockFeed(v) {
-        latestFigure = figure;
-    }
-
-    function setFigure(uint256 f) external {
-        latestFigure = f;
-    }
-
-    uint64 private relayedAt;
-
-    /// @notice Relay now an attestation signed at `signedAt` (a held or late-relayed attestation).
-    function relay(uint256 v, uint64 signedAt) external {
-        set(v);
-        at = signedAt;
-        relayedAt = uint64(block.timestamp);
-    }
-
-    /// @notice As SwarmFeed.acceptedAt: the relay time (a plain `set` relays at its own signature time).
-    function acceptedAt() external view returns (uint64) {
-        return relayedAt > at ? relayedAt : at;
     }
 }
 
@@ -160,10 +133,37 @@ contract MockLiveAggregator {
         broken = b;
     }
 
+    // Opt-in round history (`push`): once a round is pushed, latestRoundData returns the newest pushed round with its own
+    // timestamp, and getRoundData serves the older ones (Chainlink's proxy rounds within one phase). Without `push` the
+    // feed is the old moving one (round 1, always `age` old) and has no history.
+    struct Round {
+        int256 answer;
+        uint256 at;
+    }
+
+    mapping(uint80 => Round) internal rounds;
+    uint80 public latestId;
+
+    function push(int256 a) external {
+        answer = a;
+        rounds[++latestId] = Round(a, block.timestamp);
+    }
+
     function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80) {
         require(!broken, "broken feed");
+        if (latestId != 0) {
+            Round memory r = rounds[latestId];
+            return (latestId, r.answer, r.at, r.at, latestId);
+        }
         uint256 t = block.timestamp - age;
         return (1, answer, t, t, 1);
+    }
+
+    function getRoundData(uint80 id) external view returns (uint80, int256, uint256, uint256, uint80) {
+        require(!broken, "broken feed");
+        Round memory r = rounds[id];
+        require(r.at != 0, "No data present");
+        return (id, r.answer, r.at, r.at, id);
     }
 }
 

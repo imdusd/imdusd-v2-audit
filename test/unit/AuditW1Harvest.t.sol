@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Modules} from "test/utils/Modules.sol";
 import {Test} from "forge-std/Test.sol";
@@ -15,7 +15,6 @@ import {Ledger} from "src/Ledger.sol";
 import {IPulse} from "src/LedgerBase.sol";
 import {Redeemer} from "src/Redeemer.sol";
 import {Liquidator} from "src/Liquidator.sol";
-import {Migrator} from "src/Migrator.sol";
 import {Join} from "src/Join.sol";
 import {IFeed} from "src/interfaces/IFeed.sol";
 import {Adjust} from "src/interfaces/IPositions.sol";
@@ -65,7 +64,7 @@ contract AuditW1HarvestTest is Test {
 
     function setUp() public {
         vm.warp(1_800_000_000);
-        usd = new ImdUSD(address(this), 10_000_000e18);
+        usd = new ImdUSD(address(this), 10_000_000e18, address(0));
         params = Modules.newParameters(governor, address(this));
         Pricer pricer = new Pricer(params);
         treasury = new Treasury(governor, IERC20(address(usd)), address(this));
@@ -75,8 +74,7 @@ contract AuditW1HarvestTest is Test {
         Redeemer redeemer = new Redeemer(ledger);
         liquidator = new Liquidator(ledger, pricer);
         ledger.wire(address(redeemer), address(liquidator));
-        Migrator migrator = new Migrator(IERC20(address(new HvTok("v1"))), usd, params);
-        usd.wire(address(ledger), address(migrator), address(params));
+        usd.wire(address(ledger), address(Modules.newHub(usd, governor, address(treasury))), address(params));
         params.wire(address(ledger), address(usd));
         treasury.wire(ICoverable(address(ledger)));
 
@@ -111,17 +109,13 @@ contract AuditW1HarvestTest is Test {
                 join: address(join),
                 median: feed,
                 spot: feed,
-                nhi: IFeed(address(0)),
                 yieldRate: address(rate),
                 pegAggregator: address(0),
-                liveSpot: IFeed(address(0)),
-                redeemable: true,
-                auction: false
+                redeemable: true
             }),
             ParametersBase.Risk({
                 mat: mat, chop: chop, cut: 0.5e18, chip: 0.1e18, rateFloor: floor, yieldFee: 0.1e18,
-                skew: 0.05e18, pegFloor: 0, line: line, dust: 100e18, redeemFloor: 0.005e18, redeemDivisor: 2,
-                redeemCap: 0
+                skew: 0.05e18, pegFloor: 0, line: line, dust: 100e18, redeemFloor: 0.005e18, redeemDivisor: 2
             })
         );
     }

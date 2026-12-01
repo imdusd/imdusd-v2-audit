@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
+
+import {LzPaths} from "../../script/LzPaths.sol";
 
 import {W4Bridge} from "../utils/W4Bridge.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
@@ -8,16 +10,15 @@ import {Governed} from "../../src/Governed.sol";
 /// @notice The queue circuit breaker.
 ///  B1 With no human action a forged stream makes at most 4C + QUEUE_BREAKER spendable on a path in any 72 h (the fuzzed
 ///     bound is AuditW5BridgeBreakerProps; here the mechanism): past QUEUE_BREAKER queued within the breaker window (the
-///     current UTC day and the BREAKER_DAYS - 1 before it) the path trips and no claim runs. With QUEUE_BREAKER 50,000
-///     (whales) that bound is 70,000, above the 4663 line by decision (AuditW4BridgeInLimitLine).
-/// Amounts derive from QUEUE_BREAKER and DELAY_THRESHOLD. The inbound limit (L, 50,000/day) lets at most L in flight at
-/// once, so queueing past QUEUE_BREAKER (= L) takes two messages GAP apart inside the same breaker window
-/// (`_queuePast`).
+///     current UTC day and the BREAKER_DAYS - 1 before it) the path trips and no claim runs. With QUEUE_BREAKER 100,000
+///     (2026-11-30; 25,000 since 2026-11-25) that bound is 140,000, above the 4663 line by decision (AuditW4BridgeInLimitLine).
+/// Amounts derive from QUEUE_BREAKER and DELAY_THRESHOLD. The inbound limit (L, a harness 200,000/day) lets at most L in flight at
+/// once; `_queuePast` splits what it queues into messages GAP apart inside the same breaker window when one would not fit.
 ///  B2 Honest claims are never lost: a tripped path's claims resume after the timelocked RESET_BREAKER, with no expiry.
 ///  B3 Nobody resets the breaker instantly: only RESET_BREAKER (48h), naming the trip it releases.
 /// Normal use below the breaker is unchanged (the delay's own tests run with it in place).
 contract BridgeBreakerTest is W4Bridge {
-    uint256 constant L = 50_000e18;
+    uint256 constant L = 200_000e18; // 2 x QUEUE_BREAKER, as 50,000 was to 25,000 (rescaled with the 2026-11-30 numbers)
     uint256 C;
     uint256 B;
     uint256 D;
@@ -29,7 +30,7 @@ contract BridgeBreakerTest is W4Bridge {
     function setUp() public {
         _setUpW4();
         _openBoth(L);
-        (C, B, D) = (rh.DEFAULT_INSTANT_CAP(), rh.DEFAULT_QUEUE_BREAKER(), rh.DEFAULT_DELAY());
+        (C, B, D) = (LzPaths.INSTANT_CAP, LzPaths.QUEUE_BREAKER, LzPaths.CLAIM_DELAY);
         // start at a UTC midnight so day arithmetic in these tests is exact
         vm.warp((vm.getBlockTimestamp() / 1 days + 1) * 1 days);
     }
@@ -75,9 +76,10 @@ contract BridgeBreakerTest is W4Bridge {
     }
 
     function test_constants() public view {
-        // 10,000 -> 50,000 so whales' large transfers flow; the no-action 72 h bound is then
-        // 4C + 50,000 = 70,000 > the 4663 line (30,000), accepted: the line holds when the Safe acts within DELAY
-        assertEq(B, 50_000e18, "50,000 (whales; Safe within DELAY holds the line)");
+        // choice b: 10,000 -> 50,000 so whales' large transfers flow; halved 2026-11-25; 100,000 2026-11-30:
+        // the no-action 72 h bound is then 4C + B = 140,000 > the 4663 line (50,000), accepted: the line holds when the Safe
+        // acts within DELAY
+        assertEq(B, 100_000e18, "100,000 per path (Safe within DELAY holds the line)");
         assertLe(uint256(72 hours), (uint256(4) - 1) * 1 days, "a HOLD_TIME span of queue times fits the window");
     }
 
@@ -100,8 +102,8 @@ contract BridgeBreakerTest is W4Bridge {
     }
 
     /// The window is the current UTC day and the 3 before (amounts above the instant cap, so each queues whole; each one
-    /// day or more apart, so each fits the inbound limit): with a = 3B/5 (30,000), B - a + C (25,000) on day 0 and a on
-    /// day 4 does not trip (day 0 fell out; together they are past B); a on day 4 and B - a + 1 (20,001) on day 7 does.
+    /// day or more apart, so each fits the inbound limit): with a = 3B/5 (60,000), B - a + C (50,000) on day 0 and a on
+    /// day 4 does not trip (day 0 fell out; together they are past B); a on day 4 and B - a + 1 (40,001) on day 7 does.
     function test_windowIsFourUtcDays() public {
         uint256 t0 = vm.getBlockTimestamp();
         uint256 a = B * 3 / 5;
@@ -116,9 +118,9 @@ contract BridgeBreakerTest is W4Bridge {
 
     /// B1 mechanism: a tripped path refuses every claim, due or not, honest or forged, for as long as nobody acts.
     function test_trippedPathRefusesClaims() public {
-        uint256 h = _send(alice, 6_000e18);
+        uint256 h = _send(alice, (C + 1_000e18));
         assertTrue(homeEp.deliver(h));
-        (uint256 f,) = _queuePast(6_000e18);
+        (uint256 f,) = _queuePast((C + 1_000e18));
         assertTrue(_tripped());
         vm.warp(vm.getBlockTimestamp() + 30 days);
         bytes32 k = _claimKey(homeEp, h);
@@ -132,9 +134,9 @@ contract BridgeBreakerTest is W4Bridge {
 
     /// B2: the Safe cancels the forgery, RESET_BREAKER (48h) releases the trip, and the honest claim runs, a year later too.
     function test_honestClaimResumesAfterTimelockedReset() public {
-        uint256 h = _send(alice, 6_000e18);
+        uint256 h = _send(alice, (C + 1_000e18));
         assertTrue(homeEp.deliver(h));
-        (uint256 f, uint256 f2) = _queuePast(6_000e18);
+        (uint256 f, uint256 f2) = _queuePast((C + 1_000e18));
         assertTrue(_tripped());
         bytes32 fk = _claimKey(homeEp, f);
         vm.prank(safe);
@@ -156,7 +158,7 @@ contract BridgeBreakerTest is W4Bridge {
         assertEq(rh.breakerBuckets(HOME), 1 << 255, "the window restarts at zero (the sentinel bit kept)");
         vm.warp(vm.getBlockTimestamp() + 365 days);
         _claim(h);
-        assertEq(rhTok.balanceOf(alice), 6_000e18, "no expiry");
+        assertEq(rhTok.balanceOf(alice), (C + 1_000e18), "no expiry");
         vm.expectRevert();
         rh.claim(HOME, fk);
     }
@@ -178,35 +180,38 @@ contract BridgeBreakerTest is W4Bridge {
         vm.prank(safe);
         rh.tripBreaker(HOME);
         vm.prank(safe);
-        rh.tripBreaker(HOME); // already tripped: no new trip
-        assertEq(_trips(), 1);
+        rh.tripBreaker(HOME); // already tripped: a NEW trip (a review before wave 6: it outdates any reset proposed before it)
+        assertEq(_trips(), 2);
         vm.prank(attacker);
         vm.expectRevert(Governed.NotGovernor.selector);
-        rh.propose(_reset(1));
+        rh.propose(_reset(2));
         vm.prank(safe);
-        rh.propose(_reset(1));
+        vm.expectRevert(ImdBridge.BadPayload.selector);
+        rh.propose(_reset(1)); // the stale trip
+        vm.prank(safe);
+        rh.propose(_reset(2));
         vm.warp(vm.getBlockTimestamp() + 48 hours - 1);
         vm.expectRevert();
         rh.applyPending();
         vm.warp(vm.getBlockTimestamp() + 1);
         rh.applyPending();
         assertFalse(_tripped());
-        // a reset naming trip 1 is refused now (nothing tripped), and cannot be parked for a later trip
+        // a reset naming trip 2 is refused now (nothing tripped), and cannot be parked for a later trip
         vm.prank(safe);
         vm.expectRevert(ImdBridge.BadPayload.selector);
-        rh.propose(_reset(1));
-        // trip 2 by the queue; a stale reset(1) is refused; only reset(2) passes
+        rh.propose(_reset(2));
+        // trip 3 by the queue; a stale reset(2) is refused; only reset(3) passes
         _govern(rh, abi.encode(uint8(5), HOME)); // reopened to queue
         vm.warp(vm.getBlockTimestamp() + 1 days); // the reopened path's limits and allowance refill
         _queuePast(0);
         vm.prank(safe);
         rh.pause(HOME);
-        assertEq(_trips(), 2);
+        assertEq(_trips(), 3);
         vm.prank(safe);
         vm.expectRevert(ImdBridge.BadPayload.selector);
-        rh.propose(_reset(1));
-        vm.prank(safe);
         rh.propose(_reset(2));
+        vm.prank(safe);
+        rh.propose(_reset(3));
     }
 
     /// The breaker only stops claims: instant mints and queueing go on (the inbound limit still bounds what queues), and a
@@ -235,9 +240,9 @@ contract BridgeBreakerTest is W4Bridge {
     /// Runbook: after a forgery the Safe pauses (instant) and cancels; UNPAUSE and RESET_BREAKER of the trip go in ONE
     /// BATCH (one 48h proposal: the reset is not a path change), and the honest claim runs.
     function test_unpauseAndResetInOneBatch() public {
-        uint256 h = _send(alice, 6_000e18);
+        uint256 h = _send(alice, (C + 1_000e18));
         assertTrue(homeEp.deliver(h));
-        (uint256 f, uint256 f2) = _queuePast(6_000e18);
+        (uint256 f, uint256 f2) = _queuePast((C + 1_000e18));
         assertTrue(_tripped());
         vm.prank(safe);
         rh.pause(HOME);
@@ -249,7 +254,7 @@ contract BridgeBreakerTest is W4Bridge {
         assertFalse(rh.paused(HOME));
         assertFalse(_tripped());
         _claim(h);
-        assertEq(rhTok.balanceOf(alice), 6_000e18);
+        assertEq(rhTok.balanceOf(alice), (C + 1_000e18));
         assertEq(rhTok.balanceOf(attacker), 0);
     }
 }

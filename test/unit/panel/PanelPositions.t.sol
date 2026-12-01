@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
@@ -31,7 +31,7 @@ contract PanelP04RegressionTest is System {
         weth = new MockERC20("WETH", 18);
         ethFeed = new MockFeed(2000e18);
         _deploySystem(IERC20(address(new MockERC20("imdUSDv1", 18))));
-        _addIlk(ETH, address(weth), ethFeed, ethFeed, IFeed(address(0)), address(0), address(0), true, _risk(1.5e18, 10_000_000e18));
+        _addIlk(ETH, address(weth), ethFeed, ethFeed, address(0), address(0), true, _risk(1.5e18, 10_000_000e18));
         params.seal();
         nft = ledger.nft();
         address[4] memory us = [alice, bob, mallory, relayer];

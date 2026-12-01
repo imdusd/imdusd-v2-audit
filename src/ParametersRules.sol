@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import "./ParametersBase.sol";
 
@@ -44,88 +44,46 @@ contract ParametersRules is ParametersBase {
         } else if (kind == ADD_ILK) {
             (, bytes32 ilk, Config memory c, Risk memory r) = abi.decode(payload, (uint8, bytes32, Config, Risk));
             _checkIlk(ilk, c, r);
-        } else if (kind == SET_MIGRATOR_LINE) {
-            // Any value: zero closes conversion into v2; reverse conversion is never blocked by the line. Decoded here so a
-            // malformed payload is refused at propose (audit wave 1: inside a BATCH it made every instant lower revert).
-            abi.decode(payload, (uint8, uint256));
-        } else if (kind == SET_BRIDGE || kind == SET_KEEPER) {
+        } else if (kind == SET_BRIDGE) {
             (, address minter) = abi.decode(payload, (uint8, address));
-            // Audit wave 1: ImdUSD names each minter once (AlreadySet), so a second proposal could never apply. Fixed before
+            // Audit wave 1: ImdUSD names the bridge once (AlreadySet), so a second proposal could never apply. Wave-5 pre-fix
             // audit wave 5: a bridge must be an ImdBridge wired to this chain (ImdUSD.checkBridge reverts otherwise, here and at apply).
-            IBridgeSettable t = IBridgeSettable(token);
-            if (minter.code.length == 0 || (kind == SET_BRIDGE ? t.checkBridge(minter) : t.keeper()) != address(0)) revert BadConfig();
+            if (minter.code.length == 0 || IBridgeSettable(token).checkBridge(minter) != address(0)) revert BadConfig();
         } else if (kind == SET_SAVINGS_SHARE) {
             (, uint64 share) = abi.decode(payload, (uint8, uint64));
             if (savings == address(0) || share > MAX_SAVINGS_SHARE) revert OutOfBounds();
             // Re-checked at apply (Governed validates again), against the share then in force.
             uint256 cur = savingsShare;
             if (share > cur + MAX_SAVINGS_STEP || share + MAX_SAVINGS_STEP < cur) revert OutOfBounds();
-        } else if (kind == SET_KEEPER_CAP) {
-            // Lowering it below the outstanding amount only stops new mints; buy-backs are never blocked.
-            (, uint256 cap) = abi.decode(payload, (uint8, uint256));
-            if (cap > MAX_KEEPER_CAP) revert OutOfBounds();
-        } else if (kind == SET_BUFFER_TARGET) {
-            (, uint256 target) = abi.decode(payload, (uint8, uint256));
-            if (target > MAX_BUFFER_TARGET) revert OutOfBounds();
         } else if (kind == SET_UNBACKED_BRAKE) {
             (, uint64 brake) = abi.decode(payload, (uint8, uint64));
             if (brake > MAX_UNBACKED_BRAKE) revert OutOfBounds();
-        } else if (kind == SET_MAX_LULL) {
-            (, uint64 lull) = abi.decode(payload, (uint8, uint64));
-            if (lull > MAX_LULL) revert OutOfBounds();
-        } else if (kind == SET_DEPTH_K) {
-            (, uint64 k) = abi.decode(payload, (uint8, uint64));
-            if (depthIlk == bytes32(0) || k > MAX_DEPTH_K) revert OutOfBounds();
-        } else if (kind == SET_DEPTH) {
-            abi.decode(payload, (uint8, uint256)); // refused at propose if malformed (as SET_MIGRATOR_LINE)
-            if (depthIlk == bytes32(0)) revert OutOfBounds();
-        } else if (kind == ADD_DEPTH_SAMPLER) {
-            (, address sampler) = abi.decode(payload, (uint8, address));
-            if (address(imdDepth) == address(0) || !imdDepth.canAdd(sampler)) revert OutOfBounds();
-        } else if (kind == SET_DEPTH_LEG) {
-            (, address leg, address price) = abi.decode(payload, (uint8, address, address));
-            if (address(imdDepth) == address(0) || (leg == address(0)) != (price == address(0))) revert OutOfBounds();
-            if (leg != address(0) && (leg.code.length == 0 || price.code.length == 0)) revert OutOfBounds(); // as ImdDepth.setLeg
-        } else if (kind == SET_OTHER_IMD) {
-            (, , uint64 chop) = abi.decode(payload, (uint8, uint256, uint64));
-            if (depthIlk == bytes32(0) || chop > 1e18) revert OutOfBounds();
+        } else if (kind == SET_EXOTIC_MARGIN) {
+            (, uint256 margin) = abi.decode(payload, (uint8, uint256));
+            if (margin > MAX_EXOTIC_MARGIN) revert OutOfBounds();
         } else if (kind == SET_TARGET) {
             (, bytes32 ilk, uint64 buffer) = abi.decode(payload, (uint8, bytes32, uint64));
             if (!exists(ilk)) revert UnknownIlk();
             if (buffer > MAX_TARGET_BUFFER) revert OutOfBounds();
-        } else if (kind == SET_EDGE_PREMIUM) {
-            (, uint64 premium) = abi.decode(payload, (uint8, uint64));
-            if (edgeBackstop == address(0) || premium > MAX_EDGE_PREMIUM) revert OutOfBounds();
         } else if (kind == ADD_SLEEVE_ILK) {
-            (, bytes32 ilk, bool edge, uint128 genesisLine,,) =
-                abi.decode(payload, (uint8, bytes32, bool, uint128, uint128, uint128));
+            (, bytes32 ilk) = abi.decode(payload, (uint8, bytes32));
             if (!exists(ilk)) revert UnknownIlk();
             Config memory c = _config[ilk];
-            // Only fungible custody is bid on: seat (auction) types keep their Dutch auctions.
-            if (c.auction) revert BadConfig();
-            address sleeve = edge ? edgeBackstop : blueBackstop;
+            address sleeve = blueBackstop;
             if (sleeve == address(0)) revert BadConfig();
-            (address listed,,, bool on) = ISleeve(sleeve).ilks(ilk);
+            (address listed,, bool on) = ISleeve(sleeve).ilks(ilk);
             if (listed != address(0) && (on || listed != c.token)) revert BadConfig(); // a disabled type may be re-listed
-            // A type may sit in one sleeve only (the other sleeve must not list it either).
-            address other = edge ? blueBackstop : edgeBackstop;
-            if (other != address(0)) {
-                (address o,,,) = ISleeve(other).ilks(ilk);
-                if (o != address(0)) revert BadConfig();
-            }
             // refuse at propose (and again at apply) what the apply would fail on or harm with: a NEW token in a
-            // sleeve already holding MAX_TOKENS, a NEW type in a sleeve already listing MAX_ILKS, a token the sleeve's oracle
-            // maps to another type, and an edge listing whose existing debt would push the summed edge debt past what the
-            // edge sleeve stands behind (that would stop borrowing on every edge type at once). The limits are Backstop's
+            // sleeve already holding MAX_TOKENS, a NEW type in a sleeve already listing MAX_ILKS, and a token the sleeve's
+            // oracle maps to another type. The limits are Backstop's
             // constants, written out to save code size (a test pins them to Backstop.MAX_TOKENS / MAX_ILKS).
             if (!ISleeve(sleeve).isToken(c.token) && ISleeve(sleeve).tokenCount() >= SLEEVE_MAX_TOKENS) revert OutOfBounds();
             if (listed == address(0) && ISleeve(sleeve).ilkCount() >= SLEEVE_MAX_ILKS) revert OutOfBounds();
             bytes32 mapped = ISleeveOracle(ISleeve(sleeve).oracle()).ilkOf(c.token);
             if (mapped != bytes32(0) && mapped != ilk) revert BadConfig();
-            if (edge) _checkEdgeListing(sleeve, ilk, genesisLine);
         } else if (kind == RETIRE_SLEEVE_TOKEN) {
-            (, bool edge, address t) = abi.decode(payload, (uint8, bool, address));
-            address sleeve = edge ? edgeBackstop : blueBackstop;
+            (, address t) = abi.decode(payload, (uint8, address));
+            address sleeve = blueBackstop;
             if (sleeve == address(0) || !ISleeve(sleeve).isToken(t)) revert BadConfig();
         } else if (kind == SET_CAP) {
             // A raise of an existing ceiling, at most to max(2 x the one in force, the live low), re-checked at
@@ -152,39 +110,25 @@ contract ParametersRules is ParametersBase {
         } else if (kind == SET_CHAIN_LINE) {
             (, uint256 line) = abi.decode(payload, (uint8, uint256));
             if (!chainCapped || line > MAX_CHAIN_LINE) revert OutOfBounds();
-        } else if (kind == SET_GROUP || kind == SET_GROUP_LINE) {
-            (, bytes32 ilk, uint8 group, uint256 line) = abi.decode(payload, (uint8, bytes32, uint8, uint256));
-            _checkGroup(kind == SET_GROUP ? ilk : bytes32(0), group, line);
-        } else if (kind == SET_SEAT_LIMITS) {
-            (, address join, uint256 maxSeats, uint256 perBorrower) = abi.decode(payload, (uint8, address, uint256, uint256));
-            _checkSeatJoin(join);
-            if (maxSeats > MAX_SEATS || perBorrower == 0 || perBorrower > MAX_SEATS_PER_BORROWER) revert OutOfBounds();
-        } else if (kind == SET_SEAT_CLAIM) {
-            (, address join, address target, bytes4 sel, uint8 rule) =
-                abi.decode(payload, (uint8, address, address, bytes4, uint8));
-            _checkSeatJoin(join);
-            if (rule > MAX_CLAIM_RULE) revert OutOfBounds();
-            if (rule != 0 && (target.code.length == 0 || _movesTokens(sel))) revert BadConfig();
         } else {
             revert UnknownKind();
         }
     }
-    /// @dev When a new liquidation-risk version binds. It binds NOW only if, per field (chop; and mat
-    /// unless the type is NHI-linked, whose mat is live), it is no harsher than the version in force (the newest whose
+    /// @dev When a new liquidation-risk version binds. It binds NOW only if, per field (chop and
+    /// mat), it is no harsher than the version in force (the newest whose
     /// bindAt has passed) AND every pending version after it. Otherwise it binds at max(now + RISK_GRACE, the latest
     /// pending bindAt), so bindAt never decreases and a softening cannot jump ahead of a pending raise. Each pending version
     /// the new one is no harsher than is postponed to the same bindAt (old positions then go straight from the version in
     /// force to the new one, never through the superseded harsher one; a postponement only delays a stricter rule).
     function _bindAt(bytes32 ilk, Risk memory r) private returns (uint256 at) {
         LiqRisk[] storage vs = _versions[ilk];
-        bool nhi = address(_config[ilk].nhi) != address(0);
         uint256 i = vs.length;
         uint256 first = i; // the oldest pending version
         bool harsher;
         at = block.timestamp;
         while (i > 0) {
             LiqRisk storage v = vs[--i];
-            if (r.chop > v.chop || (!nhi && r.mat > v.mat)) harsher = true;
+            if (r.chop > v.chop || r.mat > v.mat) harsher = true;
             if (v.bindAt <= block.timestamp) break; // the version in force: compared, then stop
             first = i;
             if (v.bindAt > at) at = v.bindAt;
@@ -193,103 +137,9 @@ contract ParametersRules is ParametersBase {
         if (at < block.timestamp + RISK_GRACE) at = block.timestamp + RISK_GRACE;
         for (i = first; i < vs.length; ++i) {
             LiqRisk storage v = vs[i];
-            if (r.chop <= v.chop && (nhi || r.mat <= v.mat)) {
+            if (r.chop <= v.chop && r.mat <= v.mat) {
                 v.bindAt = uint64(at);
                 emit RiskVersioned(ilk, i, v.mat, v.chop, at);
-            }
-        }
-    }
-
-    /// @dev An edge listing of a type that already carries debt (or bad debt) adds it to the edge SUM bound of
-    /// every edge type. Refused unless the new sum fits the capacity of every live listed edge type and of the new one (whose
-    /// capacity at listing is max(EDGE_MULTIPLE x netVested, genesisLine), less the edge debt in auction). A re-listed type's
-    /// debt counts once. A disabled type's debt counts (the Ledger's `_checkEdge` sums every edge type), its capacity of 0
-    /// bounds nothing (it only stops that type's own borrowing).
-    function _checkEdgeListing(address sleeve, bytes32 ilk, uint256 genesisLine) private view {
-        uint256 sum = _edgeDebt(ilk);
-        if (sum == 0) return;
-        uint256 inAuction = IEdgeInAuction(ILedgerEdgeView(ledger).liquidator()).edgeInAuction();
-        uint256 room = ISleeve(sleeve).EDGE_MULTIPLE() * ISleeve(sleeve).netVested();
-        if (genesisLine > room) room = genesisLine;
-        room = room > inAuction ? room - inAuction : 0;
-        uint256 n = edgeIlks.length;
-        for (uint256 i; i < n; ++i) {
-            bytes32 e = edgeIlks[i];
-            if (e == ilk) continue;
-            sum += _edgeDebt(e);
-            (,,, bool on) = ISleeve(sleeve).ilks(e);
-            if (!on) continue;
-            uint256 c = ISleeve(sleeve).edgeCapacity(e, inAuction);
-            if (c < room) room = c;
-        }
-        if (sum > room) revert OutOfBounds();
-    }
-
-    function _edgeDebt(bytes32 ilk) private view returns (uint256) {
-        (uint256 d,,,, uint256 b) = ILedgerEdgeView(ledger).ilkState(ilk);
-        return d + b;
-    }
-
-    /// @dev A SeatAccount forwards any calldata after an allowlisted (target, selector), so a claim rule may never
-    /// name a selector that moves or approves the account's tokens (ERC-20 / 721 / 1155 / 777 / 1363 transfers, approvals,
-    /// permits, ERC-4626 redeem/withdraw, burns, and multicall, which reaches any of them): allowlisting one would let anyone move every account's unpaid rewards. Removing a rule (rule 0) is always allowed.
-    /// @dev The selectors refused, packed 4 bytes each (a scan is smaller than 41 comparisons; ParametersRules is at the
-    /// size limit), in this order:
-    ///   0x095ea7b3 approve(address,uint256)
-    ///   0xa9059cbb transfer(address,uint256)
-    ///   0x23b872dd transferFrom(address,address,uint256)
-    ///   0xd505accf permit(address,address,uint256,uint256,uint8,bytes32,bytes32) (EIP-2612)
-    ///   0x8fcbaf0c permit(address,address,uint256,uint256,bool,uint8,bytes32,bytes32) (DAI)
-    ///   0x39509351 increaseAllowance(address,uint256)
-    ///   0xd73dd623 increaseApproval(address,uint256) (older Zeppelin tokens)
-    ///   0x87517c45 approve(address,address,uint160,uint48) (Permit2)
-    ///   0xa22cb465 setApprovalForAll(address,bool)
-    ///   0x42842e0e safeTransferFrom(address,address,uint256)
-    ///   0xb88d4fde safeTransferFrom(address,address,uint256,bytes)
-    ///   0xf242432a safeTransferFrom(address,address,uint256,uint256,bytes) (ERC-1155)
-    ///   0x2eb2c2d6 safeBatchTransferFrom(address,address,uint256[],uint256[],bytes) (ERC-1155)
-    ///   0x1296ee62 transferAndCall(address,uint256) (ERC-1363)
-    ///   0x4000aea0 transferAndCall(address,uint256,bytes) (ERC-677, ERC-1363)
-    ///   0xd8fbe994 transferFromAndCall(address,address,uint256) (ERC-1363)
-    ///   0xc1d34b89 transferFromAndCall(address,address,uint256,bytes) (ERC-1363)
-    ///   0x3177029f approveAndCall(address,uint256)
-    ///   0xcae9ca51 approveAndCall(address,uint256,bytes)
-    ///   0x9bd9bbc6 send(address,uint256,bytes) (ERC-777)
-    ///   0x62ad1b83 operatorSend(address,address,uint256,bytes,bytes) (ERC-777)
-    ///   0x959b8c3f authorizeOperator(address) (ERC-777)
-    ///   0xba087652 redeem(uint256,address,address) (ERC-4626: owner = the account, no allowance; audit wave 2)
-    ///   0xb460af94 withdraw(uint256,address,address) (ERC-4626)
-    ///   0x42966c68 burn(uint256)
-    ///   0x79cc6790 burnFrom(address,uint256)
-    ///   0xac9650d8 multicall(bytes[])
-    ///   0x5ae401dc multicall(uint256,bytes[])
-    /// Audit wave 3 (low), 13 more:
-    ///   0xb753a98c push(address,uint256) (DSToken: DAI, MKR)
-    ///   0xbb35783b move(address,address,uint256) (DSToken)
-    ///   0xfe9d9303 burn(uint256,bytes) (ERC-777)
-    ///   0xfc673c4f operatorBurn(address,uint256,bytes,bytes) (ERC-777: a holder is its own operator)
-    ///   0x9dc29fac burn(address,uint256)
-    ///   0x095bcdb6 transfer(address,uint256,uint256) (ERC-6909: v4 PoolManager claims)
-    ///   0xfe99049a transferFrom(address,address,uint256,uint256) (ERC-6909)
-    ///   0x426a8493 approve(address,uint256,uint256) (ERC-6909)
-    ///   0x558a7297 setOperator(address,bool) (ERC-6909)
-    ///   0x1f0464d1 multicall(bytes32,bytes[]) (Uniswap IMulticallExtended)
-    ///   0x69328dec withdraw(address,uint256,address) (Aave pool: burns aTokens to any recipient)
-    ///   0xdb006a75 redeem(uint256) and 0x852a12e3 redeemUnderlying(uint256) (Compound: converts the credited cTokens in place,
-    ///   so their holders' credits become unpayable and the underlying is reported to whoever holds the seat then)
-    /// A DENYLIST CANNOT BE COMPLETE: what a selector does is the target's code, so any SET_SEAT_CLAIM proposal must be
-    /// reviewed against the target's ABI and code; this list only refuses the standard token-moving forms.
-    bytes private constant MOVES_TOKENS = hex"095ea7b3a9059cbb23b872ddd505accf8fcbaf0c39509351d73dd62387517c45a22cb46542842e0eb88d4fdef242432a2eb2c2d61296ee624000aea0d8fbe994c1d34b893177029fcae9ca519bd9bbc662ad1b83959b8c3fba087652b460af9442966c6879cc6790ac9650d85ae401dcb753a98cbb35783bfe9d9303fc673c4f9dc29fac095bcdb6fe99049a426a8493558a72971f0464d169328decdb006a75852a12e3";
-
-    function _movesTokens(bytes4 s) private pure returns (bool hit) {
-        bytes memory m = MOVES_TOKENS;
-        assembly ("memory-safe") {
-            let p := add(m, 32)
-            for { let end := add(p, mload(m)) } lt(p, end) { p := add(p, 4) } {
-                if eq(and(mload(p), shl(224, 0xffffffff)), s) {
-                    hit := 1
-                    break
-                }
             }
         }
     }
@@ -298,19 +148,13 @@ contract ParametersRules is ParametersBase {
         uint8 kind = abi.decode(payload, (uint8));
         if (kind == SET_RISK) {
             (, bytes32 ilk, Risk memory r) = abi.decode(payload, (uint8, bytes32, Risk));
-            bool raises = ilk == depthIlk && ilk != bytes32(0) && _depthNeed(r) > _depthNeed(_risk[ilk]);
             Risk memory o = _risk[ilk];
             if (r.mat != o.mat || r.chop != o.chop) _pushVersion(ilk, r.mat, r.chop, _bindAt(ilk, r));
             _risk[ilk] = r;
             emit RiskSet(ilk, r);
-            if (raises) _requireDepth();
         } else if (kind == ADD_ILK) {
             (, bytes32 ilk, Config memory c, Risk memory r) = abi.decode(payload, (uint8, bytes32, Config, Risk));
             _addIlk(ilk, c, r);
-        } else if (kind == SET_MIGRATOR_LINE) {
-            (, uint256 line) = abi.decode(payload, (uint8, uint256));
-            migratorLine = line;
-            emit MigratorLineSet(line);
         } else if (kind == SET_SAVINGS_SHARE) {
             (, uint64 share) = abi.decode(payload, (uint8, uint64));
             savingsShare = share;
@@ -318,53 +162,14 @@ contract ParametersRules is ParametersBase {
         } else if (kind == SET_BRIDGE) {
             (, address bridge) = abi.decode(payload, (uint8, address));
             IBridgeSettable(token).setBridge(bridge);
-        } else if (kind == SET_KEEPER) {
-            (, address keeper) = abi.decode(payload, (uint8, address));
-            IBridgeSettable(token).setKeeper(keeper);
-        } else if (kind == SET_KEEPER_CAP) {
-            (, uint256 cap) = abi.decode(payload, (uint8, uint256));
-            keeperCap = cap;
-            emit KeeperCapSet(cap);
-        } else if (kind == SET_BUFFER_TARGET) {
-            (, uint256 target) = abi.decode(payload, (uint8, uint256));
-            bufferTarget = target;
-            emit BufferTargetSet(target);
         } else if (kind == SET_UNBACKED_BRAKE) {
             (, uint64 brake) = abi.decode(payload, (uint8, uint64));
             unbackedBrake = brake;
             emit UnbackedBrakeSet(brake);
-        } else if (kind == SET_MAX_LULL) {
-            (, uint64 lull) = abi.decode(payload, (uint8, uint64));
-            maxLull = lull;
-            emit MaxLullSet(lull);
-        } else if (kind == SET_DEPTH_K) {
-            (, uint64 k) = abi.decode(payload, (uint8, uint64));
-            bool up = k > depthK;
-            depthK = k;
-            emit DepthKSet(k);
-            if (up) _requireDepth();
-            else _flagDepth();
-        } else if (kind == SET_DEPTH) {
-            // The posted ceiling, any value (0 clears it where an ImdDepth measures depth): a raise only lifts the cap.
-            (, uint256 depth) = abi.decode(payload, (uint8, uint256));
-            depthCap = depth;
-            emit DepthPosted(depth);
-            _flagDepth();
-        } else if (kind == ADD_DEPTH_SAMPLER) {
-            (, address sampler) = abi.decode(payload, (uint8, address));
-            imdDepth.addSampler(sampler);
-            _flagDepth();
-        } else if (kind == SET_DEPTH_LEG) {
-            (, address leg, address price) = abi.decode(payload, (uint8, address, address));
-            imdDepth.setLeg(leg, price);
-            _flagDepth();
-        } else if (kind == SET_OTHER_IMD) {
-            (, uint256 lines, uint64 chop) = abi.decode(payload, (uint8, uint256, uint64));
-            uint256 before = otherImdLines * (1e18 + otherImdChop);
-            (otherImdLines, otherImdChop) = (lines, chop);
-            emit OtherImdSet(lines, chop);
-            if (lines * (1e18 + chop) > before) _requireDepth();
-            else _flagDepth();
+        } else if (kind == SET_EXOTIC_MARGIN) {
+            (, uint256 margin) = abi.decode(payload, (uint8, uint256));
+            exoticMargin = margin;
+            emit ExoticMarginSet(margin);
         } else if (kind == SET_CAP) {
             (, bytes32 ilk, uint256 cap_) = abi.decode(payload, (uint8, bytes32, uint256));
             _setCap(ilk, cap_);
@@ -372,28 +177,18 @@ contract ParametersRules is ParametersBase {
             (, bytes32 ilk, uint64 buffer) = abi.decode(payload, (uint8, bytes32, uint64));
             targetBuffer[ilk] = buffer;
             emit TargetSet(ilk, buffer);
-        } else if (kind == SET_EDGE_PREMIUM) {
-            (, uint64 premium) = abi.decode(payload, (uint8, uint64));
-            edgePremium = premium;
-            emit EdgePremiumSet(premium);
         } else if (kind == ADD_SLEEVE_ILK) {
-            (, bytes32 ilk, bool edge, uint128 genesisLine, uint128 saleMax, uint128 saleSlope) =
-                abi.decode(payload, (uint8, bytes32, bool, uint128, uint128, uint128));
-            address sleeve = edge ? edgeBackstop : blueBackstop;
+            (, bytes32 ilk) = abi.decode(payload, (uint8, bytes32));
+            address sleeve = blueBackstop;
             address token = _config[ilk].token;
             ISleeveOracle o = ISleeveOracle(ISleeve(sleeve).oracle());
             // A token already mapped to this type stays mapped (a mapping to another type is refused in _validate).
             if (o.ilkOf(token) == bytes32(0)) o.setIlk(token, ilk);
-            ISleeve(sleeve).addIlk(ilk, token, genesisLine, saleMax, saleSlope);
-            if (edge && !edgeIlk[ilk]) {
-                edgeIlk[ilk] = true;
-                edgeIlks.push(ilk);
-                emit EdgeIlkSet(ilk);
-            }
-            emit SleeveIlkAdded(ilk, edge, genesisLine);
+            ISleeve(sleeve).addIlk(ilk, token);
+            emit SleeveIlkAdded(ilk);
         } else if (kind == RETIRE_SLEEVE_TOKEN) {
-            (, bool edge, address t, bool on) = abi.decode(payload, (uint8, bool, address, bool));
-            ISleeve(edge ? edgeBackstop : blueBackstop).retire(t, on);
+            (, address t, bool on) = abi.decode(payload, (uint8, address, bool));
+            ISleeve(blueBackstop).retire(t, on);
         } else if (kind == BATCH) {
             (, bytes[] memory items) = abi.decode(payload, (uint8, bytes[]));
             for (uint256 i; i < items.length; ++i) {
@@ -408,18 +203,6 @@ contract ParametersRules is ParametersBase {
             (, uint256 line) = abi.decode(payload, (uint8, uint256));
             chainLine = uint128(line);
             emit ChainLineSet(line);
-        } else if (kind == SET_GROUP || kind == SET_GROUP_LINE) {
-            (, bytes32 ilk, uint8 group, uint256 line) = abi.decode(payload, (uint8, bytes32, uint8, uint256));
-            _setGroup(kind == SET_GROUP ? ilk : bytes32(0), group, line);
-        } else if (kind == SET_SEAT_LIMITS) {
-            (, address join, uint256 maxSeats, uint256 perBorrower) = abi.decode(payload, (uint8, address, uint256, uint256));
-            ISeatGoverned(join).setLimits(maxSeats, perBorrower);
-            emit SeatLimitsSet(join, maxSeats, perBorrower);
-        } else {
-            (, address join, address target, bytes4 selector, uint8 rule) =
-                abi.decode(payload, (uint8, address, address, bytes4, uint8));
-            ISeatGoverned(join).setClaimRule(target, selector, rule);
-            emit SeatClaimRuleSet(join, target, selector, rule);
         }
     }
 }

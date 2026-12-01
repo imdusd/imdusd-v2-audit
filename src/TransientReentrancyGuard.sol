@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 /// @notice OpenZeppelin's ReentrancyGuard with the flag in transient storage (EIP-1153), which the EVM
 /// clears when the transaction ends: about 300 gas per guarded call instead of a cold load and two
@@ -26,6 +26,13 @@ abstract contract TransientReentrancyGuard {
         if (entered) revert ReentrancyGuardReentrantCall();
         assembly ("memory-safe") {
             tstore(ENTERED_SLOT, 1)
+        }
+    }
+
+    /// @dev Whether a guarded call is running (for code that must not run inside one, e.g. a permissionless apply).
+    function _entered() internal view returns (bool e) {
+        assembly ("memory-safe") {
+            e := tload(ENTERED_SLOT)
         }
     }
 

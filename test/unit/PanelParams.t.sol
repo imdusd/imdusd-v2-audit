@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
@@ -38,10 +38,10 @@ contract PanelParamsTest is System {
         simdFeed = new MockFeed(10e18);
         nhiFeed = new MockFeed(1e18);
         _deploySystem(IERC20(address(new MockERC20("imdUSDv1", 18))));
-        _addIlk(ETH, address(weth), ethMedian, ethSpot, IFeed(address(0)), address(0), address(0), true, _risk(1.4e18, 1_000_000e18));
+        _addIlk(ETH, address(weth), ethMedian, ethSpot, address(0), address(0), true, _risk(1.4e18, 1_000_000e18));
         ParametersBase.Risk memory nr = _risk(1.7e18, 1_000_000e18);
         nr.chop = 0.2e18;
-        _addIlk(NHI, address(simd), simdFeed, simdFeed, nhiFeed, address(0), address(0), true, nr);
+        _addIlk(NHI, address(simd), simdFeed, simdFeed, address(0), address(0), true, nr);
         params.setGenesisCap(ETH, 3000e18);
         params.setGenesisTarget(ETH, 0.1e18);
         params.seal();
@@ -163,13 +163,6 @@ contract PanelParamsTest is System {
         assertEq(mat, 1.3e18, "positions on the pending 160% too");
     }
 
-    /// An NHI-linked type compares chop only (its mat is live); a lower chop binds at once whatever the stored mat says.
-    function test_panelM10_nhiTypeComparesChopOnly() public {
-        _applyRiskIn48h(_setRisk(NHI, 2.5e18, 0.15e18)); // mat field meaningless; chop 20% -> 15%
-        (, uint256 chop) = params.liqRisk(NHI, 0);
-        assertEq(chop, 0.15e18, "kinder chop binds now");
-    }
-
     // ================================================================ dust bounded, no one-step full-close switch
 
     /// The PoC: SET_RISK line 0 + dust 2^128-1 used to pass and, at apply, turn every partial liquidation into a full close
@@ -239,7 +232,7 @@ contract PanelParamsTest is System {
     function test_panelM8_batchCancelledAndOtherTypesKept() public {
         bytes[] memory items = new bytes[](2);
         items[0] = _setRisk(NHI, 1.7e18, 0.15e18);
-        items[1] = abi.encode(params.SET_KEEPER_CAP(), uint256(1_000e18));
+        items[1] = abi.encode(params.SET_UNBACKED_BRAKE(), uint64(0.02e18)); // was kind 14 (retired)
         _propose(abi.encode(params.BATCH(), items));
         vm.prank(governor);
         params.lowerLine(ETH, 1); // another type: the batch stays
@@ -252,14 +245,7 @@ contract PanelParamsTest is System {
 
     /// Every other instant lower cancels its field's pending raise.
     function test_panelM8_everyInstantLowerCancels() public {
-        // keeper cap
-        _propose(abi.encode(params.SET_KEEPER_CAP(), uint256(2_000e18)));
-        _skip(48 hours);
-        params.applyPending(params.SET_KEEPER_CAP());
-        _propose(abi.encode(params.SET_KEEPER_CAP(), uint256(5_000e18)));
-        vm.prank(governor);
-        params.lowerKeeperCap(1_000e18);
-        assertEq(params.pendingKinds(), 0, "SET_KEEPER_CAP cancelled");
+        // (Day 1: the keeper cap and its instant lower are retired; the hub's caps have their own, test/unit/MinterHub*.)
         // unbacked brake (genesis 1%)
         _propose(abi.encode(params.SET_UNBACKED_BRAKE(), uint64(0.02e18)));
         vm.prank(governor);

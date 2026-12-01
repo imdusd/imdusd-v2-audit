@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -11,12 +11,11 @@ import {Parameters} from "./Parameters.sol";
 import {Pricer} from "./Pricer.sol";
 import {Join} from "./Join.sol";
 import {SortedPositions} from "./SortedPositions.sol";
-import {IStockCustody} from "./interfaces/IERC4626Min.sol";
 import {PositionNFT} from "./PositionNFT.sol";
-import {Adjust, IHolderJoin} from "./interfaces/IPositions.sol";
+import {Adjust} from "./interfaces/IPositions.sol";
 import {LedgerBase, IPulse, IRateSource, ISavingsAssets, IRevenueMeter} from "./LedgerBase.sol";
 
-/// @notice The Ledger's redemption, liquidation and write-off (size split). Runs ONLY by delegatecall from the
+/// @notice The Ledger's redemption and liquidation (16-CORE-NEXT, size split). Runs ONLY by delegatecall from the
 /// Ledger named at construction (`onlyLedger`; deployed just before it, at its predicted address: audit wave 3), on that
 /// Ledger's storage, with the same immutables; a direct call reverts. Fixed at deployment: nothing here or in the Ledger can
 /// point it anywhere else.
@@ -103,10 +102,7 @@ contract LedgerSettlement is LedgerBase {
     /// @notice Liquidator: close this position. `payer` pays the debt the collateral covers and receives
     /// the collateral less the Treasury's `cut` and the marker's `chip` of the penalty. Debt the
     /// collateral cannot cover becomes the type's bad debt. Health is checked by the Liquidator.
-    /// `reserve` (an auction join that sold the position for a reserve asset the Treasury now holds, e.g. USDG): the
-    /// debt is not burned; the imdUSD stays in circulation backed by that asset, as `reserveBacked` (the yield burn path
-    /// retires it later), exactly as harvested yield repays debt.
-    function liquidatePosition(uint256 id, uint256 price, address payer, address marker, bool reserve)
+    function liquidatePosition(uint256 id, uint256 price, address payer, address marker)
         external
         onlyLedger
         nonReentrant // the Ledger's own lock slot (delegatecall)
@@ -132,16 +128,7 @@ contract LedgerSettlement is LedgerBase {
         // collateral is worth less than the debt. (Maker's convention, penalty first, booked avoidable bad debt in the
         // band 100% <= CR < 1 + chop and paid the Treasury in collateral while doing so.)
         uint256 bonus;
-        if (c.auction) {
-            // Non-fungible: every unit goes, at the price the auction's taker paid for the whole position.
-            // The join settles what the taker paid: debt burned here, the penalty's cuts below, the rest to the
-            // borrower. Only the penalty carries a bonus, and only out of what the sale left after the debt.
-            seized = p.collateral;
-            uint256 paid = Math.mulDiv(seized, price, 1e18);
-            repaid = Math.min(debt, paid);
-            bad = debt - repaid;
-            bonus = Math.mulDiv(Math.min(paid - repaid, Math.mulDiv(repaid, r.chop, 1e18)), 1e18, price);
-        } else {
+        {
             uint256 full = Math.mulDiv(Math.mulDiv(debt, 1e18, price), 1e18 + r.chop, 1e18, Math.Rounding.Ceil);
             // On a type with a target buffer, repay only what restores mat + buffer (the dust rule and the
             // can't-cover case close in full, inside `_liquidationNeed`).
@@ -186,8 +173,7 @@ contract LedgerSettlement is LedgerBase {
             if (c.redeemable) _relist(ilk, id, oldDebt != 0, false, false, 0, 0);
         }
 
-        if (reserve) reserveBacked += repaid;
-        else token.burn(payer, repaid);
+        token.burn(payer, repaid);
         Join join = Join(c.join);
         if (toTreasury != 0) join.exit(treasury, toTreasury);
         if (toMarker != 0) _exitMarker(join, marker, toMarker);
@@ -202,59 +188,6 @@ contract LedgerSettlement is LedgerBase {
         catch {
             join.exit(treasury, amount);
         }
-    }
-
-    /// @notice Realise a position whose collateral its issuer has destroyed: permissionless, only while the type's
-    /// custody (a StockVault) reads `worthless()`: it holds under 10^-6 of the stock its shares claim (e.g. the issuer
-    /// `adminBurn`ed the vault's stock). Audit wave 5 (low): judged against that material threshold, not `convertToAssets ==
-    /// 0`, so a dust donation into the hollow vault neither blocks nor clears a write-off. No price is needed, or available: such a type reads unpriced. The debt becomes the type's bad debt
-    /// (covered by the Treasury's `coverBadDebt`, the type's own surplus first) and the seized shares go to the Treasury:
-    /// if the issuer reissues (burn-then-reissue for a migration or corporate action), the value is governable,
-    /// not stranded in the Join. A type whose custody keeps any value is liquidated instead, at a price.
-    /// STICKY ZERO: worthless readings spanning WRITEOFF_DELAY. The first call that sees the custody worthless
-    /// only records the time (arms); a call that sees it worth something again clears that record (and returns, so the
-    /// clearing persists); a record older than WRITEOFF_WINDOW is re-armed rather than trusted. CHAINED READINGS (audit wave
-    /// 5, medium): every worthless reading is recorded, and one more than WRITEOFF_STEP after the previous re-arms, so a
-    /// reissue nobody reported (and a second burn after it) cannot ride an old record: a seizure needs readings no more than
-    /// WRITEOFF_STEP apart from the arming, WRITEOFF_DELAY or more before, up to now. A reading inside the delay records
-    /// itself and returns. A reissue that lasts under WRITEOFF_STEP between two readings stays unseen (keepers read at a
-    /// shorter cadence). SEQUENCER GRACE (wave 5): on a chain with a Pulse the seizing step reverts `SequencerGrace` while the chain
-    /// is down or inside the grace after it (`Pulse.inGrace`), like every other seizure.
-    function writeOff(uint256 id) external onlyLedger nonReentrant {
-        bytes32 ilk = _ilkOf(id);
-        ParametersBase.Config memory c = _config(ilk);
-        uint256 since = worthlessSince[ilk];
-        if (!IStockCustody(c.token).worthless()) {
-            if (since == 0) revert NotWorthless();
-            delete worthlessSince[ilk];
-            return;
-        }
-        uint256 last = worthlessLast[ilk];
-        worthlessLast[ilk] = block.timestamp;
-        if (since == 0 || block.timestamp > since + WRITEOFF_WINDOW || block.timestamp > last + WRITEOFF_STEP) {
-            worthlessSince[ilk] = block.timestamp;
-            return;
-        }
-        if (block.timestamp < since + WRITEOFF_DELAY) return; // a reading inside the delay: recorded, nothing seized
-        Position storage p = _positions[id];
-        IlkState storage s = ilkState[ilk];
-        _accrue(ilk, s); // pokes the Pulse
-        // wave 5: a seizure waits out the sequencer grace, as liquidation (Liquidator) and redemption (Redeemer) do; arming
-        // above seizes nothing and is not held
-        if (address(pulse) != address(0) && pulse.inGrace()) revert SequencerGrace();
-        uint256 debt = _debtOf(p);
-        if (debt == 0) revert NoDebt();
-        uint256 oldDebt = p.debt;
-        uint256 seized = p.collateral;
-        s.collateral -= p.collateral;
-        p.collateral = 0;
-        s.debt -= debt.toUint128();
-        s.badDebt += debt.toUint128();
-        totalBadDebt += debt;
-        _record(s, p, oldDebt, p.rate, 0, 0); // as a liquidation: the rate is forgotten
-        if (c.redeemable) _relist(ilk, id, true, false, false, 0, 0);
-        if (seized != 0) Join(c.join).exit(treasury, seized);
-        emit Liquidated(id, ilk, 0, seized, debt);
     }
 
 
@@ -287,13 +220,12 @@ contract LedgerSettlement is LedgerBase {
             premium = _premium(debt, oldRate);
             debt += premium;
             s.debt += premium.toUint128();
-            // The premium is new debt: the live line binds it (a lowered or depth-closed line stops in-cooldown changes
+            // The premium is new debt: the line binds it (a lowered line stops in-cooldown changes
             // too: a documented effect, audit wave 1) and so does the unbacked brake (audit wave 1: it was not checked).
             // a rate change is not a borrow, so the borrow-price cap does not measure it.
-            if (uint256(s.debt) + s.badDebt > params.risk(ilk).line) revert CeilingExceeded(); // `r` is the stored risk: the depth rule binds here
+            if (uint256(s.debt) + s.badDebt > r.line) revert CeilingExceeded();
             _checkBrake();
             _checkLines(ilk);
-            _checkEdge(ilk);
             _mintInterest(ilk, premium);
             if (!q.borrowable || !q.agree) revert NotPriced(); // a pair above the pool is not a price to add debt at
             if (!_healthy(p.collateral, debt, q.low, q.mat)) revert Unhealthy();

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 /// @notice One change to a position, shared by the Ledger and the PositionNFT that verifies signed ones.
 /// @param dCollateral   > 0 deposit (from the caller), < 0 withdraw (to `to`); in the type's token, shares for ERC-4626 types
@@ -20,16 +20,4 @@ struct Adjust {
     bool viaAsset;
     uint256 maxUpfrontFee;
     address to;
-}
-
-/// @notice A custody join whose collateral units follow a HOLDER (seats: units are fungible among one holder's seats, and a
-/// holder's units in wallet + in the Ledger equal the seats held for them). The Ledger tells it when a position changes hands
-/// so the seats move with the units. Such a join is its own token (`Config.token == Config.join`).
-interface IHolderJoin {
-    function onPositionTransfer(address from, address to, uint256 units) external;
-}
-
-/// @notice An auction join (`Config.auction`): the Liquidator opens a sale of a whole position.
-interface IAuctionJoin {
-    function open(uint256 id, address marker) external;
 }

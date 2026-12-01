@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IFeed} from "../interfaces/IFeed.sol";
-import {FeedTraits} from "./FeedTraits.sol";
 
 /// @notice Prices a yield-bearing share (ERC-4626, or wstETH) from its exchange rate and a feed for the
 /// underlying, with the exchange rate's GROWTH capped.
@@ -24,7 +23,7 @@ contract RateFeed is IFeed {
     IFeed public immutable underlying;
     uint256 public immutable maxGrowthPerSecond;
     /// @notice `maxGrowthPerSecond` meaning NO growth cap: the rate is the live rate (audit wave 5, medium). For a source
-    /// whose rate cannot be lifted without real value behind it (StockVault: donations are not counted unless they refill an
+    /// whose rate cannot be lifted without real value behind it (a custody vault whose donations are not counted unless they refill an
     /// impairment, dead shares bound rounding, a reissue is the issuer's), where a cap only withheld value the shares redeem
     /// for (a reissue forfeited to the holders who stayed through a burn).
     uint256 public constant UNCAPPED = type(uint256).max;
@@ -100,26 +99,6 @@ contract RateFeed is IFeed {
 
     function isStale() external view returns (bool) {
         return underlying.isStale() || rate() == 0;
-    }
-
-    /// @notice Both inputs hold what their sources attested: the underlying, and the rate source (an ERC-4626 vault or wstETH
-    /// answers no `converged()` and counts as converged: nothing clamps it). Audit wave 5, low: a swarm leaf read as the rate
-    /// source (its `latestValue`) was invisible here, so a clamped rate read as converged.
-    function converged() external view returns (bool) {
-        return FeedTraits.converged(underlying) && FeedTraits.converged(IFeed(rateSource));
-    }
-
-    /// @notice The underlying is a proven pool price (or a product over one) AND the rate source has no attester in its path
-    /// (FeedTraits.attesterFree: a vault, wstETH, a proven price). Audit wave 5, low: as ProductFeed requires of its other
-    /// input since wave 4 (C5); a swarm leaf as the rate source makes the feed not proven, so the Pricer uses the median rule.
-    function proven() external view returns (bool) {
-        return FeedTraits.proven(underlying) && FeedTraits.attesterFree(IFeed(rateSource));
-    }
-
-    /// @notice The capped rate times the underlying's attested value (FeedTraits.attested): what this feed would read with
-    /// no clamp on the underlying. The rate is read live, as in `latestValue`.
-    function attested() external view returns (uint256) {
-        return rate() * FeedTraits.attested(underlying) / 1e18;
     }
 
     function maxAge() external view returns (uint256) {

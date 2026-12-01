@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {W5Bridge} from "../utils/W5Bridge.sol";
 
@@ -17,7 +17,7 @@ contract AuditW5BridgeIncidentBatchTest is W5Bridge {
 
     /// The reviewer's case: the forger claims at maturity just before the Safe's [cancelClaim, pause].
     function test_strangerClaimDoesNotRevertTheBatch() public {
-        (uint256 i, bool ok) = _forgeRun(6_000e18); // above C: queued
+        (uint256 i, bool ok) = _forgeRun(24_000e18); // above C: queued
         assertTrue(ok);
         bytes32 k = _claimKey(homeEp, i);
         _warp(D);
@@ -63,7 +63,7 @@ contract AuditW5BridgeIncidentBatchTest is W5Bridge {
     /// Property, fuzzed: whatever a stranger did to the claim first (nothing, claim, or the Safe's own earlier cancel), the
     /// Safe's [cancelClaim, hold, tighten, pause] lands and the path ends paused.
     function testFuzz_batchAlwaysLands(uint8 before) public {
-        (uint256 i, bool ok) = _forgeRun(6_000e18);
+        (uint256 i, bool ok) = _forgeRun(24_000e18);
         assertTrue(ok);
         bytes32 k = _claimKey(homeEp, i);
         (uint64 n,) = _origin(i);

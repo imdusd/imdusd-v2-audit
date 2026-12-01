@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
@@ -47,7 +47,7 @@ contract RedeemSequencerGraceTest is System {
         ethFeed.setMaxAge(365 days); // the test is about the Pulse, not feed age
         _deploySystem(IERC20(address(new MockERC20("v1", 18))));
         ParametersBase.Risk memory er = _risk(1.4e18, 100_000_000e18);
-        _addIlk(ETH, address(weth), ethFeed, ethFeed, IFeed(address(0)), address(0), address(0), true, er);
+        _addIlk(ETH, address(weth), ethFeed, ethFeed, address(0), address(0), true, er);
         params.seal();
         weth.mint(alice, 1_000_000e18);
         vm.startPrank(alice);

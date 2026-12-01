@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 /// @notice `Governed`, with one pending proposal PER KIND instead of one overall.
 /// @dev Same delay (48h), same expiry (14 days past the ETA), same errors and events as `Governed`, so tooling and tests
@@ -69,10 +69,20 @@ abstract contract GovernedByKind {
         emit Proposed(payload, eta);
     }
 
-    /// @notice Withdraw a kind's pending change: the only action with no delay.
+    /// @notice Withdraw a kind's pending change: the only action with no delay. With nothing pending in that slot it does
+    /// nothing (day 1, hub P5; the wave-5 bridge M1 fix reached only `Governed.cancel`): `applyPending` is permissionless,
+    /// so a stranger can apply a matured proposal just before the governor's incident batch [cancel(kind), lower / freeze];
+    /// a revert here would revert the governor's instant act with it.
     function cancel(uint8 kind) public onlyGovernor {
-        Slot memory s = _take(kind);
-        emit Cancelled(s.payload);
+        _clear(kind);
+    }
+
+    /// @dev Drop a kind's pending proposal if there is one (matured, expired or not): never reverts. What an instant act of
+    /// a child contract calls before it tightens, so no pending raise outlives the lower. Returns whether one was dropped.
+    function _clear(uint8 kind) internal returns (bool) {
+        if (_slots[kind].eta == 0) return false;
+        emit Cancelled(_take(kind).payload);
+        return true;
     }
 
     /// @notice Apply a kind's pending change once its delay has run. Callable by anyone.
@@ -87,8 +97,9 @@ abstract contract GovernedByKind {
         emit Applied(payload);
     }
 
-    /// @notice `cancel(kind)` for the only pending proposal (reverts while several are pending).
+    /// @notice `cancel(kind)` for the only pending proposal (reverts while several are pending; a no-op while none is).
     function cancel() external onlyGovernor {
+        if (pendingKinds == 0) return; // nothing pending: nothing to do (as `cancel(kind)`), never a revert
         cancel(_onlyKind()); // the caller is checked first: a stranger learns nothing about what is pending
     }
 

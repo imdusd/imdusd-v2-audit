@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -13,8 +13,8 @@ import {Join} from "./Join.sol";
 import {SortedPositions} from "./SortedPositions.sol";
 import {IERC4626Min} from "./interfaces/IERC4626Min.sol";
 import {PositionNFT} from "./PositionNFT.sol";
-import {Adjust, IHolderJoin} from "./interfaces/IPositions.sol";
-import {LedgerBase, IAuctionJoin, IPulse, IRateSource, ISavingsAssets, IRevenueMeter} from "./LedgerBase.sol";
+import {Adjust} from "./interfaces/IPositions.sol";
+import {LedgerBase, IPulse, IRateSource, ISavingsAssets, IRevenueMeter} from "./LedgerBase.sol";
 import {LedgerSettlement} from "./LedgerSettlement.sol";
 
 /// @notice Positions by id: collateral of one type, debt, a borrower-set rate. Mints and burns imdUSD.
@@ -26,8 +26,6 @@ import {LedgerSettlement} from "./LedgerSettlement.sol";
 /// name it in advance; `open` creates it on first use (for the caller), `PositionNFT.openFor` for a signer. The owner can do anything;
 /// an operator only what the owner granted on the NFT (ADD, REPAY, SET_RATE, WITHDRAW / BORROW to the owner, WITHDRAW_ANY /
 /// BORROW_ANY to any address). Anyone may add collateral to (`addFor`) or repay (`repayFor`) any position.
-/// HOLDER-BOUND TYPES (a join that is its own token: seats). Their units follow the seats' holder, so collateral of such a
-/// position comes only from its owner and leaves only to its owner, and a transfer moves the seats (`IHolderJoin`).
 ///
 /// INTEREST. Each position accrues simple interest at its own annual rate on its recorded
 /// debt since its last touch. The type keeps `weighted = Σ debt_i * rate_i`, so the interest the whole
@@ -36,7 +34,7 @@ import {LedgerSettlement} from "./LedgerSettlement.sol";
 /// down, so the type's recorded debt is never below the sum of its positions'.
 ///
 /// SUPPLY (invariant): at rest,
-///   token.totalSupply() == Σ ilk.debt + Σ ilk.badDebt + reserveBacked + migrator outstanding + peg keeper outstanding
+///   token.totalSupply() == Σ ilk.debt + Σ ilk.badDebt + reserveBacked + hub.totalUsed (Σ used over its spokes)
 ///                          + bridge.received − bridge.sent   (ImdBridge's cumulative mints and burns on this chain)
 /// Every function below moves the two sides together.
 ///
@@ -176,12 +174,10 @@ contract Ledger is LedgerBase {
         }
     }
 
-    /// @notice PositionNFT only: a position changed hands. Holder-bound custody (seats) moves with it, and no position can
+    /// @notice PositionNFT only: a position changed hands. No position can
     /// change hands in the middle of a Ledger call.
     function onTransfer(uint256 id, address from, address to) external nonReentrant {
         if (msg.sender != address(nft)) revert Unauthorized();
-        ParametersBase.Config memory c = params.config(ilkOf(id));
-        if (c.token == c.join) IHolderJoin(c.join).onPositionTransfer(from, to, _positions[id].collateral);
     }
 
     /// @dev One change to position `id` by `actor`. `authorized`: a signature by the owner covers it (openFor, borrowFor),
@@ -193,10 +189,6 @@ contract Ledger is LedgerBase {
         ParametersBase.Config memory c = _config(ilk);
         bool self = actor == owner || authorized;
         if (!self) nft.checkRights(id, actor, _rightsFor(a, to == owner));
-        // Holder-bound units (seats) belong to their holder: in only from the owner, out only to the owner.
-        if (c.token == c.join && ((a.dCollateral > 0 && actor != owner) || (a.dCollateral < 0 && to != owner))) {
-            revert HolderBound();
-        }
         ParametersBase.Risk memory r = params.storedRisk(ilk);
         // Read only by the harvest (yield types) and by the health check below: a deposit or a repay on another type needs no price.
         Pricer.Quote memory q;
@@ -274,9 +266,8 @@ contract Ledger is LedgerBase {
             s.debt += amount.toUint128();
             // F3: bad debt keeps its room in the type's line (a hole never re-lends), and new debt stops on every type
             // while the system's unbacked supply is past the brake.
-            if (uint256(s.debt) + s.badDebt > params.risk(ilk).line) revert CeilingExceeded(); // `r` is the stored risk: the depth rule binds here
+            if (uint256(s.debt) + s.badDebt > r.line) revert CeilingExceeded();
             _checkLines(ilk);
-            _checkEdge(ilk);
             _checkBrake();
             token.mint(to, amount);
         } else if (a.dDebt < 0) {
@@ -312,11 +303,6 @@ contract Ledger is LedgerBase {
 
         _record(s, p, oldDebt, oldRate, debt, p.rate);
         if (c.redeemable) _relist(ilk, id, oldDebt != 0, debt != 0, p.rate != oldRate, a.prevHint, a.nextHint);
-        // A borrower who heals the position must not stay for sale at the old auction's decayed price if it dips again. The
-        // join's `cancel` refuses unless the position is healthy, so a repayment that leaves it unhealthy cannot reset the sale.
-        if (c.auction && (a.dDebt < 0 || a.dCollateral > 0)) {
-            try IAuctionJoin(c.join).cancel(id) {} catch {}
-        }
         emit Adjusted(id, ilk, a.dCollateral, a.dDebt, debt);
     }
 
@@ -396,12 +382,7 @@ contract Ledger is LedgerBase {
     }
 
     /// @notice Liquidator: close this position (LedgerSettlement.liquidatePosition).
-    function liquidatePosition(uint256, uint256, address, address, bool) external returns (uint256, uint256, uint256) {
-        _settle();
-    }
-
-    /// @notice Realise a position whose collateral its issuer has destroyed (LedgerSettlement.writeOff). Permissionless.
-    function writeOff(uint256) external {
+    function liquidatePosition(uint256, uint256, address, address) external returns (uint256, uint256, uint256) {
         _settle();
     }
 
@@ -457,16 +438,16 @@ contract Ledger is LedgerBase {
     /// in full, or what restores `mat + targetBuffer`. 0 if already at the target. Measured after the pending harvest, which
     /// the liquidation runs first.
     function liquidationNeed(uint256 id, uint256 price) external view returns (uint256) {
-        (, ParametersBase.Risk memory r, bool auction, uint256 mat, uint256 chop, uint256 collateral, uint256 debt) =
+        (, ParametersBase.Risk memory r, uint256 mat, uint256 chop, uint256 collateral, uint256 debt) =
             _liqView(id);
-        uint256 buffer = auction ? 0 : params.targetBuffer(ilkOf(id));
+        uint256 buffer = params.targetBuffer(ilkOf(id));
         return _liquidationNeed(collateral, debt, price, mat, chop, buffer, r.dust);
     }
 
     /// @notice Liquidation health, at the position's bound risk version, after the pending harvest (which the
     /// liquidation runs first; every borrower touch runs it before its own health check too).
     function healthy(uint256 id) external view returns (bool ok, bool priced) {
-        (Pricer.Quote memory q,,, uint256 mat,, uint256 collateral, uint256 debt) = _liqView(id);
+        (Pricer.Quote memory q,, uint256 mat,, uint256 collateral, uint256 debt) = _liqView(id);
         return (_healthy(collateral, debt, q.low, mat), q.priced);
     }
 
@@ -477,7 +458,6 @@ contract Ledger is LedgerBase {
         returns (
             Pricer.Quote memory q,
             ParametersBase.Risk memory r,
-            bool auction,
             uint256 mat,
             uint256 chop,
             uint256 collateral,
@@ -489,7 +469,6 @@ contract Ledger is LedgerBase {
         ParametersBase.Config memory c = params.config(ilk);
         q = pricer.quote(ilk);
         r = params.storedRisk(ilk);
-        auction = c.auction;
         (mat, chop) = _liq(ilk, p, q.mat);
         (collateral, debt) = _afterHarvest(c, r.yieldFee, q, p);
     }

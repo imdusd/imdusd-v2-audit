@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
@@ -39,8 +39,8 @@ contract RateManagerTest is System {
         ethFeed = new MockFeed(2000e18);
         btcFeed = new MockFeed(50_000e18);
         _deploySystem(IERC20(address(new MockERC20("imdUSDv1", 18))));
-        _addIlk(ETH, address(weth), ethFeed, ethFeed, IFeed(address(0)), address(0), address(0), true, _risk(1.4e18, 100_000_000e18));
-        _addIlk(OTHER, address(wbtc), btcFeed, btcFeed, IFeed(address(0)), address(0), address(0), true, _risk(1.4e18, 100_000_000e18));
+        _addIlk(ETH, address(weth), ethFeed, ethFeed, address(0), address(0), true, _risk(1.4e18, 100_000_000e18));
+        _addIlk(OTHER, address(wbtc), btcFeed, btcFeed, address(0), address(0), true, _risk(1.4e18, 100_000_000e18));
         params.seal();
         nft = ledger.nft();
         bytes32[] memory ilks = new bytes32[](1);

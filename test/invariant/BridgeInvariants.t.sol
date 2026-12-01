@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
+
+import {LzPaths} from "../../script/LzPaths.sol";
 
 import {Test} from "forge-std/Test.sol";
 import {TwoChains} from "../utils/TwoChains.sol";
@@ -204,6 +206,10 @@ contract BridgeInvariantsTest is TwoChains {
         rh.bridge.propose(abi.encode(uint8(7), HOME_EID, uint256(25)));
         _warp(48 hours);
         rh.bridge.applyPending();
+        // the launch instant cap (10,000 since 2026-11-30) equals this harness's 10,000/day outbound limit from rh, so no send
+        // from rh could queue at home: the Safe tightens home's instant cap from rh to 2,500 (instant) so claims stay exercised
+        vm.prank(safe);
+        home.bridge.tighten(RH_EID, 2_500e18, 0, type(uint256).max, 0);
         for (uint256 i; i < 4; ++i) {
             address u = makeAddr(string(abi.encodePacked("user", i)));
             users.push(u);
@@ -260,7 +266,7 @@ contract BridgeInvariantsTest is TwoChains {
         handler.movePrice(1300e18);
         handler.liquidate(1, 0); // held by the grace its own poke starts
         handler.passTime(2 hours, false);
-        handler.passTime(home.bridge.DEFAULT_DELAY() - 2 hours, false); // DELAY has run
+        handler.passTime(LzPaths.CLAIM_DELAY - 2 hours, false); // DELAY has run
         handler.claim(1, 0); // the queued rh -> home transfer, by anyone
         invariant_supplyPerChain();
         invariant_supplyAcrossChains();
@@ -503,7 +509,7 @@ contract BridgeAttackHandler is Test {
         if (rh.queued() > q0) {
             bytes32 k = keccak256(abi.encodePacked(nonce, HOME, _b32(address(t.homeAddr())), RH, _b32(address(rh))));
             claimKeys.push(k);
-            ghostClaimAt[k] = vm.getBlockTimestamp() + rh.DEFAULT_DELAY();
+            ghostClaimAt[k] = vm.getBlockTimestamp() + LzPaths.CLAIM_DELAY;
             ghostClaimAmount[k] = amount;
             ghostClaimForged[k] = forged[idx];
             ghostClaimState[k] = 1;
@@ -559,14 +565,14 @@ contract BridgeAttackHandler is Test {
     /// The Safe lowers the instant cap (instant `tighten`), every other field as it stands (clamped).
     function tightenCap(uint256 c) external {
         vm.prank(safe);
-        rh.tighten(HOME, bound(c, 0, 5_000) * 1e18, 0, type(uint256).max, 0);
+        rh.tighten(HOME, bound(c, 0, 10_000) * 1e18, 0, type(uint256).max, 0);
         ok_tightenC++;
     }
 
     /// The Safe lowers the queue breaker (instant `tighten`; audit wave 5): every other field as it stands (clamped).
     function tightenBreaker(uint256 b) external {
         vm.prank(safe);
-        rh.tighten(HOME, type(uint256).max, 0, bound(b, 0, 60_000) * 1e18, 0);
+        rh.tighten(HOME, type(uint256).max, 0, bound(b, 0, 120_000) * 1e18, 0);
         ok_tightenB++;
     }
 
@@ -683,7 +689,7 @@ contract BridgeAttackHandler is Test {
         if (blockedAt[idx] == 0) return;
         unblockedRuns++;
         uint256 since = unblockedAt[idx] == 0 ? 0 : vm.getBlockTimestamp() - unblockedAt[idx];
-        if (minted > rh.DEFAULT_INSTANT_CAP() * since / 1 days) unblockedMintedAtOnce++;
+        if (minted > LzPaths.INSTANT_CAP * since / 1 days) unblockedMintedAtOnce++;
     }
 
     /// @dev After every state change: try each recent undelivered packet in a snapshot. A revert marks it blocked; a
@@ -769,7 +775,7 @@ contract BridgeAttackHandler is Test {
         } else if (what == 11) {
             (,,,, uint32 d,, uint16 v) = rh.breakers(HOME);
             (,,, uint64 bSD,,,) = rh.breakers(HOME);
-            p = abi.encode(uint8(15), HOME, rh.DEFAULT_INSTANT_CAP(), uint256(d), uint256(bSD) * 1e12, uint40(0), uint256(v));
+            p = abi.encode(uint8(15), HOME, LzPaths.INSTANT_CAP, uint256(d), uint256(bSD) * 1e12, uint40(0), uint256(v));
         } else if (what == 12) {
             vm.prank(safe);
             rh.pause(HOME);
@@ -841,7 +847,9 @@ contract BridgeAttackHandler is Test {
 contract BridgeAttackInvariantsTest is W4Bridge {
     BridgeAttackHandler handler;
     // the 4663 launch limit: at 10,000/day queueing could never pass QUEUE_BREAKER 50,000
-    // inside its 4-day window (at most LIM x (1 + 4) = 50,000), and the breaker's B1 would be hollow
+    // 2026-11-18) inside its 4-day window (at most LIM x (1 + 4) = 50,000), and the breaker's B1 would be hollow. A HARNESS
+    // limit (50,000 per DAY, not the launch's 4 days) so queueing can pass the breaker (100,000 since 2026-11-30): up to
+    // 50,000 x (1 + 4) = 250,000 in its window
     uint256 constant LIM = 50_000e18;
 
     function setUp() public {
@@ -955,7 +963,7 @@ contract BridgeAttackInvariantsTest is W4Bridge {
     /// D5: what mints at once (honest or forged, however split) stays within C + C x t / 1 day (C = DELAY_THRESHOLD).
     function invariant_instantMintBounded() public view {
         uint256 t = vm.getBlockTimestamp() - handler.start();
-        uint256 thr = rh.DEFAULT_INSTANT_CAP();
+        uint256 thr = LzPaths.INSTANT_CAP;
         assertLe(
             handler.instantMinted(), thr + thr * t / (1 days), "instant mints over the per-path allowance"
         );
@@ -985,7 +993,7 @@ contract BridgeAttackInvariantsTest is W4Bridge {
         handler.setBridge();
         handler.govern(0);
         handler.passTime(24 hours);
-        assertEq(rh.availableInstant(HOME), rh.DEFAULT_INSTANT_CAP());
+        assertEq(rh.availableInstant(HOME), LzPaths.INSTANT_CAP);
     }
 
     /// Non-hollow: one sequence through the main paths.
@@ -1015,18 +1023,18 @@ contract BridgeAttackInvariantsTest is W4Bridge {
     /// stranger after D; a forgery above C queues and is cancelled, refused after D, restored by UNCANCEL and claimed.
     function test_delayHandlerActionsSucceed() public {
         _launched();
-        uint256 c = rh.DEFAULT_INSTANT_CAP();
+        uint256 c = LzPaths.INSTANT_CAP;
         handler.send(c); // packet 0, nonce 1
         handler.deliver(0); // minted at once: the whole allowance
         handler.send(1_000e18); // packet 1, nonce 2
         handler.deliver(1); // does not fit the allowance: queued (claim 0)
         handler.claim(0, 7); // refused: too early (not lost: not due)
-        handler.passTime(rh.DEFAULT_DELAY());
+        handler.passTime(LzPaths.CLAIM_DELAY);
         handler.claim(0, 7); // claimed by a stranger
         handler.forge(2, c + 100e18, 0); // packet 2, nonce 3
         handler.deliver(2); // above the cap: queued (claim 1)
         handler.cancelClaim(1);
-        handler.passTime(rh.DEFAULT_DELAY());
+        handler.passTime(LzPaths.CLAIM_DELAY);
         handler.claim(1, 9); // refused: cancelled
         handler.govern(8); // UNCANCEL claim 1 (48h)
         handler.claim(1, 9);
@@ -1048,15 +1056,23 @@ contract BridgeAttackInvariantsTest is W4Bridge {
     /// trips it again by hand; a reset naming the earlier trip is refused.
     function test_breakerHandlerActionsSucceed() public {
         _launched();
-        handler.forge(2, 30_000e18, 0); // packet 0: above the instant cap, queued (claim 0)
+        // three forged 40,000s a day apart (the harness limit is 50,000 a day): 120,000 > QUEUE_BREAKER 100,000
+        assertGt(3 * uint256(40_000e18), LzPaths.QUEUE_BREAKER);
+        assertLe(2 * uint256(40_000e18), LzPaths.QUEUE_BREAKER);
+        handler.forge(2, 40_000e18, 0); // packet 0: above the instant cap, queued (claim 0)
         handler.deliver(0);
         handler.passTime(1 days); // the limit refills; the same 4-day breaker window
-        handler.forge(2, 30_000e18, 0); // packet 1: queued (claim 1), 60,000 > QUEUE_BREAKER: tripped
+        handler.forge(2, 40_000e18, 0); // packet 1: queued (claim 1), 80,000: not yet
         handler.deliver(1);
+        (,, bool early,,,,) = rh.breakers(HOME);
+        assertFalse(early, "80,000 is under the breaker");
+        handler.passTime(1 days);
+        handler.forge(2, 40_000e18, 0); // packet 2: queued (claim 2), 120,000 > QUEUE_BREAKER: tripped
+        handler.deliver(2);
         (, uint16 trips, bool tripped,,,,) = rh.breakers(HOME);
         assertTrue(tripped);
         assertEq(trips, 1);
-        handler.passTime(rh.DEFAULT_DELAY());
+        handler.passTime(LzPaths.CLAIM_DELAY);
         handler.claim(0, 7); // refused: tripped
         assertEq(handler.ok_claim(), 0);
         handler.govern(9); // RESET_BREAKER(trip 1), 48h

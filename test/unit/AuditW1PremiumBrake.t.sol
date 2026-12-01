@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
@@ -29,7 +29,7 @@ contract W1PbProofPermissionsTest is System {
         v1 = new MockERC20("imdUSDv1", 18);
         feed = new MockFeed(2000e18);
         _deploySystem(IERC20(address(v1)));
-        ethJoin = _addIlk(ETH, address(weth), feed, feed, IFeed(address(0)), address(0), address(0), true, _risk(1.4e18, 1_000_000e18));
+        ethJoin = _addIlk(ETH, address(weth), feed, feed, address(0), address(0), true, _risk(1.4e18, 1_000_000e18));
         params.setGenesisCap(ETH, 1500e18); // a borrow price ceiling below the market (Sky's capped OSM)
         params.seal();
         address[2] memory us = [alice, bob];

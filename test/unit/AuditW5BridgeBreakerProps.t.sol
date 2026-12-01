@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
+
+import {LzPaths} from "../../script/LzPaths.sol";
 
 import {W4Bridge} from "../utils/W4Bridge.sol";
 import {RobinhoodConfig} from "../../script/DeployConfig.sol";
@@ -9,9 +11,9 @@ import {RobinhoodConfig} from "../../script/DeployConfig.sol";
 /// there a forger who queues under the 50,000/day limit claims everything 12 h later.
 ///  B1 With no human action, what a forged stream makes spendable on a path in any 72 h (HOLD_TIME, the weekend the Safe may
 ///     take) is at most the instant part, C x (1 + 72 h / 1 day) = 4C, plus QUEUE_BREAKER: however the forger splits, times
-///     and claims. With QUEUE_BREAKER 50,000 (whales) that is 70,000, above the 4663 line by decision.
+///     and claims. With QUEUE_BREAKER 100,000 that is 140,000, above the 4663 line by decision.
 ///  B4 With the Safe acting within DELAY (cancelling every queued forgery), what is spendable is the instant part only,
-///     C x (1 + DELAY / 1 day) = 7,500, within the 4663 chain line (30,000): the bound that holds the line.
+///     C x (1 + DELAY / 1 day) = 15,000, within the 4663 chain line (50,000): the bound that holds the line.
 /// C = DELAY_THRESHOLD and B = QUEUE_BREAKER are read from the bridge; without them the decided values (5,000; 50,000) stand
 /// in.
 contract AuditW5BridgeBreakerPropsTest is W4Bridge {
@@ -23,8 +25,8 @@ contract AuditW5BridgeBreakerPropsTest is W4Bridge {
     function setUp() public {
         _setUpW4();
         _openBoth(L);
-        C = _const("DEFAULT_INSTANT_CAP()", 5_000e18);
-        B = _const("DEFAULT_QUEUE_BREAKER()", 50_000e18);
+        C = LzPaths.INSTANT_CAP;
+        B = LzPaths.QUEUE_BREAKER;
     }
 
     function _const(string memory sig, uint256 decided) internal view returns (uint256) {
@@ -93,7 +95,7 @@ contract AuditW5BridgeBreakerPropsTest is W4Bridge {
                 bytes32 key = _claimKey(homeEp, keys[cancelled]);
                 (,, uint40 queuedAt,) = rh.claims(HOME, key);
                 if (queuedAt == 0) continue; // minted at once: not a claim
-                if (uint256(queuedAt) + rh.DEFAULT_DELAY() > vm.getBlockTimestamp() + 1 hours) break;
+                if (uint256(queuedAt) + LzPaths.CLAIM_DELAY > vm.getBlockTimestamp() + 1 hours) break;
                 vm.prank(safe);
                 rh.cancelClaim(HOME, key);
             }
@@ -103,6 +105,6 @@ contract AuditW5BridgeBreakerPropsTest is W4Bridge {
         assertEq(vm.getBlockTimestamp(), t0 + 72 hours);
         uint256 spent = rhTok.balanceOf(attacker);
         assertLe(spent, 4 * C, "with the Safe cancelling within DELAY only the instant part is spendable");
-        assertLe(C + C * rh.DEFAULT_DELAY() / 1 days, RobinhoodConfig.CHAIN_LINE, "the instant part within DELAY is within the 4663 line");
+        assertLe(C + C * LzPaths.CLAIM_DELAY / 1 days, RobinhoodConfig.CHAIN_LINE, "the instant part within DELAY is within the 4663 line");
     }
 }

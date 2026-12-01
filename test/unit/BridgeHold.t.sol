@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
+
+import {LzPaths} from "../../script/LzPaths.sol";
 
 import {W4Bridge} from "../utils/W4Bridge.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
@@ -31,7 +33,7 @@ contract BridgeHoldTest is W4Bridge {
 
     /// @dev Since a review before wave 5b: a payload the Safe held runs as a claim (never at once); anyone claims it after the path's delay.
     function _claimLater(uint256 i) internal {
-        vm.warp(vm.getBlockTimestamp() + rh.DEFAULT_DELAY());
+        vm.warp(vm.getBlockTimestamp() + LzPaths.CLAIM_DELAY);
         bytes32 k = _claimKey(homeEp, i);
         vm.prank(makeAddr("anyone"));
         rh.claim(HOME, k);

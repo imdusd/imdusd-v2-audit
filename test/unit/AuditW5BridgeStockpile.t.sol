@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {W5Bridge} from "../utils/W5Bridge.sol";
 
 /// @notice Wave-5 audit 74838ad4, MEDIUM 2 (judge; economics): forged packets a compromised DVN set verified at the endpoint
 /// but did not execute are untouched by pause, the DVN fix and the cutoff; after the 48 h UNPAUSE the instant meter had
-/// decayed, so the stockpile minted a fresh instant cap at once (10,000 > P3's 7,500), with no Queued for the Safe to see.
+/// decayed, so the stockpile minted a fresh instant cap at once (2C > P3's C x (1 + D / 1 day)), with no Queued for the Safe to see.
 /// PROPERTY (P3, P2 at a reopening): nothing loosens the instant allowance at once. After an UNPAUSE the path's instant
 /// allowance restarts EMPTY and refills at C per day, and so does it after a cap raise (SET_DELAY), so
 /// what mints at once in the t after either is at most C x t / 1 day: a stockpile executed at a reopening queues (Queued,
@@ -22,16 +22,16 @@ contract AuditW5BridgeStockpileTest is W5Bridge {
         _governRh(abi.encode(uint8(5), HOME)); // UNPAUSE, its own proposal
     }
 
-    /// The auditor's sequence: two 5,000 forgeries verified, one executed (instant); pause, DVN fix, UNPAUSE; the second runs.
+    /// The auditor's sequence: two C forgeries verified, one executed (instant); pause, DVN fix, UNPAUSE; the second runs.
     function test_stockpiledForgeryQueuesAfterUnpause() public {
-        uint256 n1 = _forge(5_000e18);
-        uint256 n2 = _forge(5_000e18); // verified, not executed
-        assertTrue(homeEp.deliver(n1)); // instant 5,000
+        uint256 n1 = _forge(C);
+        uint256 n2 = _forge(C); // verified, not executed
+        assertTrue(homeEp.deliver(n1)); // instant C
         _warp(1 hours);
         _pauseFixReopen();
         assertTrue(homeEp.deliver(n2), "the stockpiled packet executes after the reopening");
-        assertEq(rhTok.balanceOf(attacker), 5_000e18, "it minted at once after the reopening");
-        assertEq(rh.queued(), 5_000e18, "it is queued: visible as Queued, waiting D");
+        assertEq(rhTok.balanceOf(attacker), C, "it minted at once after the reopening");
+        assertEq(rh.queued(), C, "it is queued: visible as Queued, waiting D");
         // the Safe answers within D, as P3 asks
         bytes32 k2 = _claimKey(homeEp, n2);
         vm.prank(safe);

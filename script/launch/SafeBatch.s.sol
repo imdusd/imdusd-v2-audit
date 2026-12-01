@@ -1,369 +1,296 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {console2} from "forge-std/console2.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ParametersBase} from "../../src/ParametersBase.sol";
-import {Pricer} from "../../src/Pricer.sol";
 import {Parameters} from "../../src/Parameters.sol";
-import {DeployTypes, BetaConfig, MainnetConfig, DepthMath} from "../DeployConfig.sol";
-import {LaunchBase, BetaEntry, FullEntry} from "./LaunchBase.sol";
+import {MinterHub} from "../../src/hub/MinterHub.sol";
+import {StableModule} from "../../src/peg/StableModule.sol";
+import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
+import {MorphoLender} from "../../src/morpho/MorphoLender.sol";
+import {StockOracle} from "../../src/stocks/StockOracle.sol";
+import {MarketParams, Id, IMorpho} from "../../src/vendor/morpho/IMorpho.sol";
+import {DeployTypes, StocksConfig} from "../DeployConfig.sol";
+import {LaunchBase, EthEntry, RobinhoodEntry, BaseChainEntry} from "./LaunchBase.sol";
 
-/// @notice The governance Safe's post-deploy acts, as Safe Transaction Builder files, each SIMULATED
-/// FROM THE SAFE first, in order, on the chain the RPC serves (mainnet or a fork): nothing is broadcast, the run's
-/// state changes stay in forge's local simulation.
-///
-///   forge script script/launch/SafeBatch.s.sol:SafeBatch<Beta|Full> --rpc-url <rpc>      (launch.sh safe)
-///
-/// Files (deploy/mainnet/out/safe/<config>/, or LAUNCH_SAFE_DIR), each named with its earliest date (UTC):
-///   0  deploy day       Parameters.propose(SET_BUFFER_TARGET, 5,000 USDC); applyPending() by anyone 48 h later
-///   1  day 7            beta: ONE Parameters.propose(BATCH, [SET_DEPTH(cap), SET_KEEPER_CAP 50k]): the peg keeper opens, the sIMD
-///                       line stays 0; written whatever the sIMD legs read, and D1 must hold. full: Parameters.propose(SET_KEEPER_CAP,
-///                       250k). applyPending() by anyone 48 h later. The cap is LAUNCH_IMD_DEPTH (USD, whole dollars; default the
-///                       config's genesis depth).
-///   6  no date (beta)   Parameters.propose(SET_RISK, SIMD, line), line = min(50k, D1's room on min(cap, ImdDepth.depth() now)), after
-///                       file 1 applies. ONLY once the sIMD and NHI legs are seeded and checked (`_legsChecked`):
-///                       until then it is not written and the line stays 0. A run warps past the keeper's pokes, so the simulation holds
-///                       the measured depth at that figure. REGENERATE ON THE DAY.
-///   2  day 14 (beta)    Parameters.propose(SET_RISK, ETH, line x2); applyPending() 48 h later
-///   3  2027-01-16 04:00 (beta) Parameters.propose(SET_MIGRATOR_LINE, max(150k, 2 x v1 supply)); apply from 01-18 04:00
-///   4  deploy day       Allocator.propose(ADD_KEEPER, LAUNCH_ALLOCATOR_KEEPER); applyPending() 48 h later. The
-///                       Allocator has its own pending slots, one per kind: its targets, limits and feeds follow
-///                       (the operator runbook, not public). Written only when the config has a backstop. THE BETA LEAVES
-///                       LAUNCH_ALLOCATOR_KEEPER UNSET: the rule-driven actions need no keeper role.
-///   5  deploy day + 48h Allocator.propose(SET_FREEZER, GUARDIAN) after file 4 applies; applyPending() 48 h later. The freezer is
-///                       the Safe from genesis and there is no guardian key: written only if a different freezer is ever wanted.
-/// The timelocked acts are simulated in sequence, never stacked. A RERUN WRITES ONLY WHAT IS STILL TO DO: a file whose act has
-/// applied, or whose kind a proposal on chain still holds, is left out and the run says which.
-/// Regenerate file 3 on the day: its line is computed from v1's supply at the block simulated.
+interface IHouseParams {
+    function SET_RISK() external view returns (uint8);
+    function BATCH() external view returns (uint8);
+    function propose(bytes calldata) external;
+    function applyPending(uint8) external;
+    function pendingOf(uint8) external view returns (bytes memory, uint256);
+    function locked() external view returns (uint256);
+    function storedRisk(bytes32) external view returns (HouseRisk memory);
+}
+
+/// @dev The house's Risk struct (src/house/ParametersBase.sol: the pre-strip shape, with `redeemCap`).
+struct HouseRisk {
+    uint64 mat;
+    uint64 chop;
+    uint64 cut;
+    uint64 chip;
+    uint64 rateFloor;
+    uint64 yieldFee;
+    uint64 skew;
+    uint64 pegFloor;
+    uint128 line;
+    uint128 dust;
+    uint64 redeemFloor;
+    uint64 redeemDivisor;
+    uint128 redeemCap;
+}
+
+interface IFeedRead {
+    function read() external view returns (uint256 price, bool ok);
+}
+
+/// @notice THE SAFE'S LAUNCH FILES, one per call, as Safe Transaction Builder JSON. Each is SIMULATED FROM THE
+/// SAFE on the live chain first, then applied in the simulation by a stranger after its timelock (one second early must
+/// fail), and only then written. Every gate of 07 L8 is a REFUSAL here (the Safe at threshold could still sign by hand:
+/// accepted, public for 48 h). Files go to <LAUNCH_OUT>/safe/. Numbers: config().launch (PLACEHOLDERS).
+///   (E = Ethereum, R = Robinhood Chain, B = Base; a file a chain has no pieces for is refused there)
+///   h1()   E,R,B hub ADD_SPOKE [StableModule]                                  written at D after the close
+///   c1()   E,R,B Parameters BATCH of SET_RISK lines (0 -> the config's)        refused until H1 applied and the module's
+///                                                                            liquid reserve >= launch.seedMin
+///   h2()   E     hub ADD_SPOKE [house Ledger, FixedLoans]                     refused until H1 applied and the module seeded
+///   hl()   E     house Parameters BATCH: SIMD + SEAT lines                    refused until LAUNCH_LEGS_CHECKED=yes and every
+///                                                                            house leg reads a price now (and the seed)
+///   h3()   R     hub ADD_SPOKE [MorphoLender]                                 refused until H1 applied and the module seeded, and where
+///                                                                            launch.lenderCap is 0 (B: its lender has no row on day 1)
+///   ml(i)  R     MorphoLender APPROVE ticker i (its market, LLTV, cap)         refused unless the market exists in Morpho with
+///                                                                            the dead deposit and borrow (lender's own check)
+///   h4()   E     hub ADD_SPOKE [Migrator], small                              refused until C1 and HL applied and
+///                                                                            LAUNCH_WEEK_OF_BORROWING=yes
+///   fl()   E     FixedLoans lowerLendPrice + affirm (both instant), on the    refused until H2 applied, without LAUNCH_LEND_PRICE
+///                day H2 applies and then every week (min(current,        (0.4 x the trailing 30-day low, 18 decimals), or with
+///                0.4 x the 30-day low))                                         a lend price over the one in force
 abstract contract SafeBatch is LaunchBase {
-    uint256 internal constant BETA_KEEPER_CAP = 50_000e18; // file 1 (beta); a constant, not an argument: _batch is near solc's stack limit
-    uint256 internal constant BUFFER_TARGET = 5_000e6; // keeper profit kept as the below-peg buyer, USDC
-    uint256 internal constant MIGRATION_PROPOSE_AT = 1800072000; // Sat 2027-01-16 04:00 UTC
-    uint256 internal constant MIGRATION_FLOOR = 150_000e18;
-
     struct Tx {
         address to;
         bytes data;
     }
 
-    /// @notice What the operator gives on the day (zero = default / skip).
-    struct Inputs {
-        uint256 depthUsd; // LAUNCH_IMD_DEPTH, whole dollars
-        address allocatorKeeper; // LAUNCH_ALLOCATOR_KEEPER
-        address guardian; // GUARDIAN
-        bool assumeLegsChecked; // LAUNCH_REHEARSAL_ASSUME_LEGS_CHECKED, rehearsals only (FORK=1): file 6 is marked DO NOT SIGN
-    }
-
-    function run() external virtual {
-        (Deployed memory d, Rec memory r) = _load();
-        require(r.exists, "no record");
-        DeployTypes.Config memory cfg = config();
-        for (uint8 s = 1; s <= stageCount(); ++s) _checkStage(cfg, d, r, s, false);
-        string memory dir = vm.envOr("LAUNCH_SAFE_DIR", string.concat("deploy/mainnet/out/safe/", configName()));
+    function _dir() internal virtual returns (string memory dir) {
+        _landed();
+        dir = string.concat(_out(), "/safe");
         vm.createDir(dir, true);
-        _batch(
-            cfg,
-            d,
-            dir,
-            Inputs(
-                vm.envOr("LAUNCH_IMD_DEPTH", uint256(0)),
-                vm.envOr("LAUNCH_ALLOCATOR_KEEPER", address(0)),
-                vm.envOr("GUARDIAN", address(0)),
-                vm.envOr("FORK", uint256(0)) == 1 && vm.envOr("LAUNCH_REHEARSAL_ASSUME_LEGS_CHECKED", false)
-            )
-        );
-        console2.log("Safe batch files written to", dir);
     }
 
-    /// @notice The cap to post and the depth a line is sized on, and the measured depth held at that figure for
-    /// the rest of the simulation. ImdDepth reads 0 past a day with no recorded low and the simulation's warps are exactly
-    /// that, so `measured` must be read BEFORE any warp (in `_batch`). Live reading: sized on min(cap, measured), what D1
-    /// will admit. None yet (no full week of pokes): sized on the cap, and the note says to regenerate.
-    function _holdDepth(DeployTypes.Config memory cfg, Deployed memory d, uint256 capUsd, uint256 measured, bool keeperOpen)
-        internal
-        returns (uint256 cap_, uint256 sized)
-    {
-        // Once file 1 has applied, the cap on chain is the then-current one unless the operator names another.
-        cap_ = capUsd != 0 ? capUsd * 1e18 : (keeperOpen ? d.params.depthCap() : cfg.depthIMD);
-        sized = measured != 0 && measured < cap_ ? measured : cap_;
-        if (measured == 0) console2.log("depth: ImdDepth has no full week yet, sized on the posted cap: regenerate on the day");
-        if (address(d.imdDepth) != address(0)) vm.mockCall(address(d.imdDepth), abi.encodeWithSignature("depth()"), abi.encode(sized));
+    // ---------------------------------------------------------------- the files
+
+    function h1() external {
+        string memory dir = _dir();
+        StableModule m = _module();
+        require(address(m) != address(0), "this chain has no stable module");
+        MinterHub.NewSpoke[] memory rows = new MinterHub.NewSpoke[](1);
+        rows[0] = MinterHub.NewSpoke(address(m), config().launch.moduleCap, false, 0);
+        _spokes(dir, "H1", "Hub row: the stable module", rows);
     }
 
-    /// @notice Beta. File 1 = the keeper (depth cap + keeper cap, line still 0), written whatever the sIMD legs read: the peg
-    /// keeper does not price from them. File 6 = the sIMD line, written only once the legs are seeded and checked.
-    /// Sequential, never stacked.
-    function _keeperAndLineFiles(
-        DeployTypes.Config memory cfg,
-        Deployed memory d,
-        string memory dir,
-        Tx[] memory t,
-        Inputs memory inputs,
-        uint256 at,
-        uint256 measured,
-        uint256 flags // bit 0 keeperOpen, bit 1 legsChecked: one stack slot (solc via-IR ran out with two bools)
-    ) internal {
-        (uint256 depth, uint256 sized) = _holdDepth(cfg, d, inputs.depthUsd, measured, flags & 1 != 0);
-        if (flags & 1 != 0) {
-            console2.log("file 1 not written: the keeper cap has moved from genesis (file 1 applied, or the Safe set it): decide any change by hand");
-        } else if (_held(d, _bit(d.params.BATCH()) | _bit(d.params.SET_DEPTH()) | _bit(d.params.SET_KEEPER_CAP()))) {
-            // File 6 is sized on what file 1 leaves: it waits for file 1 too.
-            return console2.log("files 1 and 6 not written: a proposal on chain holds the keeper cap or the depth. Rerun once it is applied or cancelled (an expired one must be cancelled)");
-        } else {
-            _keeperFile(d, dir, t, cfg.governor, at, depth);
-        }
-        _simdLineFile(cfg, d, dir, t, inputs, depth, sized, flags & 1 != 0, flags & 2 != 0);
-    }
-
-    /// @dev File 1 (beta), on its own: inline in `_keeperAndLineFiles` it ran solc via-IR out of stack slots.
-    function _keeperFile(Deployed memory d, string memory dir, Tx[] memory t, address safe, uint256 at, uint256 depth)
-        internal
-    {
-        vm.warp(at);
-        bytes[] memory items = new bytes[](2);
-        items[0] = abi.encode(d.params.SET_DEPTH(), depth);
-        items[1] = abi.encode(d.params.SET_KEEPER_CAP(), BETA_KEEPER_CAP);
-        t[0] = Tx(address(d.params), abi.encodeWithSignature("propose(bytes)", abi.encode(d.params.BATCH(), items)));
-        _exec(safe, t);
-        _applyAfterTimelock(d, d.params.BATCH());
-        require(d.params.keeperCap() == BETA_KEEPER_CAP && d.params.storedRisk("SIMD").line == 0, "simulated: keeper file");
-        (bool holds,,) = d.params.depthRule();
-        require(holds, "simulated: D1 holds after the keeper file");
-        _write(
-            dir,
-            1,
-            at,
-            string.concat("Peg keeper cap 0 -> ", vm.toString(BETA_KEEPER_CAP / 1e18), ", sIMD line stays 0"),
-            string.concat(
-                "Parameters.propose(BATCH: SET_DEPTH ", vm.toString(depth / 1e18), " USD, SET_KEEPER_CAP). ",
-                "The sIMD line is file 6. Anyone calls Parameters.applyPending() 48 h after it executes."
-            ),
-            safe,
-            t
-        );
-    }
-
-    function _simdLineFile(
-        DeployTypes.Config memory cfg,
-        Deployed memory d,
-        string memory dir,
-        Tx[] memory t,
-        Inputs memory inputs,
-        uint256 depth,
-        uint256 sized,
-        bool keeperOpen,
-        bool legsChecked
-    ) internal {
-        ParametersBase.Risk memory sr = d.params.storedRisk("SIMD");
-        if (sr.line != 0) return console2.log("file 6 not written: the sIMD line is already open");
-        if (!legsChecked) {
-            return console2.log("file 6 NOT written: the sIMD and NHI legs are not seeded and checked. The sIMD line stays 0 (the operator runbook, not public).");
-        }
-        if (_held(d, _bit(d.params.SET_DEPTH()) | _bit(d.params.SET_RISK()))) {
-            return console2.log("file 6 not written: a proposal on chain holds SET_RISK or the depth. Rerun once it is applied or cancelled (an expired one must be cancelled)");
-        }
-        sr.line = DepthMath.fit(
-            BetaConfig.SIMD_LINE_TARGET, d.params.depthK(), sized, sr.chop, sr.redeemCap, d.params.otherImdLines(), d.params.otherImdChop()
-        );
-        if (sr.line == 0) return console2.log("file 6 NOT written: D1 leaves no room for an sIMD line at this depth");
-        bytes memory setRisk = abi.encode(d.params.SET_RISK(), bytes32("SIMD"), sr);
-        bytes memory payload = setRisk;
-        if (keeperOpen && depth != d.params.depthCap()) {
-            // A new cap named after file 1 has applied goes in the same proposal: the line is sized on it.
-            bytes[] memory items = new bytes[](2);
-            items[0] = abi.encode(d.params.SET_DEPTH(), depth);
-            items[1] = setRisk;
-            payload = abi.encode(d.params.BATCH(), items);
-            if (_held(d, _bit(d.params.BATCH()))) return console2.log("file 6 not written: a BATCH proposal is pending on chain. Rerun once it is applied or cancelled");
-        }
-        uint256 at = vm.getBlockTimestamp();
-        t[0] = Tx(address(d.params), abi.encodeWithSignature("propose(bytes)", payload));
-        _exec(cfg.governor, t);
-        _applyAfterTimelock(d, abi.decode(payload, (uint8)));
-        require(d.params.storedRisk("SIMD").line == sr.line, "simulated: sIMD line");
-        (bool holds,,) = d.params.depthRule();
-        require(holds, "simulated: D1 holds after the sIMD line");
-        _write(
-            dir,
-            6,
-            at,
-            string.concat(inputs.assumeLegsChecked ? "REHEARSAL, DO NOT SIGN: " : "", "sIMD line 0 -> ", vm.toString(uint256(sr.line) / 1e18)),
-            string.concat(
-                "Parameters.propose(SET_RISK SIMD line). Sized on ", vm.toString(sized / 1e18),
-                " USD (min of the cap and ImdDepth.depth() when generated), which the simulation holds. ",
-                "REGENERATE WHILE THE LEGS ARE FRESH: the apply fails if ImdDepth measures less 48 h later. Anyone calls Parameters.applyPending() 48 h after it executes."
-            ),
-            cfg.governor,
-            t
-        );
-    }
-
-    /// @notice Whether the v2-native sIMD and NHI legs are seeded and checked NOW: the median and NHI leaves and the proven
-    /// spot (price design C: sIMD's spot is pool 0xb07d's proven end-of-block price, no swarm leaf) hold a fresh value, the
-    /// median and the spot sit within a quarter of the cap of the live pool (nothing on chain bounds a leaf's first value:
-    /// v1's verifySeeded rule), NHI is an index, and the Pricer prices sIMD with agreeing, converged legs. The operator also
-    /// compares the attested windows with an own rerun (the operator runbook, not public): that part cannot be read from chain.
-    function _legsChecked(Deployed memory d) internal view returns (bool) {
-        (uint256 median,) = d.feeds[MainnetConfig.F_IMD_MEDIAN].latestValue();
-        (uint256 spot,) = d.feeds[MainnetConfig.F_IMD_PROVEN].latestValue();
-        (uint256 nhi,) = d.feeds[MainnetConfig.F_NHI].latestValue();
-        (uint256 live,) = d.feeds[MainnetConfig.F_IMD_LIVE].latestValue();
-        if (median == 0 || spot == 0 || nhi == 0 || nhi > 1e18 || live == 0) return false;
-        if (
-            d.feeds[MainnetConfig.F_IMD_MEDIAN].isStale() || d.feeds[MainnetConfig.F_IMD_PROVEN].isStale()
-                || d.feeds[MainnetConfig.F_NHI].isStale()
-        ) return false;
-        uint256 band = live * MainnetConfig.SWARM_CAP_BPS / 4 / 10_000;
-        if (median + band < live || median > live + band || spot + band < live || spot > live + band) return false;
-        Pricer.Quote memory q = d.pricer.quote("SIMD");
-        return q.priced && q.agree && q.borrowable;
-    }
-
-    function _batch(DeployTypes.Config memory cfg, Deployed memory d, string memory dir, Inputs memory inputs) internal {
-        // Read before any warp: the simulation below moves past every feed's lifetime.
-        bool legsChecked = inputs.assumeLegsChecked || (cfg.migratorClosed && _legsChecked(d));
-        uint256 measured = address(d.imdDepth) == address(0) ? 0 : d.imdDepth.depth();
-        // File 1 is written only while the keeper cap is still at genesis (0): once the Safe has moved it, by file 1 or by hand
-        // (lowerKeeperCap), a regenerated file 1 would undo that.
-        bool keeperOpen = cfg.migratorClosed && d.params.keeperCap() != 0;
-        address safe = cfg.governor;
-        uint256 day0 = vm.getBlockTimestamp(); // not block.timestamp: via-IR may re-read TIMESTAMP after a warp
-
-        Tx[] memory t = new Tx[](1);
-        _bufferFile(d, dir, day0, safe, t);
-
-        // 4 and 5 depend on nothing in 1-3 (day-0 acts, the Allocator's own slot): written first so a later file's
-        // simulation can never hold them back.
-        if (cfg.backstop.enabled) _allocatorFiles(d, dir, day0, safe, t, inputs);
-
-        // 1. Keeper cap, after a week of TWAP history.
-        if (cfg.migratorClosed) {
-            _keeperAndLineFiles(cfg, d, dir, t, inputs, day0 + 7 days, measured, (keeperOpen ? 1 : 0) | (legsChecked ? 2 : 0));
-            _ethLineFile(cfg, d, dir, day0 + 14 days, safe, t);
-            _migrationFile(cfg, d, dir, safe, t);
-        } else {
-            _fullKeeperFile(d, dir, t, safe, day0 + 7 days);
-        }
-    }
-
-    /// @dev File 1 (full config): the keeper cap alone. Its own function: inline, `_batch` ran solc via-IR out of stack slots.
-    function _fullKeeperFile(Deployed memory d, string memory dir, Tx[] memory t, address safe, uint256 at) internal {
-        uint256 cap = 250_000e18;
-        if (d.params.keeperCap() != 0) {
-            console2.log("file 1 not written: the keeper cap has moved from genesis (file 1 applied, or the Safe set it): decide any change by hand");
-        } else if (_held(d, _bit(d.params.SET_KEEPER_CAP()))) {
-            console2.log("file 1 not written: a proposal on chain holds SET_KEEPER_CAP");
-        } else {
-            vm.warp(at);
-            t[0] = Tx(address(d.params), abi.encodeWithSignature("propose(bytes)", abi.encode(d.params.SET_KEEPER_CAP(), cap)));
-            _exec(safe, t);
-            _applyAfterTimelock(d, d.params.SET_KEEPER_CAP());
-            require(d.params.keeperCap() == cap, "simulated: keeper cap");
-            _write(dir, 1, at, string.concat("Peg keeper cap 0 -> ", vm.toString(cap / 1e18)), "Parameters.propose(SET_KEEPER_CAP). Anyone calls Parameters.applyPending() 48 h after it executes.", safe, t);
-        }
-    }
-
-    /// @dev 0. Buffer target: the keeper keeps its profit as a below-peg buyer up to 5,000 USDC. No money moves.
-    function _bufferFile(Deployed memory d, string memory dir, uint256 day0, address safe, Tx[] memory t) internal {
-        // Only while still at genesis (0): a regenerated file 0 must not undo a target the Safe has moved since.
-        if (d.params.bufferTarget() != 0) return console2.log("file 0 not written: the buffer target has moved from genesis: decide any change by hand");
-        if (_held(d, _bit(d.params.SET_BUFFER_TARGET()))) return console2.log("file 0 not written: a proposal on chain holds SET_BUFFER_TARGET");
-        t[0] = Tx(address(d.params), abi.encodeWithSignature("propose(bytes)", abi.encode(d.params.SET_BUFFER_TARGET(), BUFFER_TARGET)));
-        _exec(safe, t);
-        _applyAfterTimelock(d, d.params.SET_BUFFER_TARGET());
-        require(d.params.bufferTarget() == BUFFER_TARGET, "simulated: buffer target");
-        _write(dir, 0, day0, "Peg hook buffer target 0 -> 5,000 USDC", "Parameters.propose(SET_BUFFER_TARGET, 5000e6). Anyone calls Parameters.applyPending() 48 h after it executes. Moves no money: it lets the keeper keep its profit.", safe, t);
-    }
-
-    /// @dev 2. First ceiling step: ETH line x2 after two weeks with no incident.
-    function _ethLineFile(DeployTypes.Config memory cfg, Deployed memory d, string memory dir, uint256 at, address safe, Tx[] memory t) internal {
-        ParametersBase.Risk memory rk = d.params.storedRisk("ETH");
-        uint128 before_ = rk.line;
-        // Rerun for file 3 after this step: doubling again would be a raise nobody decided.
-        if (before_ != _genesisLine(cfg, "ETH")) return console2.log("file 2 not written: the ETH line has already moved from genesis");
-        if (_held(d, _bit(d.params.SET_RISK()))) return console2.log("file 2 not written: a proposal on chain holds SET_RISK. Rerun once it is applied or cancelled (an expired one must be cancelled)");
-        vm.warp(at);
-        rk.line = 2 * before_;
-        t[0] = Tx(address(d.params), abi.encodeWithSignature("propose(bytes)", abi.encode(d.params.SET_RISK(), bytes32("ETH"), rk)));
-        _exec(safe, t);
-        _applyAfterTimelock(d, d.params.SET_RISK());
-        require(d.params.storedRisk("ETH").line == 2 * before_, "simulated: ETH line");
-        _write(dir, 2, at, string.concat("ETH debt ceiling ", vm.toString(before_ / 1e18), " -> ", vm.toString(rk.line / 1e18)), "Parameters.propose(SET_RISK, ETH, the current risk with line x2). REGENERATE ON THE DAY (launch.sh safe): it carries every ETH risk field as read when written, and refuses once the line has moved. Anyone applies 48 h later.", safe, t);
-    }
-
-    /// @dev 3. Migration opens at Season 1's end.
-    function _migrationFile(DeployTypes.Config memory cfg, Deployed memory d, string memory dir, address safe, Tx[] memory t) internal {
-        if (d.params.migratorLine() != 0) return console2.log("file 3 not written: the migrator line has already opened");
-        if (_held(d, _bit(d.params.SET_MIGRATOR_LINE()))) return console2.log("file 3 not written: a proposal on chain holds SET_MIGRATOR_LINE");
-        uint256 nowTs = vm.getBlockTimestamp();
-        uint256 at = nowTs > MIGRATION_PROPOSE_AT ? nowTs : MIGRATION_PROPOSE_AT;
-        uint256 twice = 2 * IERC20(cfg.v1).totalSupply();
-        uint256 line = twice > MIGRATION_FLOOR ? twice : MIGRATION_FLOOR;
-        vm.warp(at);
-        t[0] = Tx(address(d.params), abi.encodeWithSignature("propose(bytes)", abi.encode(d.params.SET_MIGRATOR_LINE(), line)));
-        _exec(safe, t);
-        _applyAfterTimelock(d, d.params.SET_MIGRATOR_LINE());
-        require(d.params.migratorLine() == line, "simulated: migrator line");
-        _write(dir, 3, at, string.concat("Open migration: v1 -> v2 line ", vm.toString(line / 1e18)), "Parameters.propose(SET_MIGRATOR_LINE, max(150k, 2 x v1 supply)). Propose Sat 2027-01-16 04:00 UTC; anyone applies from Mon 2027-01-18 04:00 UTC. REGENERATE ON THE DAY (v1 supply moves).", safe, t);
-    }
-
-    function _bit(uint8 kind) internal pure returns (uint256) {
-        return uint256(1) << kind;
-    }
-
-    /// @dev A proposal on chain holds one of these kinds. Applied or cancelled it lets go; expired it still holds (the Safe cancels it).
-    function _held(Deployed memory d, uint256 kinds) internal view returns (bool) {
-        return d.params.locked() & kinds != 0;
-    }
-
-    function _genesisLine(DeployTypes.Config memory cfg, bytes32 ilk) internal pure returns (uint128) {
+    function c1() external {
+        string memory dir = _dir();
+        _seeded();
+        DeployTypes.Config memory cfg = config();
+        Parameters p = _params();
+        bytes[] memory items = new bytes[](cfg.ilks.length);
+        string memory what;
         for (uint256 i; i < cfg.ilks.length; ++i) {
-            if (cfg.ilks[i].ilk == ilk) return cfg.ilks[i].risk.line;
+            ParametersBase.Risk memory r = p.storedRisk(cfg.ilks[i].ilk);
+            require(r.line == 0, "C1: a core line has moved from genesis: decide any change by hand");
+            r.line = cfg.launch.lines[i];
+            items[i] = abi.encode(p.SET_RISK(), cfg.ilks[i].ilk, r);
+            what = string.concat(what, i == 0 ? "" : ", ", _s(cfg.ilks[i].ilk), " ", vm.toString(uint256(r.line) / 1e18));
         }
-        revert("no such type in the config");
+        require(p.locked() & ((uint256(1) << p.SET_RISK()) | (uint256(1) << p.BATCH())) == 0, "C1: a proposal holds SET_RISK or BATCH");
+        Tx[] memory t = new Tx[](1);
+        t[0] = Tx(address(p), abi.encodeWithSignature("propose(bytes)", abi.encode(p.BATCH(), items)));
+        uint256 at = vm.getBlockTimestamp();
+        _exec(t);
+        _applyParams(address(p), p.BATCH());
+        for (uint256 i; i < cfg.ilks.length; ++i) require(p.storedRisk(cfg.ilks[i].ilk).line == cfg.launch.lines[i], "simulated: line");
+        _write(dir, "C1", at, "Core lines 0 -> first lines (borrowing opens)", string.concat(
+            "Parameters.propose(BATCH of SET_RISK): ", what, " imdUSD. Written only once the stable module holds its seed minimum (",
+            vm.toString(cfg.launch.seedMin / 1e18), " imdUSD of liquid reserve). Anyone calls Parameters.applyPending(BATCH) 48 h after it executes."
+        ), t);
     }
 
-    function _allocatorFiles(Deployed memory d, string memory dir, uint256 day0, address safe, Tx[] memory t, Inputs memory inputs) internal {
-        // The Allocator holds one pending proposal per kind (GovernedByKind): only ADD_KEEPER and SET_FREEZER matter here.
-        uint256 mine = _bit(d.allocator.ADD_KEEPER()) | _bit(d.allocator.SET_FREEZER()) | _bit(d.allocator.BATCH());
-        if (d.allocator.locked() & mine != 0) {
-            return console2.log("files 4 and 5 not written: an Allocator proposal on chain holds ADD_KEEPER or SET_FREEZER. Rerun once it is applied or cancelled");
+    function h2() external {
+        string memory dir = _dir();
+        _seeded();
+        address house = _piece("house/Ledger");
+        require(house != address(0), "H2: no house on this chain");
+        address fixedLoans = _piece("FixedLoans");
+        require(fixedLoans != address(0), "H2: no FixedLoans in the plan");
+        MinterHub.NewSpoke[] memory rows = new MinterHub.NewSpoke[](2);
+        rows[0] = MinterHub.NewSpoke(house, config().launch.houseCap, true, config().launch.houseReserveBps);
+        rows[1] = MinterHub.NewSpoke(fixedLoans, config().launch.fixedCap, true, config().launch.fixedReserveBps);
+        _spokes(dir, "H2", "Hub rows: the IMD house and fixed loans", rows);
+    }
+
+    function hl() external {
+        string memory dir = _dir();
+        _seeded();
+        require(
+            keccak256(bytes(vm.envOr("LAUNCH_LEGS_CHECKED", string("")))) == keccak256("yes"),
+            "HL: check the sIMD, NHI and seat legs by hand (seeded, fresh, within 5% of the pool), then LAUNCH_LEGS_CHECKED=yes"
+        );
+        require(_piece("house/Parameters") != address(0), "HL: no house on this chain");
+        IHouseParams p = IHouseParams(_piece("house/Parameters"));
+        // Every house price node reads a price NOW (a node priced 0 or failing means a leg is not seeded).
+        for (uint256 i;; ++i) {
+            address f = _piece("house/feed", i);
+            if (f == address(0)) break;
+            (bool ok, bytes memory r) = f.staticcall(abi.encodeWithSignature("read()"));
+            require(ok && r.length >= 64, "HL: a house price node does not read");
+            (uint256 px, bool good) = abi.decode(r, (uint256, bool));
+            require(good && px != 0, "HL: a house price node is unpriced or stale: seed it first");
         }
-        // 4. The Allocator's keeper (the sleeves' seller acts only through a keeper). Its own timelock, its own slot.
-        address keeper = inputs.allocatorKeeper;
-        if (keeper == address(0)) {
-            console2.log("file 4 skipped: set LAUNCH_ALLOCATOR_KEEPER (the Allocator keeper's key)");
-        } else if (d.allocator.isKeeper(keeper)) {
-            console2.log("file 4 not written: already the Allocator's keeper");
-        } else {
-            vm.warp(day0);
-            t[0] = Tx(address(d.allocator), abi.encodeWithSignature("propose(bytes)", abi.encode(d.allocator.ADD_KEEPER(), keeper)));
-            _exec(safe, t);
-            vm.warp(vm.getBlockTimestamp() + 48 hours);
-            d.allocator.applyPending(d.allocator.ADD_KEEPER());
-            require(d.allocator.isKeeper(keeper), "simulated: allocator keeper");
-            _write(dir, 4, day0, "Allocator keeper", "Allocator.propose(ADD_KEEPER, keeper). Anyone calls Allocator.applyPending() 48 h after it executes. Then the targets, limits and feeds, one proposal at a time (the operator runbook, not public).", safe, t);
+        bytes32[2] memory ilks = [bytes32("SIMD"), "SEAT"];
+        uint128[2] memory lines = [HL_SIMD_LINE, HL_SEAT_LINE];
+        bytes[] memory items = new bytes[](2);
+        for (uint256 i; i < 2; ++i) {
+            HouseRisk memory r = p.storedRisk(ilks[i]);
+            require(r.line == 0, "HL: a house line has moved from genesis");
+            r.line = lines[i];
+            items[i] = abi.encode(p.SET_RISK(), ilks[i], r);
         }
-        // 5. The Allocator's freezer. Genesis makes it the Safe (audit wave 1; no guardian key), so
-        // this file is only written if env GUARDIAN names a different freezer. Proposed after file 4 applies: one pending slot.
-        address guardian = inputs.guardian;
-        if (guardian == address(0)) {
-            console2.log("file 5 skipped: the freezer stays the Safe (set env GUARDIAN only to name another)");
-        } else if (d.allocator.freezer() == guardian) {
-            console2.log("file 5 not written: already the Allocator's freezer");
-        } else {
-            vm.warp(vm.getBlockTimestamp() + 1);
-            t[0] = Tx(address(d.allocator), abi.encodeWithSignature("propose(bytes)", abi.encode(d.allocator.SET_FREEZER(), guardian)));
-            _exec(safe, t);
-            vm.warp(vm.getBlockTimestamp() + 48 hours);
-            d.allocator.applyPending(d.allocator.SET_FREEZER());
-            require(d.allocator.freezer() == guardian, "simulated: allocator freezer");
-            _write(dir, 5, vm.getBlockTimestamp() - 48 hours, "Allocator freezer (guardian)", "Allocator.propose(SET_FREEZER, guardian) once file 4 has applied. Anyone calls Allocator.applyPending() 48 h later.", safe, t);
+        Tx[] memory t = new Tx[](1);
+        t[0] = Tx(address(p), abi.encodeWithSignature("propose(bytes)", abi.encode(p.BATCH(), items)));
+        uint256 at = vm.getBlockTimestamp();
+        _exec(t);
+        _applyParams(address(p), p.BATCH());
+        _write(dir, "HL", at, "House lines: SIMD and SEAT", string.concat(
+            "house Parameters.propose(BATCH of SET_RISK): SIMD ", vm.toString(uint256(HL_SIMD_LINE) / 1e18), ", SEAT ",
+            vm.toString(uint256(HL_SEAT_LINE) / 1e18), " imdUSD (the depth rule re-checks the SIMD line at apply). Written only after the legs were checked. Anyone applies 48 h after it executes."
+        ), t);
+    }
+
+    /// @dev HL's lines: PLACEHOLDERS (OPEN: house cap, SIMD line under the depth rule, seat limits).
+    uint128 internal constant HL_SIMD_LINE = 25_000e18; // PLACEHOLDER(eth: house SIMD first line 25k, file HL)
+    uint128 internal constant HL_SEAT_LINE = 40_000e18; // PLACEHOLDER(eth: house SEAT first line 40k, file HL)
+
+    function h3() external {
+        string memory dir = _dir();
+        _seeded();
+        address lender = _piece("MorphoLender");
+        require(lender != address(0), "H3: no lender on this chain");
+        require(config().launch.lenderCap != 0, "H3: the lender gets no hub row at launch on this chain (launch.lenderCap is 0)");
+        MinterHub.NewSpoke[] memory rows = new MinterHub.NewSpoke[](1);
+        rows[0] = MinterHub.NewSpoke(lender, config().launch.lenderCap, true, config().launch.lenderReserveBps);
+        _spokes(dir, "H3", "Hub row: the Morpho lender", rows);
+    }
+
+    function ml(uint256 i) external {
+        string memory dir = _dir();
+        require(_piece("StockOracle") != address(0), "ML: no stock markets on this chain");
+        MorphoLender lender = MorphoLender(_piece("MorphoLender"));
+        StocksConfig.Ticker memory tk = StocksConfig.tickers()[i];
+        MarketParams memory mp = MarketParams(address(_usd()), tk.token, _piece("StockOracle", i), StocksConfig.IRM, tk.lltv);
+        Id id = Id.wrap(keccak256(abi.encode(mp)));
+        require(IMorpho(StocksConfig.MORPHO).market(id).lastUpdate != 0, "ML: the market does not exist yet (07 3.4 step 1: seeder.create in a regular session)");
+        Tx[] memory t = new Tx[](1);
+        t[0] = Tx(address(lender), abi.encodeWithSignature("propose(bytes)", abi.encode(uint8(1), mp, uint256(tk.cap))));
+        uint256 at = vm.getBlockTimestamp();
+        _exec(t);
+        (, uint256 eta) = lender.pendingOf(1);
+        vm.warp(eta - 1);
+        (bool early,) = address(lender).call(abi.encodeWithSignature("applyPending(uint8)", uint8(1)));
+        require(!early, "simulated: applied before the timelock");
+        vm.warp(eta);
+        vm.prank(address(0xdead));
+        lender.applyPending(1);
+        require(lender.indexOf(id) != 0, "simulated: market approved");
+        _write(dir, string.concat("ML-", _s(tk.name)), at, string.concat("Morpho market approval: ", _s(tk.name)), string.concat(
+            "MorphoLender.propose(APPROVE, market ", vm.toString(Id.unwrap(id)), ", LLTV ", vm.toString(tk.lltv), ", cap ",
+            vm.toString(uint256(tk.cap) / 1e18), " imdUSD). LLTV and cap are governance's. Anyone calls applyPending(1) 48 h after it executes."
+        ), t);
+    }
+
+    function h4() external {
+        string memory dir = _dir();
+        address mig = _piece("Migrator");
+        require(mig != address(0), "H4: no Migrator on this chain");
+        require(_params().storedRisk(config().ilks[0].ilk).line != 0, "H4: C1 (core lines) has not applied");
+        require(IHouseParams(_piece("house/Parameters")).storedRisk("SIMD").line != 0, "H4: HL (house lines) has not applied");
+        require(
+            keccak256(bytes(vm.envOr("LAUNCH_WEEK_OF_BORROWING", string("")))) == keccak256("yes"),
+            "H4: the Migrator row opens after a week of open borrowing (07 O4): LAUNCH_WEEK_OF_BORROWING=yes"
+        );
+        MinterHub.NewSpoke[] memory rows = new MinterHub.NewSpoke[](1);
+        rows[0] = MinterHub.NewSpoke(mig, config().launch.migratorCap, true, 0);
+        _spokes(dir, "H4", "Hub row: the Migrator (small)", rows);
+    }
+
+    /// @dev Instant acts: no timelock to simulate. The file is refused where signing it would not open the product as meant.
+    function fl() external {
+        string memory dir = _dir();
+        FixedLoans f = FixedLoans(_piece("FixedLoans"));
+        require(address(f) != address(0), "FL: no FixedLoans in the plan");
+        require(_hub().indexOf(address(f)) != 0, "FL: H2 (the FixedLoans hub row) has not applied");
+        uint256 p = vm.envOr("LAUNCH_LEND_PRICE", uint256(0));
+        require(p != 0 && p <= type(uint128).max, "FL: LAUNCH_LEND_PRICE=<0.4 x the trailing 30-day low of IMD, imdUSD per IMD, 18 decimals>");
+        require(p <= f.lendPrice(), "FL: over the lend price in force (a raise is SET_LEND_PRICE, 48 h); pass min(current, 0.4 x low)");
+        Tx[] memory t = new Tx[](2);
+        t[0] = Tx(address(f), abi.encodeCall(f.lowerLendPrice, (uint128(p))));
+        t[1] = Tx(address(f), abi.encodeCall(f.affirm, ()));
+        uint256 at = vm.getBlockTimestamp();
+        _exec(t);
+        require(f.lendPrice() == p && f.affirmedAt() == at && f.issuedSinceAffirm() == 0 && f.pendingKinds() & 2 == 0, "simulated: FL");
+        require(f.paused() || f.openRoom() != 0, "simulated: nothing could be borrowed after FL (bucket, surge or hub room)");
+        _write(dir, "FL", at, "Fixed loans: lend price and affirm", string.concat(
+            "FixedLoans.lowerLendPrice(", vm.toString(p), " = imdUSD per IMD, 18 decimals; drops a pending raise) then affirm(). Instant. New loans stay open ",
+            vm.toString(uint256(f.limits().affirmEvery) / 1 days), " days; issuable now ", vm.toString(f.openRoom() / 1e18), " imdUSD."
+        ), t);
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    /// @dev 07 L8: the module is a spoke (H1 applied) and holds at least the seed minimum as liquid reserve.
+    function _seeded() internal view {
+        StableModule m = _module();
+        require(address(m) != address(0) && _hub().indexOf(address(m)) != 0, "gate: H1 (the module's hub row) has not applied");
+        require(liquidReserve() >= config().launch.seedMin, "gate: the stable module holds less than the seed minimum (seed it first)");
+    }
+
+    /// @notice The module's liquid reserve over every leg, in imdUSD units (1e18): Σ liquid(stable) x 10^(18 - decimals).
+    function liquidReserve() public view returns (uint256 sum) {
+        StableModule m = _module();
+        for (uint256 i; i < m.legCount(); ++i) {
+            StableModule.Leg memory l = m.leg(i);
+            sum += m.liquid(l.stable) * 10 ** l.exp;
         }
     }
 
-    function _exec(address safe, Tx[] memory t) internal {
+    function _spokes(string memory dir, string memory n, string memory name, MinterHub.NewSpoke[] memory rows) internal {
+        MinterHub h = _hub();
+        for (uint256 i; i < rows.length; ++i) require(h.indexOf(rows[i].spoke) == 0, "already a spoke");
+        (, uint256 eta0) = h.pendingOf(h.ADD_SPOKE());
+        require(eta0 == 0, "a hub ADD_SPOKE is pending: apply or cancel it first");
+        Tx[] memory t = new Tx[](1);
+        t[0] = Tx(address(h), abi.encodeWithSignature("propose(bytes)", abi.encode(h.ADD_SPOKE(), rows)));
+        uint256 at = vm.getBlockTimestamp();
+        _exec(t);
+        (, uint256 eta) = h.pendingOf(h.ADD_SPOKE());
+        vm.warp(eta - 1);
+        (bool early,) = address(h).call(abi.encodeWithSignature("applyPending(uint8)", h.ADD_SPOKE()));
+        require(!early, "simulated: applied before the timelock");
+        vm.warp(eta);
+        vm.prank(address(0xdead));
+        h.applyPending(h.ADD_SPOKE());
+        string memory what;
+        for (uint256 i; i < rows.length; ++i) {
+            require(h.indexOf(rows[i].spoke) != 0 && h.room(rows[i].spoke) == rows[i].cap, "simulated: row");
+            what = string.concat(what, i == 0 ? "" : "; ", vm.toString(rows[i].spoke), " cap ", vm.toString(uint256(rows[i].cap) / 1e18),
+                rows[i].exotic ? " exotic" : " blue-chip", " reserve share ", vm.toString(uint256(rows[i].reserveShareBps)), " bps");
+        }
+        _write(dir, n, at, name, string.concat(
+            "MinterHub.propose(ADD_SPOKE, [", what, "]). All rows or none, re-validated at apply. Anyone calls MinterHub.applyPending(0x10) 48 h after it executes."
+        ), t);
+    }
+
+    function _exec(Tx[] memory t) internal {
+        address safe = config().governor;
         for (uint256 i; i < t.length; ++i) {
             vm.prank(safe);
             (bool ok, bytes memory ret) = t[i].to.call(t[i].data);
@@ -375,21 +302,34 @@ abstract contract SafeBatch is LaunchBase {
         }
     }
 
-    /// @dev 48 h later anyone applies (a stranger here, not the Safe); one block later than allowed is refused first. By kind:
-    /// another kind may be waiting on chain beside it.
-    function _applyAfterTimelock(Deployed memory d, uint8 kind) internal {
-        (, uint256 eta) = d.params.pendingOf(kind);
+    /// @dev 48 h later anyone applies; one second early is refused first.
+    function _applyParams(address p, uint8 kind) internal {
+        (, uint256 eta) = IHouseParams(p).pendingOf(kind);
         vm.warp(eta - 1);
-        (bool early,) = address(d.params).call(abi.encodeWithSignature("applyPending(uint8)", kind));
+        (bool early,) = p.call(abi.encodeWithSignature("applyPending(uint8)", kind));
         require(!early, "simulated: applied before the timelock");
         vm.warp(eta);
         vm.prank(address(0xdead));
-        d.params.applyPending(kind);
+        IHouseParams(p).applyPending(kind);
     }
 
-    function _write(
+    function _s(bytes32 b) internal pure returns (string memory) {
+        uint256 n;
+        while (n < 32 && b[n] != 0) ++n;
+        bytes memory r = new bytes(n);
+        for (uint256 i; i < n; ++i) r[i] = b[i];
+        return string(r);
+    }
+
+    function _write(string memory dir, string memory n, uint256 notBefore, string memory name, string memory description, Tx[] memory t)
+        internal
+    {
+        _writeFile(dir, n, notBefore, name, description, config().governor, t);
+    }
+
+    function _writeFile(
         string memory dir,
-        uint256 n,
+        string memory n,
         uint256 notBefore,
         string memory name,
         string memory description,
@@ -424,7 +364,7 @@ abstract contract SafeBatch is LaunchBase {
             txs,
             "]}"
         );
-        string memory path = string.concat(dir, "/", vm.toString(n), "-", date, ".json");
+        string memory path = string.concat(dir, "/", n, "-", date, ".json");
         vm.writeFile(path, json);
         console2.log(string.concat("  wrote ", path, "  ", name));
     }
@@ -448,6 +388,8 @@ abstract contract SafeBatch is LaunchBase {
     }
 }
 
-contract SafeBatchBeta is SafeBatch, BetaEntry {}
+contract SafeBatchEth is SafeBatch, EthEntry {}
 
-contract SafeBatchFull is SafeBatch, FullEntry {}
+contract SafeBatchRobinhood is SafeBatch, RobinhoodEntry {}
+
+contract SafeBatchBaseChain is SafeBatch, BaseChainEntry {}

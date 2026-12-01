@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {MessagingParams, MessagingReceipt, MessagingFee, Origin} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
 import {SetConfigParam} from "layerzero-v2/protocol/interfaces/IMessageLibManager.sol";

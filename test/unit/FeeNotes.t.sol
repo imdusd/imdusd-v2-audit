@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Modules} from "test/utils/Modules.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -35,7 +35,7 @@ contract FeeNotesTest is System {
         usdc = new MockERC20("USDC", 6);
         ethFeed = new MockFeed(2000e18);
         _deploySystem(IERC20(address(new MockERC20("imdUSDv1", 18))));
-        _addIlk(ETH, address(weth), ethFeed, ethFeed, IFeed(address(0)), address(0), address(0), true, _risk(1.4e18, 10_000_000e18));
+        _addIlk(ETH, address(weth), ethFeed, ethFeed, address(0), address(0), true, _risk(1.4e18, 10_000_000e18));
         notes = new FeeNotes(IERC20(address(usd)), IERC20(address(usdc)), ITreasuryNotes(address(treasury)), address(params));
         treasury.wireNotes(address(notes));
         params.setGenesisNotes(address(notes));
@@ -91,7 +91,7 @@ contract FeeNotesTest is System {
         ledger.accrue(ETH);
         (uint128 d,,,, uint128 bad) = ledger.ilkState(ETH);
         assertEq(
-            usd.totalSupply(), uint256(d) + bad + ledger.reserveBacked() + migrator.outstanding() + _keeperOutstanding(), "supply equation"
+            usd.totalSupply(), uint256(d) + bad + ledger.reserveBacked() + _hubUsed(), "supply equation"
         );
     }
 

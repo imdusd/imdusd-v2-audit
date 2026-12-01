@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
+
+import {LzPaths} from "../../script/LzPaths.sol";
 
 import {W4Bridge} from "../utils/W4Bridge.sol";
 
@@ -19,7 +21,7 @@ contract AuditW5BridgeDelayPropsTest is W4Bridge {
     function setUp() public {
         _setUpW4();
         _openBoth(L);
-        C = _const("DEFAULT_INSTANT_CAP()", 5_000e18);
+        C = LzPaths.INSTANT_CAP;
         D = _const("DELAY()", 12 hours);
     }
 

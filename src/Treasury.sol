@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -13,21 +13,6 @@ interface ICoverable {
         external
         view
         returns (uint128 debt, uint128 collateral, uint256 weighted, uint64 lastAccrual, uint128 badDebt);
-}
-
-/// @notice The Ledger's Parameters, read for the edge waterfall.
-interface IEdgeParams {
-    function edgeIlk(bytes32 ilk) external view returns (bool);
-    function edgeBackstop() external view returns (address);
-}
-
-interface ILedgerParams {
-    function params() external view returns (address);
-}
-
-/// @notice The edge sleeve's first-loss cover.
-interface IEdgeCover {
-    function coverBadDebt(bytes32 ilk) external returns (uint256);
 }
 
 /// @dev The fee notes' face sold and not yet redeemed (FeeNotes.outstanding).
@@ -56,9 +41,6 @@ contract Treasury is Governed {
     using SafeERC20 for IERC20;
 
     uint256 public constant METER_DAYS = 90;
-    /// @dev Backstop.BidOpen()
-    bytes4 private constant BID_OPEN = bytes4(keccak256("BidOpen()"));
-    bytes4 private constant UNKNOWN_ILK = bytes4(keccak256("UnknownIlk()")); // Backstop: the type is not covered
 
     IERC20 public immutable token;
     address public immutable wirer;
@@ -78,8 +60,6 @@ contract Treasury is Governed {
     mapping(bytes32 ilk => uint256) public surplusOf;
 
     error Unauthorized();
-    error EdgeBidOpen();
-    error EdgeCoverFailed();
     error BadDebtOutstanding();
     error AlreadyWired();
 
@@ -111,21 +91,6 @@ contract Treasury is Governed {
     /// @notice Burn Treasury imdUSD against a type's bad debt, as much as both allow: the type's own surplus first, then the
     /// rest of the Treasury.
     function coverBadDebt(bytes32 ilk) external {
-        // An edge type's bad debt is the edge sleeve's first, then the Treasury's. Permissionless both, so
-        // ordering lives here: nobody can make the Treasury pay ahead of the sleeve. A sleeve that refuses (the type is
-        // no longer covered: UnknownIlk; or it has nothing above its floor: it returns 0) leaves the rest to us. Any other
-        // revert is not a refusal and reverts here: a standing bid open (a collateral token re-entering mid-liquidation), the
-        // sleeve's reentrancy lock (a sale's route calling back), or a call starved of gas.
-        IEdgeParams p = IEdgeParams(ILedgerParams(address(ledger)).params());
-        if (p.edgeIlk(ilk)) {
-            address edge = p.edgeBackstop();
-            try IEdgeCover(edge).coverBadDebt(ilk) {}
-            catch (bytes memory err) {
-                bytes4 sel = err.length >= 4 ? bytes4(err) : bytes4(0);
-                if (sel == BID_OPEN) revert EdgeBidOpen();
-                if (sel != UNKNOWN_ILK) revert EdgeCoverFailed();
-            }
-        }
         (,,,, uint128 bad) = ledger.ilkState(ilk);
         uint256 amount = bad < token.balanceOf(address(this)) ? bad : token.balanceOf(address(this));
         if (amount == 0) return;

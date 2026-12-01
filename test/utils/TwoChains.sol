@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
+
+import {LzPaths} from "../../script/LzPaths.sol";
 
 import {Test} from "forge-std/Test.sol";
 import {Deploy} from "../../script/Deploy.s.sol";
@@ -84,11 +86,11 @@ abstract contract TwoChains is Test {
         c.feeds[1].source = address(otherFeed);
         uint8 none = DeployTypes.NONE;
         c.ilks = new DeployTypes.IlkSpec[](2);
-        c.ilks[0] = DeployTypes.IlkSpec(ETH, address(weth), 0, 0, none, none, address(0), none, true, _risk(1.4e18, 1_000_000e18));
-        c.ilks[1] = DeployTypes.IlkSpec(OTHER, address(other), 1, 1, none, none, address(0), none, true, _risk(1.5e18, 1_000_000e18));
+        c.ilks[0] = DeployTypes.IlkSpec(ETH, address(weth), 0, 0, none, address(0), true, _risk(1.4e18, 1_000_000e18));
+        c.ilks[1] = DeployTypes.IlkSpec(OTHER, address(other), 1, 1, none, address(0), true, _risk(1.5e18, 1_000_000e18));
         if (robinhood) {
             c.chain = DeployTypes.ChainSpec({
-                chainId: 0, pulse: true, pulseGap: 15 minutes, pulseGrace: 1 hours, capped: true, chainLine: CHAIN_LINE
+                chainId: 0, pulse: true, pulseGap: 15 minutes, pulseGrace: 1 hours, capped: true, chainLine: CHAIN_LINE, exoticMargin: 0
             });
         }
         c.bridge = DeployTypes.BridgeSpec({enabled: true, endpoint: endpoint});
@@ -107,8 +109,7 @@ abstract contract TwoChains is Test {
             line: line,
             dust: 100e18,
             redeemFloor: 0.005e18,
-            redeemDivisor: 4,
-            redeemCap: 0
+            redeemDivisor: 4
         });
     }
 
@@ -176,7 +177,7 @@ abstract contract TwoChains is Test {
             (uint128 debt,,,, uint128 bad) = d.ledger.ilkState(ilks[i]);
             sum += uint256(debt) + bad;
         }
-        sum += d.ledger.reserveBacked() + d.migrator.outstanding();
+        sum += d.ledger.reserveBacked() + d.hub.totalUsed() - d.hub.totalCovered();
     }
 
     function _assertChainSupply(Deploy.Deployed memory d) internal {
@@ -201,7 +202,7 @@ abstract contract TwoChains is Test {
 
     /// @dev Wait out the inbound DELAY (keeping the rh Pulse alive) and claim packet `i` of `ep` at `dst`, as anyone.
     function _claimAfterDelay(MockLzEndpoint ep, uint256 i, ImdBridge dst) internal {
-        _warp(dst.DEFAULT_DELAY());
+        _warp(LzPaths.CLAIM_DELAY);
         vm.prank(makeAddr("anyone"));
         dst.claim(ep.eid(), _claimKey(ep, i));
     }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
+
+import {LzPaths} from "../../script/LzPaths.sol";
 
 import {TwoChains} from "../utils/TwoChains.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
@@ -103,21 +105,21 @@ contract BridgeTest is TwoChains {
         _open();
         _borrow(rh.ledger, ETH, 10e18, 5_000e18);
         _assertChainSupply(rh);
-        uint256 sent = _send(rh.bridge, HOME_EID, bob, 3_000e18 + 123); // dust below 1e-6 stays home
-        assertEq(sent, 3_000e18);
-        assertEq(rh.usd.balanceOf(alice), 2_000e18, "only whole 1e-6 units are burned");
+        uint256 sent = _send(rh.bridge, HOME_EID, bob, 2_000e18 + 123); // dust below 1e-6 stays home
+        assertEq(sent, 2_000e18);
+        assertEq(rh.usd.balanceOf(alice), 3_000e18, "only whole 1e-6 units are burned");
         _assertChainSupply(rh);
         _assertChainSupply(home);
-        _assertGlobalSupply(); // 3,000 in flight
-        assertEq(_inFlight(rhEp), 3_000e18);
+        _assertGlobalSupply(); // 2,000 in flight (under the 10,000 instant cap)
+        assertEq(_inFlight(rhEp), 2_000e18);
         assertTrue(rhEp.deliver(0));
-        assertEq(home.usd.balanceOf(bob), 3_000e18);
+        assertEq(home.usd.balanceOf(bob), 2_000e18);
         _assertChainSupply(home);
         _assertGlobalSupply();
         // and back
         vm.prank(bob);
-        home.usd.transfer(alice, 3_000e18);
-        _send(home.bridge, RH_EID, alice, 3_000e18);
+        home.usd.transfer(alice, 2_000e18);
+        _send(home.bridge, RH_EID, alice, 2_000e18);
         assertTrue(homeEp.deliver(0));
         assertEq(rh.usd.balanceOf(alice), 5_000e18);
         _assertChainSupply(rh);
@@ -137,7 +139,12 @@ contract BridgeTest is TwoChains {
     /// equation, outside the per-chain one, until anyone claims it after DELAY (then received, minted, both hold).
     function test_queuedTransferKeepsEverySupplyEquation() public {
         _open();
-        uint256 amount = home.bridge.DEFAULT_INSTANT_CAP() + 1_000e18;
+        // the launch instant cap (10,000 since 2026-11-30) equals this harness's 10,000/day outbound limit from rh, so no
+        // single send could pass it: the Safe tightens home's instant cap from rh first (instant), then a send above it queues
+        uint256 cap = 2_500e18;
+        vm.prank(safe);
+        home.bridge.tighten(RH_EID, cap, 0, type(uint256).max, 0);
+        uint256 amount = cap + 1_000e18;
         _borrow(rh.ledger, ETH, 20e18, amount + 1_000e18);
         _send(rh.bridge, HOME_EID, bob, amount);
         assertTrue(rhEp.deliver(0));
@@ -282,7 +289,7 @@ contract BridgeTest is TwoChains {
         assertTrue(homeEp.deliver(0), "queued");
         assertEq(rh.bridge.queued(), 1_000e18);
         assertEq(rh.usd.balanceOf(alice), 0);
-        _warp(rh.bridge.DEFAULT_DELAY());
+        _warp(LzPaths.CLAIM_DELAY);
         bytes32 k = _claimKey(homeEp, 0);
         vm.expectRevert();
         rh.bridge.claim(HOME_EID, k);
@@ -359,30 +366,30 @@ contract BridgeTest is TwoChains {
         _setFee(rh.bridge, HOME_EID, 25);
         _borrow(rh.ledger, ETH, 10e18, 5_000e18);
         uint256 tre0 = rh.usd.balanceOf(address(rh.treasury)); // the borrow's upfront fee
-        SendParam memory p = _param(HOME_EID, bob, 3_000e18 + 123);
+        SendParam memory p = _param(HOME_EID, bob, 2_000e18 + 123);
         OFTReceipt memory q = rh.bridge.quoteOFT(p);
-        assertEq(q.amountSentLD, 3_000e18);
-        assertEq(q.amountReceivedLD, 2_992.5e18);
+        assertEq(q.amountSentLD, 2_000e18);
+        assertEq(q.amountReceivedLD, 1_995e18);
         // minAmountLD bounds what is DELIVERED
-        p.minAmountLD = 3_000e18;
+        p.minAmountLD = 2_000e18;
         MessagingFee memory fee = rh.bridge.quoteSend(p, false);
         vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(ImdBridge.SlippageExceeded.selector, 2_992.5e18, 3_000e18));
+        vm.expectRevert(abi.encodeWithSelector(ImdBridge.SlippageExceeded.selector, 1_995e18, 2_000e18));
         rh.bridge.send{value: fee.nativeFee}(p, fee, alice);
-        p.minAmountLD = 2_992.5e18;
+        p.minAmountLD = 1_995e18;
         vm.prank(alice);
         (, OFTReceipt memory r) = rh.bridge.send{value: fee.nativeFee}(p, fee, alice);
-        assertEq(r.amountSentLD, 3_000e18);
-        assertEq(r.amountReceivedLD, 2_992.5e18);
-        assertEq(rh.usd.balanceOf(alice), 2_000e18, "burned the whole amount");
-        assertEq(rh.usd.balanceOf(address(rh.treasury)) - tre0, 7.5e18, "fee minted to the Treasury");
-        assertEq(rh.bridge.fees(), 7.5e18);
-        assertEq(rh.bridge.sent(), 2_992.5e18, "sent counts only what is delivered");
-        assertEq(rh.bridge.availableOut(HOME_EID), OUT_LIMIT - 2_992.5e18, "the limit counts what leaves the chain");
+        assertEq(r.amountSentLD, 2_000e18);
+        assertEq(r.amountReceivedLD, 1_995e18);
+        assertEq(rh.usd.balanceOf(alice), 3_000e18, "burned the whole amount");
+        assertEq(rh.usd.balanceOf(address(rh.treasury)) - tre0, 5e18, "fee minted to the Treasury");
+        assertEq(rh.bridge.fees(), 5e18);
+        assertEq(rh.bridge.sent(), 1_995e18, "sent counts only what is delivered");
+        assertEq(rh.bridge.availableOut(HOME_EID), OUT_LIMIT - 1_995e18, "the limit counts what leaves the chain");
         _assertChainSupply(rh);
         _assertGlobalSupply();
         assertTrue(rhEp.deliver(0));
-        assertEq(home.usd.balanceOf(bob), 2_992.5e18);
+        assertEq(home.usd.balanceOf(bob), 1_995e18);
         _assertChainSupply(home);
         _assertGlobalSupply();
         // the other direction has no fee until home's Safe sets one
@@ -390,7 +397,7 @@ contract BridgeTest is TwoChains {
         home.usd.transfer(alice, 1_000e18);
         assertEq(_send(home.bridge, RH_EID, alice, 1_000e18), 1_000e18);
         assertTrue(homeEp.deliver(0));
-        assertEq(rh.usd.balanceOf(alice), 3_000e18);
+        assertEq(rh.usd.balanceOf(alice), 4_000e18);
         _assertChainSupply(rh);
         _assertChainSupply(home);
         _assertGlobalSupply();

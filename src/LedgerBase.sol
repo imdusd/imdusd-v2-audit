@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -14,7 +14,13 @@ import {Join} from "./Join.sol";
 import {SortedPositions} from "./SortedPositions.sol";
 import {IERC4626Min} from "./interfaces/IERC4626Min.sol";
 import {PositionNFT} from "./PositionNFT.sol";
-import {Adjust, IHolderJoin} from "./interfaces/IPositions.sol";
+import {Adjust} from "./interfaces/IPositions.sol";
+
+/// @dev The minter hub's loss reading (src/hub/MinterHub.sol), found through `token.hub()`.
+interface IHubUnbacked {
+    function unbacked() external view returns (uint256);
+    function exoticUnbacked() external view returns (uint256);
+}
 
 interface IRateSource {
     function rate() external view returns (uint256);
@@ -32,28 +38,12 @@ interface ISavingsAssets {
     function sync() external;
 }
 
-/// @notice What the Ledger calls on the edge Backstop sleeve.
-interface IEdgeSleeve {
-    function sync() external;
-    function edgeCapacity(bytes32 ilk, uint256 inAuction) external view returns (uint256);
-}
-
-/// @notice The Liquidator's running total of edge-type debt under a live mark.
-interface IEdgeAuctions {
-    function edgeInAuction() external view returns (uint256);
-}
-
-/// @dev An auction type's join: void the position's auction, if it is healthy or has no debt.
-interface IAuctionJoin {
-    function cancel(uint256 id) external;
-}
-
 interface IRevenueMeter {
     function noteRevenue(bytes32 ilk, uint256 amount) external;
 }
 
 /// @notice Shared state, events and helpers of the Ledger and its settlement module (size split). The
-/// Ledger delegate-calls LedgerSettlement for redemption, liquidation and write-off: one fixed module, deployed by the
+/// Ledger delegate-calls LedgerSettlement for redemption and liquidation: one fixed module, deployed by the
 /// Ledger's own constructor with the same immutables, so both run the same helpers on the same storage. Nothing is
 /// upgradeable.
 ///
@@ -66,8 +56,6 @@ interface IRevenueMeter {
 /// name it in advance; `open` creates it on first use (for the caller), `PositionNFT.openFor` for a signer. The owner can do anything;
 /// an operator only what the owner granted on the NFT (ADD, REPAY, SET_RATE, WITHDRAW / BORROW to the owner, WITHDRAW_ANY /
 /// BORROW_ANY to any address). Anyone may add collateral to (`addFor`) or repay (`repayFor`) any position.
-/// HOLDER-BOUND TYPES (a join that is its own token: seats). Their units follow the seats' holder, so collateral of such a
-/// position comes only from its owner and leaves only to its owner, and a transfer moves the seats (`IHolderJoin`).
 ///
 /// INTEREST. Each position accrues simple interest at its own annual rate on its recorded
 /// debt since its last touch. The type keeps `weighted = Σ debt_i * rate_i`, so the interest the whole
@@ -76,7 +64,7 @@ interface IRevenueMeter {
 /// down, so the type's recorded debt is never below the sum of its positions'.
 ///
 /// SUPPLY (invariant): at rest,
-///   token.totalSupply() == Σ ilk.debt + Σ ilk.badDebt + reserveBacked + migrator outstanding + peg keeper outstanding
+///   token.totalSupply() == Σ ilk.debt + Σ ilk.badDebt + reserveBacked + hub.totalUsed (Σ used over its spokes)
 ///                          + bridge.received − bridge.sent   (ImdBridge's cumulative mints and burns on this chain)
 /// Every function below moves the two sides together.
 ///
@@ -133,14 +121,6 @@ abstract contract LedgerBase is TransientReentrancyGuard {
     /// at a lower rate pays only the upfront fee, 7 days at the type's average rate, which on a type with no other debt
     /// is the borrower's own new rate.
     uint256 public constant RATE_COOLDOWN = 7 days;
-    /// @notice `writeOff` needs the custody worthless at two readings this far apart, the first no older than the window:
-    /// an issuer's burn-then-reissue inside an hour writes nothing off. 1 h = a keeper's polling horizon and well
-    /// inside the 4663 Pulse grace; the debt keeps accruing on a worthless type meanwhile, which is all the delay costs.
-    uint256 public constant WRITEOFF_DELAY = 1 hours;
-    uint256 public constant WRITEOFF_WINDOW = 7 days;
-    /// @notice The longest gap between two worthless readings that `writeOff` still treats as one stretch (audit wave 5,
-    /// medium): a longer gap re-arms, because the custody may have been reissued and burned again unseen in it.
-    uint256 public constant WRITEOFF_STEP = 15 minutes;
     /// @notice The least of each accrual savers get while there are any: the effective share scales with uptake
     /// between this floor and `Parameters.savingsShare`.
     uint256 public constant SAVINGS_FLOOR = 0.05e18;
@@ -170,12 +150,6 @@ abstract contract LedgerBase is TransientReentrancyGuard {
     uint256 public reserveBacked;
     /// @notice Σ ilkState.badDebt over every type: what liquidation could not cover and nobody has burned yet.
     uint256 public totalBadDebt;
-    /// @notice When `writeOff` first saw `ilk`'s custody worth nothing (0 = not seen, or seen worth something since).
-    mapping(bytes32 ilk => uint256) public worthlessSince;
-    /// @notice The latest reading at which `writeOff` saw `ilk`'s custody worth nothing (wave 5; appended: storage layout).
-    /// A keeper's next reading must land within WRITEOFF_STEP of it, or it re-arms; the write-off lands at the first reading
-    /// at or after `worthlessSince + WRITEOFF_DELAY`.
-    mapping(bytes32 ilk => uint256) public worthlessLast;
 
     error Unauthorized();
     /// @notice Unbacked supply (`unbacked()`) is past `Parameters.unbackedBrake` of the circulating supply: no new debt on
@@ -193,18 +167,10 @@ abstract contract LedgerBase is TransientReentrancyGuard {
     error NotYieldBearing();
     error ExcessRepayment();
     error ChainLineExceeded();
-    error GroupLineExceeded();
-    error NotWorthless();
-    error WriteOffTooSoon(uint256 at);
-    /// @notice A seizure (writeOff) inside the Pulse's sequencer grace (wave 5): it waits, as liquidation and redemption do.
-    error SequencerGrace();
     error UpfrontFeeTooHigh(uint256 fee);
     error UnknownPosition();
     error WrongType();
-    error HolderBound();
     error NotOwner();
-    /// @notice The summed debt of the edge types would exceed what the edge sleeve stands behind.
-    error EdgeCapacityExceeded(uint256 debt, uint256 capacity);
 
     event Opened(uint256 indexed id, bytes32 indexed ilk, address indexed owner, uint256 salt);
     event Adjusted(uint256 indexed id, bytes32 indexed ilk, int256 dCollateral, int256 dDebt, uint256 debt);
@@ -240,10 +206,13 @@ abstract contract LedgerBase is TransientReentrancyGuard {
     /// @notice Supply nothing backs: Σ bad debt less the imdUSD the Treasury holds and could burn against it
     /// (`Treasury.coverBadDebt`). The loss absorber of last resort is the holder: the Treasury's other assets reach bad
     /// debt only through a Safe sale. Ops alert on any non-zero reading; the brake acts on it.
+    /// Day 1: plus what the minter hub reports unbacked (its spokes' reported and marked losses less its
+    /// reserve). The Treasury's balance offsets only this Ledger's own bad debt: core borrowers' interest is not spent on a
+    /// spoke's loss automatically. The hub is found through the token, so a loss there brakes new debt here.
     function unbacked() public view returns (uint256) {
         uint256 bad = totalBadDebt;
         uint256 cover_ = token.balanceOf(treasury);
-        return bad > cover_ ? bad - cover_ : 0;
+        return (bad > cover_ ? bad - cover_ : 0) + IHubUnbacked(token.hub()).unbacked();
     }
 
 
@@ -314,16 +283,6 @@ abstract contract LedgerBase is TransientReentrancyGuard {
                 ISavingsAssets(savings).sync(); // vesting starts at arrival, not at the next deposit
             }
         }
-        // The edge sleeve takes its premium from an edge type's interest after the savers: first loss is paid for.
-        if (amount > toSavings && params.edgeIlk(ilk)) {
-            address edge = params.edgeBackstop();
-            uint256 toEdge = Math.min(Math.mulDiv(amount, params.edgePremium(), 1e18), amount - toSavings);
-            if (toEdge != 0) {
-                token.mint(edge, toEdge);
-                IEdgeSleeve(edge).sync(); // streams over 7 days; a no-op inside an open bid (the next sync() streams it)
-                toSavings += toEdge; // so the Treasury gets the rest
-            }
-        }
         if (amount > toSavings) {
             uint256 toTreasury = amount - toSavings;
             token.mint(treasury, toTreasury);
@@ -349,8 +308,24 @@ abstract contract LedgerBase is TransientReentrancyGuard {
 
     /// @dev F3's brake: new debt stops on every type while `unbacked()` exceeds the governed fraction of the circulating
     /// supply. Cover (Treasury or anyone burning imdUSD against the hole) releases it.
+    /// EXOTIC MARGIN: the hub's part is read less min(exoticMargin, the hub's exotic-row loss,
+    /// the hub's part): exotic losses (bounded by the hub's exotic cap) brake the core only past the hub reserve plus the
+    /// margin; this Ledger's own bad debt and the non-exotic rows' losses brake as before.
     function _checkBrake() internal view {
-        uint256 u = unbacked();
+        uint256 bad = totalBadDebt;
+        uint256 cover_ = token.balanceOf(treasury);
+        uint256 u = bad > cover_ ? bad - cover_ : 0;
+        IHubUnbacked hub = IHubUnbacked(token.hub());
+        uint256 h = hub.unbacked();
+        if (h != 0) {
+            uint256 m = params.exoticMargin();
+            if (m != 0) {
+                uint256 e = hub.exoticUnbacked();
+                if (e < m) m = e;
+                h = h > m ? h - m : 0;
+            }
+            u += h;
+        }
         if (u == 0) return;
         uint256 allowed = Math.mulDiv(token.circulating(), params.unbackedBrake(), 1e18);
         if (u > allowed) revert Braked(u, allowed);
@@ -454,40 +429,21 @@ abstract contract LedgerBase is TransientReentrancyGuard {
         p.yieldMark = uint192(rateNow - Math.mulDiv(old, rateNow - mark, old + added));
     }
 
-    /// @dev The chain's global cap and the borrowing type's group cap (stock + SGOV debt within 25% of the
-    /// chain line), checked only where debt is created: Σ recorded debt + bad debt over every type (over the group's types) must
-    /// stay within `Parameters.chainLine` when the chain is capped (within the group's line when the type is in a group). Kept
+    /// @dev The chain's global cap, checked only where debt is created: Σ recorded debt + bad debt over every type must
+    /// stay within `Parameters.chainLine` when the chain is capped. Kept
     /// out of storage (one loop over the few types, on the borrow path only) so no other path changes.
     function _checkLines(bytes32 ilk) internal view {
         (bool capped, uint256 line) = params.chainCap();
-        (uint8 group, uint256 gLine) = params.groupCap(ilk);
-        if (!capped && group == 0) return;
+        if (!capped) return;
         uint256 n = params.ilkCount();
         uint256 total;
-        uint256 inGroup;
         for (uint256 i; i < n; ++i) {
             bytes32 k = params.ilks(i);
             IlkState storage t = ilkState[k];
             uint256 d = uint256(t.debt) + t.badDebt;
             total += d;
-            if (group != 0 && params.groupOf(k) == group) inGroup += d;
         }
         if (capped && total > line) revert ChainLineExceeded();
-        if (inGroup > gLine && group != 0) revert GroupLineExceeded();
-    }
-
-    /// @dev The SUM of every edge type's debt (incl. bad debt) stays within what the edge sleeve stands behind
-    /// for the borrowing type, less the edge debt under a live mark. Checked only where an edge type's debt is created.
-    function _checkEdge(bytes32 ilk) internal view {
-        if (!params.edgeIlk(ilk)) return;
-        uint256 n = params.edgeIlkCount();
-        uint256 sum;
-        for (uint256 i; i < n; ++i) {
-            IlkState storage t = ilkState[params.edgeIlks(i)];
-            sum += uint256(t.debt) + t.badDebt;
-        }
-        uint256 cap = IEdgeSleeve(params.edgeBackstop()).edgeCapacity(ilk, IEdgeAuctions(liquidator).edgeInAuction());
-        if (sum > cap) revert EdgeCapacityExceeded(sum, cap);
     }
 
     /// @dev Partial liquidation to the type's target (Aave v4's target health factor): the debt `x` to repay so
@@ -515,11 +471,9 @@ abstract contract LedgerBase is TransientReentrancyGuard {
         return need;
     }
 
-    /// @dev The mat and chop that bind `p` for liquidation now: its version's, or a newer bound version's;
-    /// `liveMat` (the quote's) on an NHI-linked type.
+    /// @dev The mat and chop that bind `p` for liquidation now: its version's, or a newer bound version's.
     function _liq(bytes32 ilk, Position storage p, uint256 liveMat) internal view returns (uint256 mat, uint256 chop) {
         (mat, chop) = params.liqRisk(ilk, p.version);
-        if (mat == 0) mat = liveMat;
     }
 
     function _healthy(uint256 collateral, uint256 debt, uint256 price, uint256 mat) internal pure returns (bool) {

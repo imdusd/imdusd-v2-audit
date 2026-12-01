@@ -1,0 +1,62 @@
+# <file><TAB><added line, trimmed>: every non-comment line the strip ADDS to src/ (replacements of)
+src/backstop/Backstop.sol	import {IBackstop, IBackstopOracle, ILedgerCover} from "./IBackstop.sol";
+src/backstop/Backstop.sol	function wire(address liquidator_, address params_) external {
+src/backstop/Backstop.sol	if (bal <= counted || _openIlk() != bytes32(0)) return;
+src/LedgerBase.sol	if (!capped) return;
+src/LedgerSettlement.sol	function liquidatePosition(uint256 id, uint256 price, address payer, address marker)
+src/LedgerSettlement.sol	token.burn(payer, repaid);
+src/Ledger.sol	function liquidatePosition(uint256, uint256, address, address) external returns (uint256, uint256, uint256) {
+src/Liquidator.sol	(repaid, seized, bad) = ledger.liquidatePosition(id, q.low, sleeve, m.marker);
+src/Liquidator.sol	(repaid, seized, bad) = ledger.liquidatePosition(id, q.low, msg.sender, m.marker);
+src/LedgerBase.sol	import {Adjust} from "./interfaces/IPositions.sol";
+src/Ledger.sol	import {Adjust} from "./interfaces/IPositions.sol";
+src/LedgerSettlement.sol	import {Adjust} from "./interfaces/IPositions.sol";
+src/Ledger.sol	import {LedgerBase, IPulse, IRateSource, ISavingsAssets, IRevenueMeter} from "./LedgerBase.sol";
+src/Ledger.sol	(, ParametersBase.Risk memory r, uint256 mat, uint256 chop, uint256 collateral, uint256 debt) =
+src/Ledger.sol	uint256 buffer = params.targetBuffer(ilkOf(id));
+src/Ledger.sol	(Pricer.Quote memory q,, uint256 mat,, uint256 collateral, uint256 debt) = _liqView(id);
+src/LedgerSettlement.sol	{
+src/ParametersBase.sol	if (r.yieldFee != 0 && c.yieldRate == address(0)) revert OutOfBounds();
+src/Ledger.sol	if (uint256(s.debt) + s.badDebt > r.line) revert CeilingExceeded();
+src/LedgerSettlement.sol	if (uint256(s.debt) + s.badDebt > r.line) revert CeilingExceeded();
+src/Pricer.sol	uint256 payout; // redemption price: high, or the fresh higher spot; 0 = do not redeem
+src/Pricer.sol	if (spotOk && s > m) {
+src/Pricer.sol	q.borrowable = agree && !_depegged(c.pegAggregator, r.pegFloor);
+src/Parameters.sol	return (x.mat, x.chop);
+src/ParametersRules.sol	if (r.chop > v.chop || r.mat > v.mat) harsher = true;
+src/ParametersRules.sol	if (r.chop <= v.chop && r.mat <= v.mat) {
+src/Liquidator.sol	graces[id] = Grace({markedAt: uint64(block.timestamp), pausedAtMark: clocks[ilk].paused});
+src/ParametersBase.sol	uint64 mat; // liquidation ratio, 1e18 (1.4e18 = 140%)
+src/Pricer.sol	bool priced; // median fresh: liquidation, redemption, harvest may use it
+src/Liquidator.sol	address sleeve = params.blueBackstop();
+src/Parameters.sol	function setGenesisBackstops(address blue) external {
+src/Parameters.sol	if (blueBackstop != address(0)) revert BadConfig();
+src/Parameters.sol	blueBackstop = blue;
+src/Parameters.sol	emit BackstopsSet(blue);
+src/Parameters.sol	function disableSleeveIlk(bytes32 ilk) external onlyGovernor {
+src/Parameters.sol	address sleeve = blueBackstop;
+src/Parameters.sol	emit SleeveIlkDisabled(ilk);
+src/ParametersBase.sol	function ilks(bytes32 ilk) external view returns (address token, uint64 listedAt, bool on);
+src/ParametersBase.sol	function addIlk(bytes32 ilk, address token) external;
+src/ParametersBase.sol	event BackstopsSet(address blue);
+src/ParametersBase.sol	event SleeveIlkAdded(bytes32 indexed ilk);
+src/ParametersBase.sol	event SleeveIlkDisabled(bytes32 indexed ilk);
+src/ParametersRules.sol	(, bytes32 ilk) = abi.decode(payload, (uint8, bytes32));
+src/ParametersRules.sol	address sleeve = blueBackstop;
+src/ParametersRules.sol	(address listed,, bool on) = ISleeve(sleeve).ilks(ilk);
+src/ParametersRules.sol	(, address t) = abi.decode(payload, (uint8, address));
+src/ParametersRules.sol	ISleeve(sleeve).addIlk(ilk, token);
+src/ParametersRules.sol	emit SleeveIlkAdded(ilk);
+src/ParametersRules.sol	(, address t, bool on) = abi.decode(payload, (uint8, address, bool));
+src/ParametersRules.sol	ISleeve(blueBackstop).retire(t, on);
+src/backstop/Backstop.sol	event IlkListed(bytes32 indexed ilk, address token);
+src/backstop/Backstop.sol	constructor(IERC20 imdUSD_, ILedgerCover ledger_, IBackstopOracle oracle_, string memory name_, string memory symbol_)
+src/backstop/Backstop.sol	function addIlk(bytes32 ilk, address token) external {
+src/backstop/Backstop.sol	emit IlkListed(ilk, token);
+src/backstop/Backstop.sol	ilks[ilk] = Ilk({token: token, listedAt: uint64(block.timestamp), on: true});
+src/backstop/Backstop.sol	uint256 a = vested();
+src/backstop/Backstop.sol	bool waits = !ok || _priceSupply() / (value + 1) >= MAX_RATE;
+src/backstop/Backstop.sol	uint256 a = vested() + matured;
+src/backstop/Backstop.sol	value = vested();
+src/backstop/Backstop.sol	usdOut = Math.mulDiv(vested(), shares, supply);
+src/backstop/Backstop.sol	if (!ok) return;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
@@ -116,10 +116,10 @@ contract PanelSplitsRegressionTest is System {
         ethFeed = new MockFeed(2000e18);
         hookFeed = new MockFeed(1e18);
         _deploySystem(IERC20(address(new MockERC20("v1", 18))));
-        _addIlk(ETH, address(weth), ethFeed, ethFeed, IFeed(address(0)), address(0), address(0), true, _risk(1.4e18, 100_000_000e18));
-        _addIlk(HK, address(hook), hookFeed, hookFeed, IFeed(address(0)), address(0), address(0), true, _risk(1.4e18, 100_000_000e18));
+        _addIlk(ETH, address(weth), ethFeed, ethFeed, address(0), address(0), true, _risk(1.4e18, 100_000_000e18));
+        _addIlk(HK, address(hook), hookFeed, hookFeed, address(0), address(0), true, _risk(1.4e18, 100_000_000e18));
         hook2 = new HookToken();
-        _addIlk(HK2, address(hook2), hookFeed, hookFeed, IFeed(address(0)), address(0), address(0), false, _risk(1.4e18, 100_000_000e18));
+        _addIlk(HK2, address(hook2), hookFeed, hookFeed, address(0), address(0), false, _risk(1.4e18, 100_000_000e18));
         params.seal();
     }
 
@@ -150,25 +150,24 @@ contract PanelSplitsRegressionTest is System {
         vm.expectRevert(LedgerSettlement.DirectCall.selector);
         s.redeemPosition(1, 1, 1, 0, address(this));
         vm.expectRevert(LedgerSettlement.DirectCall.selector);
-        s.liquidatePosition(1, 1, address(this), address(this), false);
-        vm.expectRevert(LedgerSettlement.DirectCall.selector);
-        s.writeOff(1);
+        s.liquidatePosition(1, 1, address(this), address(this));
         ParametersRules r = params.rules();
         vm.expectRevert(ParametersRules.NotDelegated.selector);
-        r.validateKind(abi.encode(uint8(3), uint256(1)));
+        r.validateKind(abi.encode(uint8(19), uint64(1)));
         vm.expectRevert(ParametersRules.NotDelegated.selector);
-        r.applyKind(abi.encode(uint8(3), uint256(1)));
+        r.applyKind(abi.encode(uint8(19), uint64(1)));
     }
 
     /// The governor can drive the module's OWN inherited propose/apply (on the module's storage): nothing reaches Parameters.
     function test_rulesOwnGovernanceIsIsolated() public {
         ParametersRules r = params.rules();
+        uint64 before = params.unbackedBrake();
         vm.prank(governor);
-        r.propose(abi.encode(uint8(3), uint256(777))); // SET_MIGRATOR_LINE
+        r.propose(abi.encode(uint8(19), uint64(777))); // SET_UNBACKED_BRAKE (day 1: kinds 3 and 14 are retired)
         vm.warp(block.timestamp + 48 hours);
-        r.applyPending(3);
-        assertEq(r.migratorLine(), 777);
-        assertEq(params.migratorLine(), 0);
+        r.applyPending(19);
+        assertEq(r.unbackedBrake(), 777);
+        assertEq(params.unbackedBrake(), before);
         assertEq(params.pendingKinds(), 0);
     }
 
@@ -176,12 +175,10 @@ contract PanelSplitsRegressionTest is System {
         vm.expectRevert(LedgerBase.Unauthorized.selector);
         ledger.redeemPosition(1, 1, 1, 0, address(this));
         vm.expectRevert(LedgerBase.Unauthorized.selector);
-        ledger.liquidatePosition(1, 1, address(this), address(this), false);
-        vm.expectRevert(LedgerBase.UnknownPosition.selector);
-        ledger.writeOff(1);
+        ledger.liquidatePosition(1, 1, address(this), address(this));
         // value is refused by the Ledger's non-payable dispatcher
         vm.deal(address(this), 1 ether);
-        (bool ok,) = address(ledger).call{value: 1}(abi.encodeCall(ledger.writeOff, (1)));
+        (bool ok,) = address(ledger).call{value: 1}(abi.encodeCall(ledger.redeemPosition, (1, 1, 1, 0, address(this))));
         assertFalse(ok);
         // Parameters: a validate failure bubbles the module's error unchanged
         vm.prank(governor);
@@ -205,7 +202,6 @@ contract PanelSplitsRegressionTest is System {
         assertEq(weth.balanceOf(whale), 1_000_000e18 - 1_000e18 + out);
     }
 
-    /// The settlement module's writeOff takes the Ledger's transient lock (shared slot via delegatecall); redeem/liquidate do not.
     /// LOW: through a collateral token that calls its sender (ERC777-style), `addFor` on a VICTIM's position re-enters
     /// Redeemer -> Ledger.redeemPosition on the same position; `_adjust` then writes its stale local debt back, so the victim
     /// keeps the full debt while having given up the redeemed collateral, and the type's recorded debt falls below Σ positions.

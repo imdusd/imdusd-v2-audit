@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -39,8 +39,6 @@ contract MainnetForkTest is System {
     bytes32 constant SUSDS = "S-USDS";
     bytes32 constant SUSDC = "S-USDC-STEAKHOUSE";
     bytes32 constant SIMD = "SIMD";
-    bytes32 constant USDC = "USDC"; // held only, no yield
-    bytes32 constant USDT = "USDT";
 
     bytes4 constant CONVERT = bytes4(keccak256("convertToAssets(uint256)"));
     uint256 constant CAP = uint256(0.001e18) / 1 days; // 0.1%/day
@@ -65,43 +63,39 @@ contract MainnetForkTest is System {
         _deploySystem(IERC20(Mainnet.V1_IMDUSD));
 
         IFeed eth = new ChainlinkFeed(Mainnet.CL_ETH_USD, 18, 1 hours + 10 minutes);
-        _addIlk(ETH, Mainnet.WETH, eth, eth, IFeed(address(0)), address(0), address(0), true, _r(1.4e18, 0.1e18, 0));
+        _addIlk(ETH, Mainnet.WETH, eth, eth, address(0), address(0), true, _r(1.4e18, 0.1e18, 0));
 
         IFeed steth = new ChainlinkFeed(Mainnet.CL_STETH_USD, 18, 1 hours + 10 minutes);
         RateFeed wst = new RateFeed(Mainnet.WSTETH, bytes4(keccak256("stEthPerToken()")), false, steth, CAP);
-        _addIlk(WSTETH, Mainnet.WSTETH, wst, wst, IFeed(address(0)), address(wst), address(0), true, _r(1.45e18, 0.1e18, 0.1e18));
+        _addIlk(WSTETH, Mainnet.WSTETH, wst, wst, address(wst), address(0), true, _r(1.45e18, 0.1e18, 0.1e18));
 
         IFeed cb = new ChainlinkFeed(Mainnet.CL_CBBTC_USD, 8, 1 days + 1 hours);
-        _addIlk(CBBTC, Mainnet.CBBTC, cb, cb, IFeed(address(0)), address(0), address(0), true, _r(1.5e18, 0.12e18, 0));
+        _addIlk(CBBTC, Mainnet.CBBTC, cb, cb, address(0), address(0), true, _r(1.5e18, 0.12e18, 0));
 
         IFeed wbtc = new ProductFeed(
             new ChainlinkFeed(Mainnet.CL_BTC_USD, 8, 1 hours + 10 minutes),
             new ChainlinkFeed(Mainnet.CL_WBTC_BTC, 18, 1 days + 1 hours)
         );
-        _addIlk(WBTC, Mainnet.WBTC, wbtc, wbtc, IFeed(address(0)), address(0), address(0), true, _r(1.5e18, 0.12e18, 0));
+        _addIlk(WBTC, Mainnet.WBTC, wbtc, wbtc, address(0), address(0), true, _r(1.5e18, 0.12e18, 0));
 
         RateFeed susds = new RateFeed(Mainnet.SUSDS, CONVERT, true, new ChainlinkFeed(Mainnet.CL_USDS_USD, 18, 1 days), CAP);
-        _addIlk(SUSDS, Mainnet.SUSDS, susds, susds, IFeed(address(0)), address(susds), Mainnet.CL_USDS_USD, true, _stable());
+        _addIlk(SUSDS, Mainnet.SUSDS, susds, susds, address(susds), Mainnet.CL_USDS_USD, true, _stable());
 
         RateFeed susdc = new RateFeed(
             Mainnet.METAMORPHO_STEAKHOUSE_USDC, CONVERT, true, new ChainlinkFeed(Mainnet.CL_USDC_USD, 6, 1 days), CAP
         );
-        _addIlk(SUSDC, Mainnet.METAMORPHO_STEAKHOUSE_USDC, susdc, susdc, IFeed(address(0)), address(susdc), Mainnet.CL_USDC_USD, true, _stable());
+        _addIlk(SUSDC, Mainnet.METAMORPHO_STEAKHOUSE_USDC, susdc, susdc, address(susdc), Mainnet.CL_USDC_USD, true, _stable());
 
         // sIMD: median = v1's live collateral price feed; spot = v1's spot IMD/ETH x ETH/USD x sIMD's rate.
         RateFeed simdSpot =
             new RateFeed(Mainnet.SIMD, CONVERT, true, new ProductFeed(IFeed(Mainnet.V1_SPOT_FEED), eth), CAP);
         ParametersBase.Risk memory ir = _r(1.7e18, 0.2e18, 0);
         ir.skew = 0.1e18;
-        _addIlk(SIMD, Mainnet.SIMD, IFeed(Mainnet.V1_COLLATERAL_PRICE_FEED), simdSpot, IFeed(Mainnet.V1_NHI_FEED), address(0), address(0), true, ir);
+        _addIlk(SIMD, Mainnet.SIMD, IFeed(Mainnet.V1_COLLATERAL_PRICE_FEED), simdSpot, address(0), address(0), true, ir);
 
-        // Held-only stablecoins: custody in their own join, no vault, no yield, no third-party risk.
-        IFeed usdcFeed = new ChainlinkFeed(Mainnet.CL_USDC_USD, 6, 1 days);
-        _addIlk(USDC, Mainnet.USDC, usdcFeed, usdcFeed, IFeed(address(0)), address(0), Mainnet.CL_USDC_USD, true, _held());
-        IFeed usdtFeed = new ChainlinkFeed(Mainnet.CL_USDT_USD, 6, 1 days + 1 hours);
-        _addIlk(USDT, Mainnet.USDT, usdtFeed, usdtFeed, IFeed(address(0)), address(0), Mainnet.CL_USDT_USD, true, _held());
+        // Day 1: no raw USDC / USDT held types in the core (the stable module replaces them).
 
-        params.setGenesisMigratorLine(100_000e18);
+        _openMigrator(100_000e18);
         params.seal();
     }
 
@@ -113,12 +107,6 @@ contract MainnetForkTest is System {
 
     function _stable() internal pure returns (ParametersBase.Risk memory r) {
         r = _r(1.08e18, 0.05e18, 0.1e18);
-        r.rateFloor = 0.005e18;
-        r.pegFloor = 0.98e18;
-    }
-
-    function _held() internal pure returns (ParametersBase.Risk memory r) {
-        r = _r(1.05e18, 0.03e18, 0);
         r.rateFloor = 0.005e18;
         r.pegFloor = 0.98e18;
     }
@@ -157,13 +145,12 @@ contract MainnetForkTest is System {
         ledger.open(ilk, 0, Adjust(int256(amount), 0, 0, 0, 0, false, type(uint256).max, address(0)));
         vm.stopPrank();
 
-        (,, uint256 low,,,) = _quote(ilk);
+        (,, uint256 low,,) = _quote(ilk);
         uint256 value = amount * low / 1e18;
         assertGt(value, minUsd, "collateral value too low: wrong decimals or price?");
         assertLt(value, maxUsd, "collateral value too high: wrong decimals or price?");
 
         uint256 mat = params.risk(ilk).mat;
-        if (address(params.config(ilk).nhi) != address(0)) (,,,, mat,) = _quoteMat(ilk);
         uint256 debt = value * 60 / 100 * 1e18 / mat;
         (uint256 p, uint256 n) = sorted.findInsertPosition(ilk, 0.03e18);
         vm.prank(alice);
@@ -183,18 +170,14 @@ contract MainnetForkTest is System {
         assertEq(IERC20(token).balanceOf(alice), amount, "all collateral back");
     }
 
-    function _quote(bytes32 ilk) internal view returns (bool, bool, uint256, uint256, uint256, uint256) {
-        (uint256 low, uint256 high, uint256 mat, uint256 lull, bool priced, bool borrowable) = _q(ilk);
-        return (priced, borrowable, low, high, mat, lull);
+    function _quote(bytes32 ilk) internal view returns (bool, bool, uint256, uint256, uint256) {
+        (uint256 low, uint256 high, uint256 mat, bool priced, bool borrowable) = _q(ilk);
+        return (priced, borrowable, low, high, mat);
     }
 
-    function _quoteMat(bytes32 ilk) internal view returns (bool, bool, uint256, uint256, uint256, uint256) {
-        return _quote(ilk);
-    }
-
-    function _q(bytes32 ilk) internal view returns (uint256, uint256, uint256, uint256, bool, bool) {
+    function _q(bytes32 ilk) internal view returns (uint256, uint256, uint256, bool, bool) {
         Pricer.Quote memory q = pricer.quote(ilk);
-        return (q.low, q.high, q.mat, q.lull, q.priced, q.borrowable);
+        return (q.low, q.high, q.mat, q.priced, q.borrowable);
     }
 
     // ------------------------------------------------------------ every collateral type, real contracts
@@ -233,10 +216,9 @@ contract MainnetForkTest is System {
         (uint256 imdUsd,) = IFeed(Mainnet.V1_USD_PRICE_FEED).latestValue();
         uint256 expect = imd * imdUsd / 1e18;
         _roundTrip(SIMD, Mainnet.SIMD, shares, expect * 90 / 100, expect * 110 / 100);
-        (,,,, uint256 mat, uint256 lull) = _quote(SIMD);
+        (,,,, uint256 mat) = _quote(SIMD);
         assertGe(mat, 1.7e18);
         assertLe(mat, 2e18);
-        lull;
     }
 
     // ------------------------------------------------------------ stake on deposit (real vaults)
@@ -294,37 +276,12 @@ contract MainnetForkTest is System {
 
     // ------------------------------------------------------------ held-only stablecoins (no vault)
 
-    function test_fork_usdcHeldOnly() public {
-        _roundTrip(USDC, Mainnet.USDC, 10_000e6, 9_900e18, 10_100e18);
-        // Nothing went anywhere: the join holds plain USDC, never vault shares.
-        assertEq(IERC20(Mainnet.USDC).balanceOf(params.config(USDC).join), 0);
-    }
-
-    /// USDT returns no bool from transfer/transferFrom; SafeERC20 must carry it both ways.
-    function test_fork_usdtHeldOnly() public {
-        _roundTrip(USDT, Mainnet.USDT, 10_000e6, 9_900e18, 10_100e18);
-    }
-
-    function test_fork_redeemIntoRawUsdc() public {
-        deal(Mainnet.USDC, alice, 100_000e6);
-        vm.startPrank(alice);
-        IERC20(Mainnet.USDC).approve(address(ledger), type(uint256).max);
-        ledger.open(USDC, 0, Adjust(100_000e6, 60_000e18, 0.01e18, 0, 0, false, type(uint256).max, address(0)));
-        usd.transfer(bob, 10_000e18);
-        vm.stopPrank();
-        vm.prank(bob);
-        (uint256 redeemed, uint256 out) = redeemer.redeem(USDC, 10_000e18, 0.05e18, 5, 0);
-        assertEq(redeemed, 10_000e18);
-        // ~$9,500 of plain USDC at the live USDC/USD reading: the outbound side of a swap facility, no reserve.
-        assertApproxEqRel(out, 9_500e6, 0.005e18);
-        assertEq(IERC20(Mainnet.USDC).balanceOf(bob), out);
-    }
-
+    /// Day 1: on the staked-USDC type (the held USDC type left the core); the breaker reads the same USDC/USD aggregator.
     function test_fork_usdcDepegStopsBorrowing() public {
         deal(Mainnet.USDC, alice, 10_000e6);
         vm.startPrank(alice);
         IERC20(Mainnet.USDC).approve(address(ledger), type(uint256).max);
-        ledger.open(USDC, 0, Adjust(10_000e6, 5_000e18, 0.01e18, 0, 0, false, type(uint256).max, address(0)));
+        ledger.open(SUSDC, 0, Adjust(10_000e6, 5_000e18, 0.01e18, 0, 0, true, type(uint256).max, address(0)));
         vm.stopPrank();
         vm.mockCall(
             Mainnet.CL_USDC_USD,
@@ -333,7 +290,7 @@ contract MainnetForkTest is System {
         );
         vm.prank(alice);
         vm.expectRevert(LedgerBase.NotPriced.selector);
-        ledger.open(USDC, 0, Adjust(0, 100e18, 0, 0, 0, false, type(uint256).max, address(0)));
+        ledger.open(SUSDC, 0, Adjust(0, 100e18, 0, 0, 0, false, type(uint256).max, address(0)));
     }
 
     // ------------------------------------------------------------ real yield repays real debt
@@ -435,6 +392,7 @@ contract MainnetForkTest is System {
         IERC20(Mainnet.V1_IMDUSD).approve(address(migrator), type(uint256).max);
         migrator.toV2(1_000e18);
         assertEq(usd.balanceOf(alice), 1_000e18);
+        usd.approve(address(migrator), 1_000e18); // day 1: the Migrator pulls with an allowance, the hub burns its own
         migrator.toV1(1_000e18);
         vm.stopPrank();
         assertEq(IERC20(Mainnet.V1_IMDUSD).balanceOf(alice), 1_000e18);

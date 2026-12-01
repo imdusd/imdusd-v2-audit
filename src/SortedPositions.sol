@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 /// @notice Per type, every position (by id) with debt in ascending order of its borrower-set rate.
 /// @dev Liquity v2's SortedTroves, reduced to what redemptions need. Redemptions walk from `first`

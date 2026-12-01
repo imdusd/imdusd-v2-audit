@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {W5Bridge, GatedTok} from "../utils/W5Bridge.sol";
 import {ImdBridge, IMintableBurnable} from "../../src/bridge/ImdBridge.sol";
@@ -40,7 +40,7 @@ contract AuditW5BridgeLaunchOrderTest is W5Bridge {
     /// The reviewer's route: path first (B2), packets verified in between, SET_BRIDGE (B1) days later; they run at once.
     function test_pathBeforeSetBridgeNothingAtOnce() public {
         _openRh();
-        uint256[] memory s = _stock(4, 2_500e18);
+        uint256[] memory s = _stock(4, 10_000e18);
         _warp(3 days);
         gtok.setBridge(address(rh)); // SET_BRIDGE applies
         _runAll(s);
@@ -50,7 +50,7 @@ contract AuditW5BridgeLaunchOrderTest is W5Bridge {
     /// A claim queued before SET_BRIDGE matures at queuedAt + D, and cannot mint before SET_BRIDGE.
     function test_claimBeforeSetBridgeWaits() public {
         _openRh();
-        (uint256 i, bool ok) = _forgeRun(10_000e18); // above C: queued
+        (uint256 i, bool ok) = _forgeRun(40_000e18); // above C: queued
         assertTrue(ok);
         _warp(D);
         assertFalse(_tryClaim(i), "a claim minted before SET_BRIDGE");
@@ -68,10 +68,10 @@ contract AuditW5BridgeLaunchOrderTest is W5Bridge {
             gtok.setBridge(address(rh));
             _warp(gap);
             _openRh();
-            s = _stock(pieces, 1_000e18);
+            s = _stock(pieces, 4_000e18);
         } else {
             _openRh();
-            s = _stock(pieces, 1_000e18);
+            s = _stock(pieces, 4_000e18);
             _warp(gap);
             gtok.setBridge(address(rh));
         }

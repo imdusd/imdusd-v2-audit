@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC721Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
@@ -62,10 +62,10 @@ contract PositionsTest is System {
         simdFeed = new MockFeed(5e18);
         nhi = new MockFeed(0.98e18);
         _deploySystem(IERC20(address(new MockERC20("imdUSDv1", 18))));
-        _addIlk(ETH, address(weth), ethFeed, ethFeed, IFeed(address(0)), address(0), address(0), true, _risk(1.4e18, 10_000_000e18));
+        _addIlk(ETH, address(weth), ethFeed, ethFeed, address(0), address(0), true, _risk(1.4e18, 10_000_000e18));
         ParametersBase.Risk memory ir = _risk(1.7e18, 1_000_000e18);
         ir.chop = 0.2e18;
-        _addIlk(SIMD, address(simd), simdFeed, simdFeed, nhi, address(0), address(0), true, ir);
+        _addIlk(SIMD, address(simd), simdFeed, simdFeed, address(0), address(0), true, ir);
         params.seal();
         nft = ledger.nft();
         address[5] memory us = [alice, bob, carol, op, relayer];
@@ -509,7 +509,8 @@ contract PositionsTest is System {
         assertEq(ledger.position(b).debt, bBefore, "b untouched");
     }
 
-    /// A mark and its grace belong to the position: a transfer mid-grace neither restarts nor ends it.
+    /// A mark belongs to the position: a transfer after it neither restarts nor ends it. (Day 1: no type has a grace; the
+    /// mid-grace half of this test left with the NHI lull.)
     function test_liquidationAfterOwnerChangedMidGrace() public {
         uint256 id = _openAt(alice, SIMD, 0, 1_000e18, 2_900e18, 0.05e18);
         _openAt(carol, ETH, 0, 100e18, 50_000e18, 0.05e18);
@@ -520,11 +521,6 @@ contract PositionsTest is System {
         _refresh();
         vm.prank(alice);
         nft.transferFrom(alice, bob, id);
-        vm.prank(carol);
-        vm.expectRevert(abi.encodeWithSelector(Liquidator.InGrace.selector, vm.getBlockTimestamp() + 3 hours));
-        liquidator.bite(id);
-        vm.warp(vm.getBlockTimestamp() + 3 hours);
-        _refresh();
         vm.prank(carol);
         liquidator.bite(id);
         assertEq(ledger.debtOf(id), 0);

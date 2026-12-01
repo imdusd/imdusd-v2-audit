@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.38;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {GovernedByKind} from "../GovernedByKind.sol";
+import {TransientReentrancyGuard} from "../TransientReentrancyGuard.sol";
+import {IMinterHub} from "../hub/IMinterHub.sol";
+import {IMorpho, MarketParams, Market, Position, Id} from "../vendor/morpho/IMorpho.sol";
+import {MorphoMath} from "./MorphoMath.sol";
+import {IMorphoLender} from "./IMorphoLender.sol";
+
+/// @dev The hub's public reads the lender uses beyond `IMinterHub` (MinterHub has them).
+interface IHubReads {
+    function token() external view returns (address);
+    function indexOf(address spoke) external view returns (uint256);
+    function reserve() external view returns (uint256);
+}
+
+/// @dev What `StockOracle` exposes (src/stocks/StockOracle.sol), checked at approval when `STOCK_ORACLES`.
+interface IStockOracleReads {
+    function VERSION() external view returns (uint256);
+    function token() external view returns (address);
+    function loanToken() external view returns (address);
+    function morpho() external view returns (address);
+}
+
+/// @notice The Morpho lender spoke: imdUSD minted through the MinterHub and supplied DIRECT to approved
+/// Morpho Blue markets (on Robinhood Chain 4663: stock-collateral markets priced by `StockOracle`), inside a cap per
+/// market. It is a hub spoke: the hub's row caps it again on top (01-HUB P1, P3).
+///
+/// Words. principal_m: imdUSD the hub minted for market m and that has not been burned or reported lost. claim_m: what
+/// the lender's Morpho supply shares in m are worth (Morpho's own share arithmetic). Invariant kept by every function:
+/// Σ principal_m == the lender's `outstanding` at the hub, and after every call principal_m <= claim_m (L4).
+///
+/// Properties (L1-L6):
+///  - L1 cap: a supply leaves principal_m <= cap_m; nothing else raises principal_m.
+///  - L2 approved only: `Morpho.supply` is called only with the exact `MarketParams` stored at approval (48 h, the Safe);
+///    no function takes an address to send to; imdUSD goes only to Morpho (supply), the hub (burn, payReserve, cover)
+///    and the Treasury (the interest left after the reserve share). Allowances are exact and spent in the same call.
+///  - L3 exit: `pull` (anyone) withdraws principal above the cap as far as Morpho has it idle; `withdraw` (allocator /
+///    Safe) down to zero; principal leaves by `hub.burn` of the lender's own balance. No exit mints or reads the oracle.
+///  - L4 loss is seen: `settle` accrues the market and reports claim < principal to the hub in that call; every entry
+///    point settles first and re-checks after its own Morpho call (Morpho rounds a supply or withdraw against the
+///    supplier by up to a wei: that dust is reported too, then healed by the next interest harvest through `hub.cover`).
+///  - L5 loss bound: the imdUSD the lender can leave unbacked is at most Σ principal_m <= Σ caps at the supplies.
+///  - L6 interest never mints: interest is withdrawn from Morpho; only `supply` calls `hub.mint`.
+///
+/// Governance (`governor` = the Safe; GovernedByKind, 48 h, anyone applies): APPROVE a market with its cap, RAISE_CAP,
+/// SET_ALLOCATOR. Instant and never reverting on a valid index: `lowerCap` (0 = frozen), `revokeAllocator`, `cancel`;
+/// each first drops the pending proposal that would loosen the same number, so no stranger's `applyPending` undoes it.
+contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender {
+    using MorphoMath for uint256;
+
+    uint8 public constant APPROVE = 0x01; //       (uint8, MarketParams params, uint128 cap)
+    uint8 public constant SET_ALLOCATOR = 0x02; // (uint8, address allocator)
+    uint8 public constant RAISE_CAP = 0x40; //     + index: (uint8, uint128 cap), a raise
+
+    uint256 public constant MAX_MARKETS = 24;
+    /// @notice Morpho's guide: a market's first supply should leave at least 1e9 shares with a dead owner.
+    address public constant DEAD = 0x000000000000000000000000000000000000dEaD;
+    uint256 public constant MIN_DEAD_SHARES = 1e9;
+    /// @notice Morpho warns that a market with under 1e4 raw units borrowed can have its borrow share price walked.
+    uint256 public constant MIN_DEAD_BORROW = 1e4;
+    /// @notice Reserve share: 50% of harvested interest while the hub's reserve is under the largest cap
+    /// of this lender's markets, then 20%; never under the hub's own number for this spoke.
+    uint256 public constant BOOTSTRAP_SHARE = 5_000;
+    uint256 public constant TAIL_SHARE = 2_000;
+
+    struct Row {
+        MarketParams params;
+        uint128 cap;
+        uint128 principal;
+    }
+
+    IMorpho public immutable morpho;
+    IMinterHub public immutable hub;
+    IERC20 public immutable token;
+    address public immutable treasury;
+    /// @notice The one rate model approved markets may use (AdaptiveCurveIRM on 4663).
+    address public immutable irm;
+    /// @notice Approval also requires a `StockOracle` priced for this market (4663). False for a blue-chip lender.
+    bool public immutable STOCK_ORACLES;
+
+    /// @notice May call `supply` and `withdraw` (besides the Safe). Set by SET_ALLOCATOR (48 h); revoked at once.
+    address public allocator;
+
+    Row[] internal _rows;
+    mapping(Id id => uint256) public indexOf;
+
+    error NotOps();
+    error OverCap();
+    error BadMarket();
+    error BadConfig();
+    error OutOfBounds();
+    error ZeroAmount();
+
+    event Approved(uint256 indexed index, Id indexed id, uint256 cap);
+    event CapSet(uint256 indexed index, uint256 cap);
+    event AllocatorSet(address allocator);
+    event Supplied(uint256 indexed index, uint256 amount);
+    event Withdrawn(uint256 indexed index, uint256 amount);
+    event LossReported(uint256 indexed index, uint256 amount);
+    event Harvested(uint256 indexed index, uint256 amount, uint256 covered, uint256 toReserve, uint256 toTreasury);
+
+    constructor(
+        IMorpho morpho_,
+        IMinterHub hub_,
+        address treasury_,
+        address governor_,
+        address irm_,
+        address allocator_,
+        bool stockOracles_
+    ) GovernedByKind(governor_) {
+        if (address(morpho_) == address(0) || address(hub_) == address(0) || treasury_ == address(0) || irm_ == address(0))
+        {
+            revert ZeroAddress();
+        }
+        morpho = morpho_;
+        hub = hub_;
+        token = IERC20(IHubReads(address(hub_)).token());
+        treasury = treasury_;
+        irm = irm_;
+        STOCK_ORACLES = stockOracles_;
+        allocator = allocator_;
+        emit AllocatorSet(allocator_);
+    }
+
+    modifier onlyOps() {
+        if (msg.sender != allocator && msg.sender != governor) revert NotOps();
+        _;
+    }
+
+    // ---------------------------------------------------------------- money
+
+    /// @inheritdoc IMorphoLender
+    function supply(uint256 index, uint256 amount) external onlyOps nonReentrant {
+        if (amount == 0) revert ZeroAmount();
+        Row storage r = _row(index);
+        _settle(index, r);
+        uint256 p = uint256(r.principal) + amount;
+        if (p > r.cap) revert OverCap(); // L1
+        r.principal = uint128(p);
+        hub.mint(address(this), amount); // reverts cleanly if the hub refuses (frozen, over a hub cap)
+        token.approve(address(morpho), amount);
+        morpho.supply(r.params, amount, 0, address(this), "");
+        emit Supplied(index, amount);
+        _trueUp(index, r);
+    }
+
+    /// @inheritdoc IMorphoLender
+    function withdraw(uint256 index, uint256 amount) external onlyOps nonReentrant returns (uint256) {
+        Row storage r = _row(index);
+        _settle(index, r);
+        return _exit(index, r, amount);
+    }
+
+    /// @inheritdoc IMorphoLender
+    function pull(uint256 index) external nonReentrant returns (uint256) {
+        Row storage r = _row(index);
+        _settle(index, r);
+        uint256 p = r.principal;
+        return p > r.cap ? _exit(index, r, p - r.cap) : 0;
+    }
+
+    /// @inheritdoc IMorphoLender
+    function settle(uint256 index) external nonReentrant {
+        _settle(index, _row(index));
+    }
+
+    // ---------------------------------------------------------------- views
+
+    /// @inheritdoc IMorphoLender
+    function assets() external view returns (uint256 a) {
+        uint256 n = _rows.length;
+        for (uint256 i; i < n; ++i) {
+            a += claimOf(i);
+        }
+        a += token.balanceOf(address(this));
+    }
+
+    /// @inheritdoc IMorphoLender
+    function claimOf(uint256 index) public view returns (uint256) {
+        Row storage r = _row(index);
+        Id id = _id(r.params);
+        Market memory m = MorphoMath.accrued(r.params, morpho.market(id));
+        return morpho.position(id, address(this)).supplyShares.toAssetsDown(m.totalSupplyAssets, m.totalSupplyShares);
+    }
+
+    /// @inheritdoc IMorphoLender
+    function marketOf(uint256 index) external view returns (MarketParams memory, uint256, uint256) {
+        Row storage r = _row(index);
+        return (r.params, r.cap, r.principal);
+    }
+
+    /// @inheritdoc IMorphoLender
+    function marketCount() external view returns (uint256) {
+        return _rows.length;
+    }
+
+    /// @notice Σ principal_m: equals the lender's `outstanding` at the hub.
+    function totalPrincipal() public view returns (uint256 t) {
+        uint256 n = _rows.length;
+        for (uint256 i; i < n; ++i) {
+            t += _rows[i].principal;
+        }
+    }
+
+    /// @notice The reserve share (bps) `settle` sends with `payReserve` now.
+    function reserveShareNow() public view returns (uint256 bps) {
+        uint256 largest;
+        uint256 n = _rows.length;
+        for (uint256 i; i < n; ++i) {
+            if (_rows[i].cap > largest) largest = _rows[i].cap;
+        }
+        bps = IHubReads(address(hub)).reserve() < largest ? BOOTSTRAP_SHARE : TAIL_SHARE;
+        uint256 h = hub.reserveShare(address(this));
+        if (h > bps) bps = h;
+    }
+
+    // ---------------------------------------------------------------- the Safe: instant, tightening only
+
+    /// @notice Lower market `index`'s cap at once to min(current, `cap`) (0 freezes it), dropping a pending raise.
+    /// Principal above the new cap can then be taken out by anyone with `pull`.
+    function lowerCap(uint256 index, uint128 cap) external onlyGovernor {
+        Row storage r = _row(index);
+        _clear(uint8(RAISE_CAP + index));
+        if (cap < r.cap) {
+            r.cap = cap;
+            emit CapSet(index, cap);
+        }
+    }
+
+    /// @notice Remove the allocator at once, dropping a pending SET_ALLOCATOR.
+    function revokeAllocator() external onlyGovernor {
+        _clear(SET_ALLOCATOR);
+        if (allocator != address(0)) {
+            allocator = address(0);
+            emit AllocatorSet(address(0));
+        }
+    }
+
+    // ---------------------------------------------------------------- the Safe: 48 h
+
+    function _validate(bytes memory payload) internal view override {
+        _check(payload, true);
+    }
+
+    /// @dev At apply the dead deposit and dead borrow are not re-read: anyone may repay the dead borrow on its behalf, so a
+    /// re-check would let a stranger block a matured approval. They were checked at propose.
+    function _validateAtApply(bytes memory payload) internal view override {
+        _check(payload, false);
+    }
+
+    function _check(bytes memory payload, bool atPropose) internal view {
+        uint8 kind = abi.decode(payload, (uint8));
+        if (kind == APPROVE) {
+            (, MarketParams memory p,) = abi.decode(payload, (uint8, MarketParams, uint128));
+            if (_rows.length >= MAX_MARKETS) revert BadConfig();
+            Id id = _id(p);
+            if (indexOf[id] != 0) revert BadConfig();
+            if (p.loanToken != address(token) || p.irm != irm || p.oracle.code.length == 0) revert BadMarket();
+            Market memory m = morpho.market(id);
+            if (m.lastUpdate == 0) revert BadMarket(); // not created in Morpho (createMarket checks IRM + LLTV enabled)
+            if (STOCK_ORACLES) {
+                IStockOracleReads o = IStockOracleReads(p.oracle);
+                if (
+                    o.VERSION() != 1 || o.token() != p.collateralToken || o.loanToken() != address(token)
+                        || o.morpho() != address(morpho)
+                ) revert BadMarket();
+            }
+            if (atPropose) {
+                if (
+                    morpho.position(id, DEAD).supplyShares < MIN_DEAD_SHARES || m.totalBorrowAssets < MIN_DEAD_BORROW
+                ) revert BadMarket();
+            }
+        } else if (kind == SET_ALLOCATOR) {
+            (, address a) = abi.decode(payload, (uint8, address));
+            if (a == address(0)) revert BadConfig();
+        } else if (kind >= RAISE_CAP && kind < RAISE_CAP + MAX_MARKETS) {
+            uint256 index = kind - RAISE_CAP;
+            if (index >= _rows.length) revert OutOfBounds();
+            (, uint128 cap) = abi.decode(payload, (uint8, uint128));
+            if (cap <= _rows[index].cap) revert BadConfig();
+        } else {
+            revert BadConfig();
+        }
+    }
+
+    function _apply(bytes memory payload) internal override {
+        uint8 kind = abi.decode(payload, (uint8));
+        if (kind == APPROVE) {
+            (, MarketParams memory p, uint128 cap) = abi.decode(payload, (uint8, MarketParams, uint128));
+            Id id = _id(p);
+            _rows.push(Row(p, cap, 0));
+            indexOf[id] = _rows.length;
+            emit Approved(_rows.length - 1, id, cap);
+        } else if (kind == SET_ALLOCATOR) {
+            (, address a) = abi.decode(payload, (uint8, address));
+            allocator = a;
+            emit AllocatorSet(a);
+        } else {
+            uint256 index = kind - RAISE_CAP;
+            (, uint128 cap) = abi.decode(payload, (uint8, uint128));
+            _rows[index].cap = cap;
+            emit CapSet(index, cap);
+        }
+    }
+
+    // ---------------------------------------------------------------- internals
+
+    function _row(uint256 index) internal view returns (Row storage) {
+        if (index >= _rows.length) revert OutOfBounds();
+        return _rows[index];
+    }
+
+    function _id(MarketParams memory p) internal pure returns (Id) {
+        return Id.wrap(keccak256(abi.encode(p)));
+    }
+
+    /// @dev The market (accrued: called after an accrual or a Morpho call in this block) and the lender's shares.
+    function _read(MarketParams memory p) internal view returns (Market memory m, uint256 shares, uint256 claim) {
+        Id id = _id(p);
+        m = morpho.market(id);
+        shares = morpho.position(id, address(this)).supplyShares;
+        claim = shares.toAssetsDown(m.totalSupplyAssets, m.totalSupplyShares);
+    }
+
+    /// @dev L4 + interest. Accrue; claim < principal -> report the shortfall; claim > principal -> withdraw the surplus
+    /// that is idle (by shares, keeping exactly enough shares to cover principal) and hand it on.
+    function _settle(uint256 index, Row storage r) internal {
+        MarketParams memory p = r.params;
+        morpho.accrueInterest(p);
+        (Market memory m, uint256 shares, uint256 v) = _read(p);
+        uint256 pr = r.principal;
+        if (v < pr) {
+            _report(index, r, pr - v);
+        } else if (v > pr) {
+            uint256 keep = pr.toSharesUp(m.totalSupplyAssets, m.totalSupplyShares);
+            if (keep >= shares) return;
+            uint256 k = shares - keep;
+            uint256 idle = uint256(m.totalSupplyAssets) - m.totalBorrowAssets;
+            if (k.toAssetsDown(m.totalSupplyAssets, m.totalSupplyShares) > idle) {
+                k = idle.toSharesDown(m.totalSupplyAssets, m.totalSupplyShares);
+            }
+            if (k == 0) return;
+            (uint256 got,) = morpho.withdraw(p, 0, k, address(this), address(this));
+            if (got != 0) _distribute(index, got);
+        }
+    }
+
+    /// @dev After the lender's own Morpho call: Morpho's rounding against the supplier is a loss like any other.
+    function _trueUp(uint256 index, Row storage r) internal {
+        (,, uint256 v) = _read(r.params);
+        uint256 pr = r.principal;
+        if (v < pr) _report(index, r, pr - v);
+    }
+
+    function _report(uint256 index, Row storage r, uint256 loss) internal {
+        r.principal -= uint128(loss);
+        hub.reportLoss(loss); // moves all of it: the hub's outstanding for this spoke is Σ principal >= principal_m
+        emit LossReported(index, loss);
+    }
+
+    /// @dev Take up to `want` of principal out (as far as idle) and burn it. A full exit takes every share, so no
+    /// rounding dust is left behind; what it brings above principal is interest.
+    function _exit(uint256 index, Row storage r, uint256 want) internal returns (uint256 t) {
+        MarketParams memory p = r.params;
+        (Market memory m, uint256 shares, uint256 v) = _read(p);
+        uint256 idle = uint256(m.totalSupplyAssets) - m.totalBorrowAssets;
+        uint256 pr = r.principal;
+        t = want < pr ? want : pr;
+        if (t > idle) t = idle;
+        if (t == 0) return 0;
+        if (t == pr && v <= idle) {
+            (uint256 got,) = morpho.withdraw(p, 0, shares, address(this), address(this));
+            r.principal = 0;
+            emit Withdrawn(index, pr);
+            hub.burn(pr);
+            if (got > pr) _distribute(index, got - pr);
+        } else {
+            r.principal = uint128(pr - t);
+            morpho.withdraw(p, t, 0, address(this), address(this));
+            emit Withdrawn(index, t);
+            hub.burn(t);
+            _trueUp(index, r);
+        }
+    }
+
+    /// @dev Harvested imdUSD: first against what this spoke owes at the hub for its reported losses (bad, then what the
+    /// reserve paid: `restore` moves it back to outstanding, minting the covered part back into the reserve, and the burn
+    /// retires it), then the reserve share, the rest to the Treasury. The lender keeps nothing.
+    function _distribute(uint256 index, uint256 got) internal {
+        uint256 covered;
+        (uint256 owed,) = hub.lossOf(address(this));
+        if (owed != 0) {
+            covered = hub.restore(owed < got ? owed : got);
+            hub.burn(covered);
+            got -= covered;
+        }
+        uint256 res = got * reserveShareNow() / 10_000;
+        if (res != 0) {
+            token.approve(address(hub), res);
+            hub.payReserve(res);
+        }
+        uint256 rest = got - res;
+        if (rest != 0) token.transfer(treasury, rest);
+        emit Harvested(index, covered + res + rest, covered, res, rest);
+    }
+}

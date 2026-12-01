@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Modules} from "test/utils/Modules.sol";
 import "forge-std/Test.sol";
@@ -18,29 +18,31 @@ contract PbJoin {
     }
 }
 
-/// The measured depth, moved by the test (on chain: DepthSampler + ImdDepth.poke).
-contract PbDepth {
-    address public params;
-    uint256 public depth;
+/// A sleeve whose `retire` fails until the test makes it ready: a RETIRE_SLEEVE_TOKEN item that passes validation and waits on
+/// state (on chain: the token's feed must stop first). Stands in for the depth-rule item the core no longer has.
+contract PbSleeve {
+    bool public ready;
 
-    constructor(address p) {
-        params = p;
+    function setReady() external {
+        ready = true;
     }
 
-    function set(uint256 d) external {
-        depth = d;
+    function isToken(address) external pure returns (bool) {
+        return true;
     }
 
-    function addSampler(address) external {}
+    function retire(address, bool) external view {
+        require(ready, "waiting");
+    }
 }
 
 /// Parameters.checkBatch stops at the FIRST item that fails in order and only asks whether THAT item fails alone. An
 /// item behind it that fails only because of an earlier item (the wave-2 case: two ADD_ILK of one type) is never dry-run
 /// against the items before it. The batch passes propose, locks ADD_ILK and SET_RISK for 48 h, and can never apply:
-/// once the waiting item's state arrives (depth), apply reaches the third item and reverts IlkExists.
+/// once the waiting item's state arrives, apply reaches the third item and reverts IlkExists.
 contract ProofBatchAfterWaitingItemTest is Test {
     Parameters params;
-    PbDepth depth;
+    PbSleeve sleeve;
     address gov = makeAddr("gov");
     address ledger;
     bytes32 constant SIMD = "SIMD";
@@ -50,16 +52,15 @@ contract ProofBatchAfterWaitingItemTest is Test {
         ledger = address(new PbStub());
         params.wire(ledger, address(new PbStub()));
         params.addGenesisIlk(SIMD, _cfg(), _risk(0));
-        params.setGenesisDepthRule(SIMD, 1e18, 0, 0, 0);
-        depth = new PbDepth(address(params));
-        params.setGenesisImdDepth(address(depth), new address[](0));
+        sleeve = new PbSleeve();
+        params.setGenesisBackstops(address(sleeve));
         params.seal();
     }
 
     function _risk(uint128 line) internal pure returns (ParametersBase.Risk memory) {
         return ParametersBase.Risk({
             mat: 1.5e18, chop: 0.1e18, cut: 0.1e18, chip: 0.01e18, rateFloor: 0.005e18, yieldFee: 0, skew: 0.02e18,
-            pegFloor: 0, line: line, dust: 100e18, redeemFloor: 0.005e18, redeemDivisor: 4, redeemCap: 0
+            pegFloor: 0, line: line, dust: 100e18, redeemFloor: 0.005e18, redeemDivisor: 4
         });
     }
 
@@ -73,8 +74,8 @@ contract ProofBatchAfterWaitingItemTest is Test {
 
     function test_itemBrokenByAnEarlierItemBehindAWaitingItemIsRefusedAtPropose() public {
         bytes memory add = abi.encode(params.ADD_ILK(), bytes32("WSTETH"), _cfg(), _risk(1_000e18));
-        // Fails alone today (measured depth 0: DepthRuleFails) and is meant to wait for depth, as a single proposal may.
-        bytes memory line = abi.encode(params.SET_RISK(), SIMD, _risk(1_000e18));
+        // Fails alone today (the sleeve is not ready) and is meant to wait for it, as a single proposal may.
+        bytes memory line = abi.encode(params.RETIRE_SLEEVE_TOKEN(), address(sleeve), true);
         bytes[] memory items = new bytes[](3);
         (items[0], items[1], items[2]) = (add, line, add);
         uint8 b = params.BATCH();
@@ -83,9 +84,9 @@ contract ProofBatchAfterWaitingItemTest is Test {
         vm.prank(gov);
         (bool accepted,) = address(params).call(abi.encodeCall(params.propose, (batch)));
         if (accepted) {
-            // The depth arrives, the delay runs: the batch still cannot apply, ever. The SAME dry run, re-run at apply with
-            // the depth present, now reaches item 3, finds it passes alone, and refuses the batch (BadConfig).
-            depth.set(10_000e18);
+            // The state arrives, the delay runs: the batch still cannot apply, ever. The SAME dry run, re-run at apply with
+            // the state present, now reaches item 3, finds it passes alone, and refuses the batch (BadConfig).
+            sleeve.setReady();
             vm.warp(block.timestamp + params.TIMELOCK());
             vm.expectRevert(ParametersBase.BadConfig.selector);
             params.applyPending(b);
@@ -97,7 +98,7 @@ contract ProofBatchAfterWaitingItemTest is Test {
 /// @notice PROPERTY (audit wave 3): a BATCH passes propose iff, waiting items aside, it can apply: no item is broken by an
 /// earlier one, wherever the waiting items sit; an accepted batch applies once the waiting state arrives; and proposing
 /// any such batch fits one transaction (EIP-7825). Fuzzed over 1-8 items, each one of: ADD_ILK of one of three new
-/// types (a repeat is broken by the earlier one), or the sIMD line raise that waits on measured depth.
+/// types (a repeat is broken by the earlier one), or the token retirement that waits on its sleeve.
 contract AuditW3BatchPropertyTest is ProofBatchAfterWaitingItemTest {
     uint256 constant EIP_7825_TX_GAS_CAP = 16_777_216;
 
@@ -110,7 +111,7 @@ contract AuditW3BatchPropertyTest is ProofBatchAfterWaitingItemTest {
         for (uint256 k; k < 3; ++k) {
             adds[k] = abi.encode(params.ADD_ILK(), bytes32(uint256(k + 1)), _cfg(), _risk(1_000e18));
         }
-        bytes memory line = abi.encode(params.SET_RISK(), SIMD, _risk(1_000e18));
+        bytes memory line = abi.encode(params.RETIRE_SLEEVE_TOKEN(), address(sleeve), true);
         for (uint256 i; i < n; ++i) {
             uint256 c = uint256(keccak256(abi.encode(seed, i))) % 4;
             if (c == 3) {
@@ -130,7 +131,7 @@ contract AuditW3BatchPropertyTest is ProofBatchAfterWaitingItemTest {
         assertEq(accepted, !dup, "accepted iff no item is broken by an earlier one");
         if (accepted) {
             assertLe(used, EIP_7825_TX_GAS_CAP, "propose fits one transaction");
-            depth.set(10_000e18);
+            sleeve.setReady();
             vm.warp(block.timestamp + params.TIMELOCK());
             params.applyPending(b); // applies once the waiting state has arrived
         }
@@ -144,7 +145,7 @@ contract AuditW3BatchPropertyTest is ProofBatchAfterWaitingItemTest {
             uint256 k;
             for (uint256 i; i < 8; ++i) {
                 items[i] = i == w
-                    ? abi.encode(params.SET_RISK(), SIMD, _risk(1_000e18))
+                    ? abi.encode(params.RETIRE_SLEEVE_TOKEN(), address(sleeve), true)
                     : abi.encode(params.ADD_ILK(), bytes32(uint256(++k)), _cfg(), _risk(1_000e18));
             }
             bytes memory batch = abi.encode(params.BATCH(), items);

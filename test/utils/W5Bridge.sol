@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {W4Bridge} from "./W4Bridge.sol";
 import {Origin} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
 
-/// @notice Wave-5 bridge harness (audit 74838ad4): W4Bridge with both paths open at the launch values (limits 50,000/day each
-/// way; C 5,000/day, D 12 h, B 50,000 written by the first SET_PATH) and readers for the path's delay settings.
+/// @notice Wave-5 bridge harness (audit 74838ad4): W4Bridge with both paths open (a harness limit of 200,000/day each way =
+/// 2B, as 50,000 was to the old 25,000) and the launch delay values written by the first SET_PATH (C 10,000/day, D 12 h,
+/// B 100,000; every amount of the wave-5 tests rescaled x4 from the 2,500 / 25,000 of 2026-11-25, so
+/// each scenario keeps its ratios to C, B and the limit) and readers for the path's delay settings.
 abstract contract W5Bridge is W4Bridge {
-    uint256 constant LIM = 50_000e18;
-    uint256 constant C = 5_000e18;
+    uint256 constant LIM = 200_000e18;
+    uint256 constant C = 10_000e18;
     uint256 constant D = 12 hours;
-    uint256 constant B = 50_000e18;
+    uint256 constant B = 100_000e18;
 
     function _setUpW5() internal {
         _setUpW4();

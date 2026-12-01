@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {W4Bridge} from "../utils/W4Bridge.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
@@ -7,7 +7,7 @@ import {Governed} from "../../src/Governed.sol";
 
 /// @notice Governable inbound delay settings per path (no bound on the cap or the breaker: millions in volume
 /// a day).
-///  G1 A path's first SET_PATH writes the launch values (cap 5,000/day, delay 12 h, breaker 50,000): no open path is ever
+///  G1 A path's first SET_PATH writes the launch values (cap 10,000/day, delay 12 h, breaker 100,000): no open path is ever
 ///     without a delay.
 ///  G2 SET_DELAY (48h) sets cap and breaker to ANY value the 64-bit shared-decimals fields hold (well past 1e12 imdUSD) and
 ///     the delay within [MIN_DELAY 1 h, MAX_DELAY 7 d]; outside the delay bounds it is refused.
@@ -40,10 +40,10 @@ contract AuditW5BridgeGovernableDelayTest is W4Bridge {
 
     function test_G1_launchValuesAtFirstSetPath() public view {
         (uint256 cap, uint256 delay, uint256 breaker) = _settings();
-        assertEq(cap, 5_000e18);
+        assertEq(cap, 10_000e18);
         assertEq(delay, 12 hours);
-        assertEq(breaker, 50_000e18);
-        assertEq(rh.availableInstant(HOME), 5_000e18);
+        assertEq(breaker, 100_000e18);
+        assertEq(rh.availableInstant(HOME), 10_000e18);
     }
 
     function test_G2_noBoundOnCapAndBreaker_delayBounded() public {
@@ -70,25 +70,25 @@ contract AuditW5BridgeGovernableDelayTest is W4Bridge {
     function test_G3_tightenInstantOnly_loosenThroughTheTimelock() public {
         vm.prank(attacker);
         vm.expectRevert(Governed.NotGovernor.selector);
-        rh.tighten(HOME, 1_000e18, 1 days, 10_000e18, 0);
+        rh.tighten(HOME, 1_000e18, 1 days, 40_000e18, 0);
         vm.startPrank(safe);
         // audit wave 5: a loosening argument is clamped to what stands (never a revert, never a loosening)
-        rh.tighten(HOME, 5_001e18, 12 hours - 1, 50_001e18, 0); // higher cap and breaker, shorter delay: no change
+        rh.tighten(HOME, 10_001e18, 12 hours - 1, 100_001e18, 0); // higher cap and breaker, shorter delay: no change
         (uint256 cap, uint256 delay, uint256 breaker) = _settings();
-        assertEq(cap, 5_000e18);
+        assertEq(cap, 10_000e18);
         assertEq(delay, 12 hours);
-        assertEq(breaker, 50_000e18);
-        rh.tighten(HOME, 5_000e18, 7 days + 1, 50_000e18, 0); // past MAX_DELAY: MAX_DELAY
+        assertEq(breaker, 100_000e18);
+        rh.tighten(HOME, 10_000e18, 7 days + 1, 100_000e18, 0); // past MAX_DELAY: MAX_DELAY
         (, delay,) = _settings();
         assertEq(delay, 7 days);
-        rh.tighten(HOME, 1_000e18, 1 days, 10_000e18, 0); // a shorter delay than 7 days: stays 7 days
+        rh.tighten(HOME, 1_000e18, 1 days, 40_000e18, 0); // a shorter delay than 7 days: stays 7 days
         vm.stopPrank();
         (cap, delay, breaker) = _settings();
         assertEq(cap, 1_000e18);
         assertEq(delay, 7 days);
-        assertEq(breaker, 10_000e18);
+        assertEq(breaker, 40_000e18);
         // a loosening needs 48h
-        bytes memory loosen = _setDelay(5_000e18, 12 hours, 50_000e18);
+        bytes memory loosen = _setDelay(10_000e18, 12 hours, 100_000e18);
         vm.prank(safe);
         rh.propose(loosen);
         vm.warp(vm.getBlockTimestamp() + 48 hours - 1);
@@ -97,7 +97,7 @@ contract AuditW5BridgeGovernableDelayTest is W4Bridge {
         vm.warp(vm.getBlockTimestamp() + 1);
         rh.applyPending();
         (cap,,) = _settings();
-        assertEq(cap, 5_000e18);
+        assertEq(cap, 10_000e18);
     }
 
     /// G3: a loosening proposed, then an instant tightening: the proposal names the old version and is refused when
@@ -121,12 +121,12 @@ contract AuditW5BridgeGovernableDelayTest is W4Bridge {
     /// G4: an instant lengthening applies to a claim already queued; the timelocked shortening applies to it too, never
     /// below queuedAt + the new delay.
     function test_G4_delayChangeAppliesToQueuedClaims() public {
-        uint256 i = _forge(10_000e18); // above the cap: queued
+        uint256 i = _forge(40_000e18); // above the cap: queued
         assertTrue(homeEp.deliver(i));
         bytes32 k = _claimKey(homeEp, i);
         uint256 t0 = vm.getBlockTimestamp();
         vm.prank(safe);
-        rh.tighten(HOME, 5_000e18, 5 days, 50_000e18, 0);
+        rh.tighten(HOME, 10_000e18, 5 days, 100_000e18, 0);
         vm.warp(t0 + 12 hours);
         vm.expectRevert(abi.encodeWithSelector(ImdBridge.NotClaimable.selector, HOME, k, t0 + 5 days));
         rh.claim(HOME, k);
@@ -135,19 +135,19 @@ contract AuditW5BridgeGovernableDelayTest is W4Bridge {
         rh.claim(HOME, k);
         vm.warp(t0 + 5 days);
         rh.claim(HOME, k);
-        assertEq(rhTok.balanceOf(attacker), 10_000e18);
+        assertEq(rhTok.balanceOf(attacker), 40_000e18);
     }
 
     /// G4 fuzzed: whatever the new delay, a claim queued at t0 is never claimable before t0 + min(old, new) when shortened
     /// (only via the 48h timelock) and never before t0 + new when lengthened.
     function testFuzz_G4_lengtheningNeverShortens(uint256 d) public {
         d = bound(d, 12 hours, 7 days);
-        uint256 i = _forge(10_000e18);
+        uint256 i = _forge(40_000e18);
         assertTrue(homeEp.deliver(i));
         bytes32 k = _claimKey(homeEp, i);
         uint256 t0 = vm.getBlockTimestamp();
         vm.prank(safe);
-        rh.tighten(HOME, 5_000e18, d, 50_000e18, 0);
+        rh.tighten(HOME, 10_000e18, d, 100_000e18, 0);
         vm.warp(t0 + d - 1);
         vm.expectRevert();
         rh.claim(HOME, k);

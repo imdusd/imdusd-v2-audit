@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import "./ParametersBase.sol";
 import {ParametersRules} from "./ParametersRules.sol";
 
 /// @notice Collateral types ("ilks") and every economic knob, each bounded in source, behind a 48h timelock.
 /// @dev What governance can and cannot do, which is the point of this contract:
-///  - CAN: tune a type's risk values inside the bounds below; add a new type; set the v1 Migrator's cap;
-///    set the bridge minter once; set the peg keeper minter once and its cap; set the savers' share of interest
+///  - CAN: tune a type's risk values inside the bounds below; add a new type;
+///    set the bridge minter once; set the savers' share of interest
 ///    within 0-50% (MAX_SAVINGS_SHARE), at most 10 points per change (MAX_SAVINGS_STEP); open a fee-note series
 ///    (tenor 30/90/180 days, discount <= 10%, a size cap); move a capped chain's `chainLine` within MAX_CHAIN_LINE
 ///    (never uncap it). Freezing a type is `line = 0`. The risk-reducing direction is INSTANT by the governor, also
-///    after the seal (the `lower*` acts, `postLowerDepth`, `removeDepthSampler`, `disableSleeveIlk`); raising waits 48h.
+///    after the seal (the `lower*` acts, `disableSleeveIlk`); raising waits 48h.
 ///  - CANNOT: change a type's token, custody (join) or price feeds once registered (v1's rule: a feed
-///    that breaks is wound down, never re-pointed), seize collateral, or mint.
+///    that breaks is wound down, never re-pointed), seize collateral, or mint directly. It CAN create a borrowable type
+///    (ADD_ILK takes any token, join and feeds whose views report the wiring), so the reach of a compromised Safe is a new
+///    type, 48 h in public, inside the chain line.
 /// Genesis types are registered by the deployer (`wirer`) before `seal()`, so a launch does not wait
 /// 48h per type; after sealing only the timelock can add one.
 contract Parameters is ParametersBase {
@@ -44,13 +46,6 @@ contract Parameters is ParametersBase {
         _addIlk(ilk, config, risk);
     }
 
-    function setGenesisMigratorLine(uint256 line) external {
-        if (msg.sender != wirer) revert Unauthorized();
-        if (sealed_) revert Sealed();
-        migratorLine = line;
-        emit MigratorLineSet(line);
-    }
-
     /// @notice Name the sImdUSD vault and its starting share. Only before `seal`; the vault is then fixed
     /// and only its share moves, through the timelock (0 switches the savings rate off).
     function setGenesisSavings(address vault, uint64 share) external {
@@ -61,15 +56,6 @@ contract Parameters is ParametersBase {
         savings = vault;
         savingsShare = share;
         emit SavingsSet(vault, share);
-    }
-
-    /// @notice Name the peg keeper minter at genesis (the v4 peg hook), without the timelock. Only before `seal`;
-    /// its cap stays 0 until governance raises it through the timelock, so it can mint nothing at launch.
-    function setGenesisKeeper(address keeper_) external {
-        if (msg.sender != wirer) revert Unauthorized();
-        if (sealed_) revert Sealed();
-        if (token == address(0)) revert BadConfig();
-        IBridgeSettable(token).setKeeper(keeper_);
     }
 
     /// @notice Name the fee-notes contract at genesis. Only before `seal`; fixed afterwards. Opening a series is
@@ -85,15 +71,6 @@ contract Parameters is ParametersBase {
         emit NotesSet(notes_);
     }
 
-    /// @notice Cap the NHI-linked liquidation grace at genesis (the beta: 0). Only before `seal`; afterwards SET_MAX_LULL.
-    function setGenesisMaxLull(uint256 lull) external {
-        if (msg.sender != wirer) revert Unauthorized();
-        if (sealed_) revert Sealed();
-        if (lull > MAX_LULL) revert OutOfBounds();
-        maxLull = uint64(lull);
-        emit MaxLullSet(lull);
-    }
-
     /// @notice Cap this chain's total debt at genesis. Only before `seal`; afterwards only SET_CHAIN_LINE moves it.
     function setGenesisChainLine(uint256 line) external {
         if (msg.sender != wirer) revert Unauthorized();
@@ -104,35 +81,13 @@ contract Parameters is ParametersBase {
         emit ChainLineSet(line);
     }
 
-    /// @notice D1 at genesis: the depth-gated type, k and the first posted depth. Only before `seal`; the rule is not
-    /// checked here (the beta's sIMD line is 0 at genesis and opens through the day-7 batch, which must satisfy it).
-    function setGenesisDepthRule(bytes32 ilk, uint64 k, uint256 depth, uint256 otherLines, uint64 otherChop) external {
+    /// @notice The exotic margin at genesis (SET_EXOTIC_MARGIN). Only before `seal`.
+    function setGenesisExoticMargin(uint256 margin) external {
         if (msg.sender != wirer) revert Unauthorized();
         if (sealed_) revert Sealed();
-        if (!exists(ilk)) revert UnknownIlk();
-        if (k > MAX_DEPTH_K || otherChop > 1e18) revert OutOfBounds();
-        (depthIlk, depthK, depthCap, otherImdLines, otherImdChop) = (ilk, k, depth, otherLines, otherChop);
-        emit DepthRuleSet(ilk, k, depth);
-        emit OtherImdSet(otherLines, otherChop);
-    }
-
-    /// @notice The measured IMD depth at genesis. Only before `seal`, and once (audit wave 3, low: a second call
-    /// re-pointed it); once set the posted figure is only a cap.
-    function setGenesisImdDepth(address imdDepth_, address[] calldata samplers) external {
-        if (msg.sender != wirer) revert Unauthorized();
-        if (sealed_) revert Sealed();
-        if (address(imdDepth) != address(0) || imdDepth_.code.length == 0 || IImdDepth(imdDepth_).params() != address(this)) revert BadConfig();
-        imdDepth = IImdDepth(imdDepth_);
-        for (uint256 i; i < samplers.length; ++i) IImdDepth(imdDepth_).addSampler(samplers[i]);
-        emit ImdDepthSet(imdDepth_);
-    }
-
-    /// @notice Unlist an IMD exit-pool sampler at once (its pool was drained or is suspect). Lowers depth only.
-    function removeDepthSampler(address sampler) external onlyGovernor {
-        if (address(imdDepth) == address(0)) revert OutOfBounds();
-        _cancelPending(ADD_DEPTH_SAMPLER, 0);
-        imdDepth.removeSampler(sampler);
-        _flagDepth();
+        if (margin > MAX_EXOTIC_MARGIN) revert OutOfBounds();
+        exoticMargin = margin;
+        emit ExoticMarginSet(margin);
     }
 
     /// @notice A type's borrow price ceiling at genesis (0 = none). Only before `seal`; afterwards `lowerCap` / SET_CAP.
@@ -143,25 +98,13 @@ contract Parameters is ParametersBase {
         _setCap(ilk, cap_);
     }
 
-    /// @notice The Backstop sleeves and the edge premium, once, before the seal.
-    function setGenesisBackstops(address blue, address edge, uint64 premium) external {
+    /// @notice The Backstop sleeve, once, before the seal.
+    function setGenesisBackstops(address blue) external {
         if (msg.sender != wirer) revert Unauthorized();
         if (sealed_) revert Sealed();
-        if (blueBackstop != address(0) || edgeBackstop != address(0)) revert BadConfig();
-        if (premium > MAX_EDGE_PREMIUM || (edge == address(0) && premium != 0)) revert OutOfBounds();
-        (blueBackstop, edgeBackstop, edgePremium) = (blue, edge, premium);
-        emit BackstopsSet(blue, edge, premium);
-    }
-
-    /// @notice Make `ilk` an edge type (its bid and first loss are the edge sleeve's), before the seal.
-    function setGenesisEdgeIlk(bytes32 ilk) external {
-        if (msg.sender != wirer) revert Unauthorized();
-        if (sealed_) revert Sealed();
-        if (!exists(ilk)) revert UnknownIlk();
-        if (edgeBackstop == address(0) || edgeIlk[ilk]) revert BadConfig();
-        edgeIlk[ilk] = true;
-        edgeIlks.push(ilk);
-        emit EdgeIlkSet(ilk);
+        if (blueBackstop != address(0)) revert BadConfig();
+        blueBackstop = blue;
+        emit BackstopsSet(blue);
     }
 
     /// @notice A type's liquidation target buffer at genesis (0 = close in full). Afterwards SET_TARGET.
@@ -174,29 +117,14 @@ contract Parameters is ParametersBase {
         emit TargetSet(ilk, buffer);
     }
 
-    /// @notice Lower the edge premium at once.
-    function lowerEdgePremium(uint64 premium) external onlyGovernor {
-        if (premium >= edgePremium) revert OutOfBounds();
-        _cancelPending(SET_EDGE_PREMIUM, 0);
-        edgePremium = premium;
-        emit EdgePremiumSet(premium);
-    }
-
-    /// @notice Stop a sleeve's standing bid on a type at once (the safe direction; liquidations fall back to the
-    /// caller/auction path). ADD_SLEEVE_ILK (48h) lists it again. On an EDGE type it also ends the type's first-loss cover
-    /// and its edge capacity reads 0, so while any edge debt exists every borrow and charged rate change on that type
-    /// reverts (`EdgeCapacityExceeded`) until the re-listing. A re-listing restarts the type's bootstrap allowance
-    /// (`listedAt`, `genesisLine`): edge capacity is bounded by vested imdUSD only as far as the Safe does not re-list.
-    function disableSleeveIlk(bytes32 ilk, bool edge) external onlyGovernor {
-        address sleeve = edge ? edgeBackstop : blueBackstop;
+    /// @notice Stop the sleeve's standing bid on a type at once (the safe direction; liquidations fall back to the
+    /// caller path). ADD_SLEEVE_ILK (48h) lists it again.
+    function disableSleeveIlk(bytes32 ilk) external onlyGovernor {
+        address sleeve = blueBackstop;
         if (sleeve == address(0)) revert BadConfig();
         _cancelPending(ADD_SLEEVE_ILK, ilk); // or anyone's applyPending would undo the stop
         ISleeve(sleeve).disableIlk(ilk);
-        emit SleeveIlkDisabled(ilk, edge);
-    }
-
-    function edgeIlkCount() external view returns (uint256) {
-        return edgeIlks.length;
+        emit SleeveIlkDisabled(ilk);
     }
 
     /// @notice Set a ceiling on a type with none, or lower one, at once. Every adjust that is not a de-risking
@@ -204,27 +132,16 @@ contract Parameters is ParametersBase {
     /// withdrawals from an indebted position (repay first) until SET_CAP lifts it; repay, deposit, redemption and
     /// liquidation are unaffected.
     /// Refused below 1/100 of the live low (a unit error, e.g. a per-token figure for an 8-decimal token).
+    /// A cap at or above the one standing (set by a matured tightening a stranger applied first, or
+    /// already there) is a no-op, never a revert; the pending SET_CAP it would fight is dropped either way.
     function lowerCap(bytes32 ilk, uint256 cap_) external onlyGovernor {
         if (!exists(ilk)) revert UnknownIlk();
-        uint256 cur = cap[ilk];
-        if (cap_ == 0 || (cur != 0 && cap_ >= cur) || cap_ < _liveLow(ilk) / 100) revert OutOfBounds();
+        if (cap_ == 0 || cap_ < _liveLow(ilk) / 100) revert OutOfBounds(); // a unit error, not a tightening
         _cancelPending(SET_CAP, ilk);
-        _setCap(ilk, cap_);
+        uint256 cur = cap[ilk];
+        if (cur == 0 || cap_ < cur) _setCap(ilk, cap_);
     }
 
-
-    /// lowerOtherImdLines (an instant act) was REMOVED (audit wave 2, low): less exposure counted on other chains is more room
-    /// here, so it could only ever widen the sIMD line; wave 1 refused it while the depth line bound, but a lower made while
-    /// depth was slack still raised the enforced line once depth fell, without the timelock. SET_OTHER_IMD (48h) changes it.
-
-    // ---------------------------------------------------------------- D1: instant lowering (governor, no delay)
-
-    /// @notice Lower the depth-gated type's line at once. It stops new draws and, because the line binds the cooldown
-    /// premium too, an in-cooldown rate change; repay, deposit, redemption and liquidation carry on.
-    function lowerDepthLine(uint128 line) external onlyGovernor {
-        if (depthIlk == bytes32(0)) revert OutOfBounds();
-        _lowerLine(depthIlk, line);
-    }
 
     /// @notice Lower ANY type's line at once (a type that has just booked bad debt must be stoppable without a
     /// 48h wait). Strictly lowering; raising stays a SET_RISK proposal. It stops new draws and, because the line binds the
@@ -234,57 +151,31 @@ contract Parameters is ParametersBase {
         _lowerLine(ilk, line);
     }
 
+    /// @dev Never reverts on a line already at or below `line` (a no-op); the pending SET_RISK for the type is
+    /// dropped either way.
     function _lowerLine(bytes32 ilk, uint128 line) private {
-        if (line >= _risk[ilk].line) revert OutOfBounds();
         _cancelPending(SET_RISK, ilk);
+        if (line >= _risk[ilk].line) return;
         _risk[ilk].line = line;
         emit RiskSet(ilk, _risk[ilk]);
-        if (ilk == depthIlk) _flagDepth();
+    }
+
+    /// @notice Lower the exotic margin at once (raising is SET_EXOTIC_MARGIN, 48 h): exotic losses brake core borrowing
+    /// sooner. A no-op at or above the margin in force, never a revert.
+    function lowerExoticMargin(uint256 margin) external onlyGovernor {
+        _cancelPending(SET_EXOTIC_MARGIN, 0);
+        if (margin >= exoticMargin) return;
+        exoticMargin = margin;
+        emit ExoticMarginSet(margin);
     }
 
     /// @notice Tighten the unbacked-supply brake at once (loosening is SET_UNBACKED_BRAKE, 48h).
     function lowerUnbackedBrake(uint64 brake) external onlyGovernor {
-        if (brake >= unbackedBrake) revert OutOfBounds();
         _cancelPending(SET_UNBACKED_BRAKE, 0);
+        if (brake >= unbackedBrake) return; // a no-op, never a revert
         unbackedBrake = brake;
         emit UnbackedBrakeSet(brake);
     }
-
-    /// @notice Lower the peg keeper's cap at once (raising is SET_KEEPER_CAP, 48h). Only new mints stop.
-    function lowerKeeperCap(uint256 cap) external onlyGovernor {
-        if (cap >= keeperCap) revert OutOfBounds();
-        _cancelPending(SET_KEEPER_CAP, 0);
-        keeperCap = cap;
-        emit KeeperCapSet(cap);
-    }
-
-    /// @notice Lower k at once.
-    function lowerDepthK(uint64 k) external onlyGovernor {
-        if (depthIlk == bytes32(0) || k >= depthK) revert OutOfBounds();
-        _cancelPending(SET_DEPTH_K, 0);
-        depthK = k;
-        emit DepthKSet(k);
-        _flagDepth();
-    }
-
-    /// @notice Post a LOWER depth ceiling at once (a higher one, or none, goes through SET_DEPTH and the timelock). With no
-    /// ImdDepth the posted figure IS the depth, so 0 means zero, not "no ceiling" (audit wave 1).
-    function postLowerDepth(uint256 depth) external onlyGovernor {
-        if (
-            depthIlk == bytes32(0) || depth == 0
-                || ((depthCap != 0 || address(imdDepth) == address(0)) && depth >= depthCap)
-        ) revert OutOfBounds();
-        _cancelPending(SET_DEPTH, 0);
-        depthCap = depth;
-        emit DepthPosted(depth);
-        _flagDepth();
-    }
-
-
-
-
-
-
 
     /// @dev An instant lower wins over every older proposal that would change the same field. It cancels the
     /// pending slot carrying `kind` (its own slot, or the BATCH carrying it), and for a per-type field (`ilk` != 0: SET_RISK's
@@ -311,17 +202,8 @@ contract Parameters is ParametersBase {
         return k == kind && i == ilk;
     }
 
-    /// @notice Put a type in a debt-cap group, and set a group's line, at genesis. Only before `seal`; afterwards only
-    /// SET_GROUP / SET_GROUP_LINE (48h) move them.
-    function setGenesisGroup(bytes32 ilk, uint8 group, uint256 line) external {
-        if (msg.sender != wirer) revert Unauthorized();
-        if (sealed_) revert Sealed();
-        _checkGroup(ilk, group, line);
-        _setGroup(ilk, group, line);
-    }
-
     /// @notice End genesis. From here on the wirer has no power; every change is the timelock's, except the governor's
-    /// instant risk-reducing acts (the `lower*` functions, `postLowerDepth`, `removeDepthSampler`, `disableSleeveIlk`).
+    /// instant risk-reducing acts (the `lower*` functions, `disableSleeveIlk`).
     function seal() external {
         if (msg.sender != wirer) revert Unauthorized();
         if (sealed_) revert Sealed(); // one-shot: a second seal would restart every type's redemption base rate
@@ -344,14 +226,9 @@ contract Parameters is ParametersBase {
         return _config[ilk];
     }
 
-    /// @notice A type's risk. For the depth-gated type `line` is min(stored line, `depthLine()`): the rule binds live.
-    /// Governance reads the STORED line through `storedRisk`.
+    /// @notice A type's risk (the stored risk, as `storedRisk`).
     function risk(bytes32 ilk) external view returns (Risk memory r) {
         r = _risk[ilk];
-        if (ilk == depthIlk && ilk != bytes32(0)) {
-            uint256 dl = depthLine();
-            if (dl < r.line) r.line = uint128(dl);
-        }
     }
 
     /// @notice The newest liquidation-risk version of a type: what a position binds to when it takes on risk.
@@ -360,7 +237,7 @@ contract Parameters is ParametersBase {
     }
 
     /// @notice The mat and chop that bind a position on version `v` now: its own version, or the newest version whose
-    /// `bindAt` has passed if that is later. `mat` is 0 on an NHI-linked type (the caller uses the live NHI mat).
+    /// `bindAt` has passed if that is later.
     function liqRisk(bytes32 ilk, uint256 v) external view returns (uint256 mat, uint256 chop) {
         LiqRisk[] storage vs = _versions[ilk];
         uint256 n = vs.length;
@@ -372,7 +249,7 @@ contract Parameters is ParametersBase {
             }
         }
         LiqRisk storage x = vs[e];
-        return (address(_config[ilk].nhi) != address(0) ? 0 : x.mat, x.chop);
+        return (x.mat, x.chop);
     }
 
     function storedRisk(bytes32 ilk) external view returns (Risk memory) {
@@ -387,12 +264,6 @@ contract Parameters is ParametersBase {
 
     function chainCap() external view returns (bool, uint256) {
         return (chainCapped, chainLine);
-    }
-
-    /// @notice The type's debt-cap group (0 = none) and that group's line.
-    function groupCap(bytes32 ilk) external view returns (uint8 group, uint256 line) {
-        group = groupOf[ilk];
-        line = groupLine[group];
     }
 
     function ilkCount() external view returns (uint256) {
@@ -415,8 +286,7 @@ contract Parameters is ParametersBase {
     /// it, and the check fits one transaction. ONE in-order dry run, rolled back: each item is validated and applied on the
     /// state the earlier items left, and an item that fails there is skipped (its own frame is rolled back) and recorded.
     /// Then each recorded item is dry-run ALONE against the state before the batch: if it applies alone, an earlier item
-    /// broke it: refused (BadConfig); if it fails alone too it is waiting on state (a retire before its feed stops, a line
-    /// before its depth), as a single proposal may: allowed. At most n + (failures) item applications (wave 2's version
+    /// broke it: refused (BadConfig); if it fails alone too it is waiting on state (a retire before its feed stops), as a single proposal may: allowed. At most n + (failures) item applications (wave 2's version
     /// re-ran every prefix: quadratic, 17.85M gas for 8 items, and it stopped at the first waiting item).
     /// Residual: a waiting item is skipped in the dry run, so a later item that only the waiting item (once applicable)
     /// would break is not caught at propose; the apply then reverts as a whole and the Safe cancels.

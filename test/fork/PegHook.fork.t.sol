@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IPoolManager} from "v4-core/src/interfaces/IPoolManager.sol";
@@ -29,38 +29,17 @@ contract PegHookForkTest is PegSystem {
         usdc.transfer(to, quoteAmt);
     }
 
-    function test_fork_excursionClosedBothWays() public {
-        address stranger1 = makeAddr("stranger1");
-        address stranger2 = makeAddr("stranger2");
-        uint256 t0 = usdc.balanceOf(address(treasury));
-
-        // Above: imdUSD trades at +0.6% for half an hour. A stranger's call sells it back to the peg.
+    /// Day 1: the hook is fee-only. Against the real PoolManager and real USDC, excursions on both sides mint nothing and
+    /// leave no token in the hook.
+    function test_fork_excursionsMintNothing() public {
+        uint256 supply = usd.totalSupply();
         _hold(60, 31 minutes);
         assertGt(_spotPrice(), 1.005e18);
-        vm.prank(stranger1);
-        uint256 minted = hook.provide();
-        assertGt(minted, 0);
-        assertGe(_spotPrice(), 1e18);
-        assertLe(_spotPrice(), 1.0006e18, "closed from above");
-        assertGt(usdc.balanceOf(stranger1), 0, "caller paid from profit");
-        _assertKeeperSolvent();
-
-        // Below: imdUSD trades at -0.6%. Another stranger's call buys it back and burns it.
+        assertEq(usd.totalSupply(), supply, "nothing minted above the peg");
+        assertFalse(usd.isMinter(address(hook)));
         _hold(-60, 31 minutes);
         assertLt(_spotPrice(), 0.995e18);
-        vm.prank(stranger2);
-        (uint256 burned,) = hook.withdraw();
-        assertGt(burned, 0);
-        assertLe(burned, minted);
-        assertLe(_spotPrice(), 1e18);
-        assertGe(_spotPrice(), 0.9994e18, "closed from below");
-        assertGt(usdc.balanceOf(stranger2), 0);
-        assertGt(usdc.balanceOf(address(treasury)), t0, "profit to the Treasury");
         _assertKeeperSolvent();
-        emit log_named_uint("minted", minted);
-        emit log_named_uint("burned", burned);
-        emit log_named_uint("treasury USDC", usdc.balanceOf(address(treasury)) - t0);
-        emit log_named_uint("callers USDC", usdc.balanceOf(stranger1) + usdc.balanceOf(stranger2));
     }
 
     function test_fork_surchargeOnRealPoolManager() public {

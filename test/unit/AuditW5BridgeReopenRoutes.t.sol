@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {W5Bridge} from "../utils/W5Bridge.sol";
 
@@ -20,7 +20,7 @@ contract AuditW5BridgeReopenRoutesTest is W5Bridge {
     function _stock(uint256 k) internal returns (uint256[] memory s) {
         s = new uint256[](k);
         for (uint256 j; j < k; ++j) {
-            s[j] = _forge(2_500e18);
+            s[j] = _forge(10_000e18);
         }
     }
 
@@ -43,7 +43,7 @@ contract AuditW5BridgeReopenRoutesTest is W5Bridge {
         _governRh(_path(HOME, _b32(address(home)), LIM, LIM));
         _runAll(s);
         assertEq(rhTok.balanceOf(attacker), 0, "a stockpile minted at once at an inbound-limit reopening");
-        assertEq(rh.queued(), 10_000e18);
+        assertEq(rh.queued(), 40_000e18);
     }
 
     /// Peer swapped away (open path), a stockpile under the real peer verified meanwhile, the peer put back a day later.

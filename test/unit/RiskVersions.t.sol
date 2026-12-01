@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {System} from "../utils/System.sol";
-import {SeatSystem} from "../utils/SeatSystem.sol";
-import {MockERC20, MockFeed, MockSeatFeed} from "../utils/Mocks.sol";
-import {MockSeatNFT, MockAgentAdapter} from "../utils/SeatMocks.sol";
+import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {ParametersBase} from "../../src/ParametersBase.sol";
 import {Parameters} from "../../src/Parameters.sol";
 import {GovernedByKind} from "../../src/GovernedByKind.sol";
@@ -17,7 +15,6 @@ import {LedgerBase} from "../../src/LedgerBase.sol";
 import {_pid} from "../utils/Pid.sol";
 import {Pricer} from "../../src/Pricer.sol";
 import {IFeed} from "../../src/interfaces/IFeed.sol";
-import {IImdAgentAdapter} from "../../src/seats/SeatAccount.sol";
 
 /// @notice Versioned liquidation risk. A position stays on the mat/chop it last took risk under until a
 /// newer version binds (at once if kinder, after RISK_GRACE if stricter).
@@ -45,10 +42,10 @@ contract RiskVersionsTest is System {
         simdFeed = new MockFeed(5e18);
         nhi = new MockFeed(0.98e18);
         _deploySystem(IERC20(address(new MockERC20("imdUSDv1", 18))));
-        _addIlk(ETH, address(weth), ethMedian, ethSpot, IFeed(address(0)), address(0), address(0), true, _risk(1.4e18, 1_000_000e18));
+        _addIlk(ETH, address(weth), ethMedian, ethSpot, address(0), address(0), true, _risk(1.4e18, 1_000_000e18));
         ParametersBase.Risk memory ir = _risk(1.7e18, 1_000_000e18);
         ir.chop = 0.2e18;
-        _addIlk(SIMD, address(simd), simdFeed, simdFeed, nhi, address(0), address(0), true, ir);
+        _addIlk(SIMD, address(simd), simdFeed, simdFeed, address(0), address(0), true, ir);
         params.seal();
         for (uint256 i; i < 3; ++i) {
             address u = [alice, bob, dave][i];
@@ -186,29 +183,6 @@ contract RiskVersionsTest is System {
         assertApproxEqRel(r1, r0, 0.001e18, "same debt repaid (only interest over the wait differs)");
         assertApproxEqRel(s1, s0, 0.001e18, "seized with the bound 10% penalty, not 20%");
         assertGt(s0, 0);
-    }
-
-    // ================================================================ NHI types: mat live, chop versioned
-
-    function test_nhiTypeKeepsLiveMatAndVersionsChop() public {
-        (uint256 m, uint256 c) = params.liqRisk(SIMD, 0);
-        assertEq(m, 0, "NHI type: the caller uses the live NHI mat");
-        assertEq(c, 0.2e18);
-        _adjust(alice, SIMD, 10_000e18, 25_000e18, 0.05e18); // $50,000: 200%, healthy at NHI 0.98 (170%)
-        (bool ok,) = ledger.healthy(_pid(SIMD, alice));
-        assertTrue(ok);
-        nhi.set(0.6e18); // NHI <= 0.60: mat 200%, at once (a market signal, not a governance change)
-        (ok,) = ledger.healthy(_pid(SIMD, alice));
-        assertFalse(ok, "NHI mat binds live, as in v1");
-        ParametersBase.Risk memory r = params.storedRisk(SIMD);
-        r.chop = 0.25e18;
-        nhi.set(0.98e18);
-        _setRisk(SIMD, r);
-        (, c) = params.liqRisk(SIMD, 0);
-        assertEq(c, 0.2e18, "a higher chop waits for the grace");
-        _skip(params.RISK_GRACE());
-        (, c) = params.liqRisk(SIMD, 0);
-        assertEq(c, 0.25e18);
     }
 
     // ================================================================ what makes a version

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {LiqBase} from "./panel/LiqBase.sol";
@@ -14,50 +14,13 @@ import {PositionNFT} from "../../src/PositionNFT.sol";
 
 /// @notice Re-check regressions that need the real Ledger, Liquidator, Treasury, Pricer and sleeves together.
 contract RecheckWipeTest is LiqBase {
-    function _value(address u) private view returns (uint256) {
-        return Math.mulDiv(edge.vested(), edge.balanceOf(u), edge.totalSupply());
-    }
-
-    /// The real wipe path. A liquidation books more bad debt than the edge sleeve and the Treasury hold; its own cover takes
-    /// the sleeve to its residue. Carol's bucket, deposited just before the loss and not yet matured at it, waits: nobody can burn it against the hole. When
-    /// the Treasury has been funded and coverBadDebt runs, the bucket converts whole.
-    function test_realWipe_bucketWaitsThenConverts() public {
-        _fund(bob, edge, 1_000e18, true);
-        _open(dave, ETH, 1_000e18, 50_000e18, 0.05e18);
-        _fund(carol, edge, 10_000e18, false);
-        _open(alice, SIMD, 2_000e18, 5_000e18, 0.1e18);
-        simdMedian.set(1e18);
-        simdSpot.set(1e18);
-
-        vm.prank(dave);
-        liquidator.liquidate(_pidOf(SIMD, alice));
-        (,,,, uint128 bad) = ledger.ilkState(SIMD);
-        assertGt(bad, 0, "the hole outlives the sleeve and the Treasury");
-        assertEq(edge.vested(), 1e18, "wiped to the residue by the liquidation's own cover");
-
-        vm.warp(vm.getBlockTimestamp() + 2 days); // carol's bucket has matured now
-        _refresh();
-        edge.realize(carol);
-        assertEq(edge.balanceOf(carol), 0, "waits");
-        assertEq(edge.staged(), 10_000e18, "untouched");
-        assertEq(edge.bidRoom(SIMD), 0);
-        assertEq(edge.bidRoomNow(SIMD), 0);
-
-        vm.prank(dave);
-        usd.transfer(address(treasury), bad);
-        treasury.coverBadDebt(SIMD);
-        (,,,, bad) = ledger.ilkState(SIMD);
-        assertEq(bad, 0);
-        edge.realize(carol);
-        assertGt(_value(carol), 9_999e18, "carol keeps her deposit");
-    }
 
     // ---------------------------------------------------------------- Backstop.retire through Parameters
 
-    function _retire(bool isEdge, address token, bool on) private {
+    function _retire(address token, bool on) private {
         uint8 k = params.RETIRE_SLEEVE_TOKEN();
         vm.prank(governor);
-        params.propose(abi.encode(k, isEdge, token, on));
+        params.propose(abi.encode(k, token, on));
         vm.expectPartialRevert(GovernedByKind.TooEarly.selector);
         params.applyPending(k);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
@@ -88,7 +51,7 @@ contract RecheckWipeTest is LiqBase {
         vm.expectRevert(Backstop.Unauthorized.selector);
         blue.retire(address(weth), true);
 
-        _retire(false, address(weth), true);
+        _retire(address(weth), true);
         assertTrue(blue.retired(address(weth)));
         blue.realize(carol);
         assertGt(blue.balanceOf(carol), 0, "converts");
@@ -104,7 +67,7 @@ contract RecheckWipeTest is LiqBase {
         blue.withdraw(bob);
         assertEq(weth.balanceOf(bob) - w0, share, "bob takes his WETH share in kind");
 
-        _retire(false, address(weth), false);
+        _retire(address(weth), false);
         assertFalse(blue.retired(address(weth)), "the same kind undoes it");
     }
 
@@ -112,7 +75,7 @@ contract RecheckWipeTest is LiqBase {
         _heldWeth();
         _open(dave, ETH, 100e18, 10_000e18, 0.05e18);
         ethMedian.set(0);
-        _retire(false, address(weth), true);
+        _retire(address(weth), true);
         vm.prank(dave);
         blue.deposit(10_000e18, dave);
         assertTrue(blue.retired(address(weth)), "no good price: it stays");
@@ -122,22 +85,20 @@ contract RecheckWipeTest is LiqBase {
         uint8 k = params.RETIRE_SLEEVE_TOKEN();
         vm.startPrank(governor);
         vm.expectRevert(ParametersBase.BadConfig.selector);
-        params.propose(abi.encode(k, false, address(simd), true)); // held by the edge sleeve, not blue
-        vm.expectRevert(ParametersBase.BadConfig.selector);
-        params.propose(abi.encode(k, true, address(weth), true));
+        params.propose(abi.encode(k, makeAddr("notHeld"), true)); // a token the sleeve does not hold
         vm.stopPrank();
         vm.expectRevert(GovernedByKind.NotGovernor.selector);
-        params.propose(abi.encode(k, false, address(weth), true));
-        _retire(true, address(simd), true);
-        assertTrue(edge.retired(address(simd)));
-        assertFalse(blue.retired(address(simd)));
+        params.propose(abi.encode(k, address(weth), true));
+        _retire(address(simd), true);
+        assertTrue(blue.retired(address(simd)));
+        assertFalse(blue.retired(address(weth)));
     }
 
     /// Second re-check: a retire is refused while the token has a price, at apply.
     function test_R2_retireRefusedWhilePriced() public {
         uint8 k = params.RETIRE_SLEEVE_TOKEN();
         vm.prank(governor);
-        params.propose(abi.encode(k, false, address(weth), true));
+        params.propose(abi.encode(k, address(weth), true));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         _refresh(); // the feed came back
         vm.expectRevert(Backstop.StillPriced.selector);
@@ -160,7 +121,7 @@ contract RecheckWipeTest is LiqBase {
     /// the flag, so the same stale read now makes the bucket wait.
     function test_R2_stickyRetireClearedByAGoodPrice() public {
         _heldWeth();
-        _retire(false, address(weth), true); // retired during an outage (the feed is stale after the timelock's warp)
+        _retire(address(weth), true); // retired during an outage (the feed is stale after the timelock's warp)
         _refresh(); // the feed has come back
         _fund(dave, blue, 10_000e18, false); // this deposit's own step sees the good price
         assertFalse(blue.retired(address(weth)), "cleared");
@@ -176,7 +137,7 @@ contract RecheckWipeTest is LiqBase {
         _heldWeth();
         _fund(dave, blue, 10_000e18, false);
         ethMedian.setStale(true);
-        _retire(false, address(weth), true);
+        _retire(address(weth), true);
         assertTrue(blue.retired(address(weth)));
         vm.warp(vm.getBlockTimestamp() + 1);
         ethMedian.set(ethMedian.value()); // the feed comes back; nobody calls the sleeve
@@ -205,7 +166,7 @@ contract RecheckWipeTest is LiqBase {
     function test_retireInABatch() public {
         uint8 k = params.RETIRE_SLEEVE_TOKEN();
         bytes[] memory items = new bytes[](1);
-        items[0] = abi.encode(k, false, address(weth), true);
+        items[0] = abi.encode(k, address(weth), true);
         uint8 b = params.BATCH();
         vm.startPrank(governor);
         params.propose(abi.encode(b, items));
@@ -215,116 +176,6 @@ contract RecheckWipeTest is LiqBase {
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         params.applyPending(b);
         assertTrue(blue.retired(address(weth)));
-    }
-}
-
-/// @notice Variant of the forced-bid finding: the sIMD pair is fresh and agreeing but far from the market. The sleeve must not
-/// be forced to buy there: `agree` also needs the live pool within `skew` of `low`. Borrowing and `low` do not read it.
-contract RecheckLiveLegTest is LiqBase {
-    MockFeed simdLive;
-
-    function _simdLive() internal override returns (IFeed) {
-        simdLive = new MockFeed(5e18);
-        return IFeed(address(simdLive));
-    }
-
-    function _setup() private returns (uint256 id) {
-        _fund(bob, edge, 50_000e18, true);
-        _open(carol, ETH, 1_000e18, 100_000e18, 0.05e18); // carol can pay as the caller
-        _open(alice, SIMD, 10_000e18, 27_000e18, 0.05e18);
-        id = _pidOf(SIMD, alice);
-        simdMedian.set(4.5e18); // 166.7% of a 170% mat at the pair
-        simdSpot.set(4.5e18);
-        ethMedian.set(ethMedian.value());
-        ethSpot.set(ethSpot.value());
-    }
-
-    /// The market is 33% under the fresh, agreeing pair: anyone used to be able to make the sleeve buy at -28% at market.
-    function test_V1_marketBelowThePairNoForcedBid() public {
-        uint256 id = _setup();
-        simdLive.set(3e18);
-        Pricer.Quote memory q = pricer.quote(SIMD);
-        assertFalse(q.agree, "the sleeve stands aside");
-        assertEq(q.low, 4.5e18, "low is untouched");
-        assertTrue(q.borrowable, "the legs alone decide borrowing");
-        vm.prank(carol);
-        (uint256 repaid,,) = liquidator.liquidate(id);
-        assertGt(repaid, 0, "the caller may still pay it");
-        assertEq(edge.coll(address(simd)), 0, "the sleeve did not buy");
-        assertApproxEqAbs(edge.vested(), 50_000e18, 1e18, "nor pay");
-    }
-
-    /// The other direction is no overpay: a market above the pair means the sleeve buys under the market, so it bids.
-    function test_V1_marketAboveThePairStillBids() public {
-        uint256 id = _setup();
-        simdLive.set(6e18);
-        assertTrue(pricer.quote(SIMD).agree);
-        vm.prank(dave);
-        liquidator.liquidate(id);
-        assertGt(edge.coll(address(simd)), 0, "the sleeve bought below the market");
-    }
-
-    /// Accepted griefing (second re-check): a one-tx push down past skew sends the liquidation to the caller, who takes the
-    /// penalty's value. The sleeve loses that bonus only, never principal.
-    function test_R2_pushDownOnlyDivertsTheBonus() public {
-        uint256 id = _setup();
-        uint256 skew = params.risk(SIMD).skew;
-        simdLive.set(4.5e18 - Math.mulDiv(4.5e18, skew, 1e18) - 1e6);
-        assertFalse(pricer.quote(SIMD).agree);
-        assertEq(pricer.quote(SIMD).low, 4.5e18, "low untouched");
-        vm.prank(carol);
-        liquidator.liquidate(id);
-        assertEq(edge.coll(address(simd)), 0);
-        assertApproxEqAbs(edge.vested(), 50_000e18, 1e18, "the sleeve's principal is untouched");
-    }
-
-    function test_V1_liveWithinSkewBids() public {
-        uint256 id = _setup();
-        uint256 skew = params.risk(SIMD).skew;
-        simdLive.set(4.5e18 - 4.5e18 * skew / 1e18); // exactly at the edge, below
-        assertTrue(pricer.quote(SIMD).agree, "inside skew below");
-        simdLive.set(4.5e18 - 4.5e18 * skew / 1e18 - 1e6);
-        assertFalse(pricer.quote(SIMD).agree, "just past it, below");
-        simdLive.set(4.5e18 + 4.5e18 * skew / 1e18 + 1e6);
-        assertTrue(pricer.quote(SIMD).agree, "any distance above");
-        simdLive.set(4.5e18);
-        vm.prank(dave); // no imdUSD: the sleeve is the payer
-        liquidator.liquidate(id);
-        assertGt(edge.coll(address(simd)), 0, "the sleeve bought");
-    }
-
-    function test_V1_staleOrZeroLiveNoBid() public {
-        uint256 id = _setup();
-        simdLive.setStale(true);
-        assertFalse(pricer.quote(SIMD).agree, "stale live");
-        assertTrue(pricer.quote(SIMD).borrowable, "borrowing ignores it");
-        simdLive.set(0);
-        assertFalse(pricer.quote(SIMD).agree, "zero live");
-        vm.prank(carol);
-        liquidator.liquidate(id);
-        assertEq(edge.coll(address(simd)), 0);
-    }
-
-    /// What an atomic push up still buys: the pool at the pair for one transaction reopens the bid. The figures here are the
-    /// value moved; what the push costs is the pool's round trip (see Known issues in the README).
-    function test_V1_atomicPushUpWhoGains() public {
-        uint256 id = _setup();
-        simdLive.set(4.5e18); // pushed from a 3.0 market into the pair's skew
-        uint256 market = 3e18;
-        uint256 aliceColl = ledger.position(id).collateral;
-        uint256 debt = ledger.debtOf(id);
-        vm.prank(dave);
-        (uint256 repaid, uint256 seized,) = liquidator.liquidate(id);
-        uint256 got = edge.coll(address(simd));
-        console2.log("debt repaid by the sleeve", repaid);
-        console2.log("sleeve loss at market", repaid - Math.mulDiv(got, market, 1e18));
-        uint256 leftColl = aliceColl - seized;
-        uint256 equity0 = Math.mulDiv(aliceColl, market, 1e18) - debt;
-        uint256 equity1 = Math.mulDiv(leftColl, market, 1e18) + debt - ledger.debtOf(id) - debt;
-        console2.log("borrower equity at market before", equity0);
-        console2.log("borrower equity at market after", equity1);
-        console2.log("marker chip + Treasury cut at market", Math.mulDiv(seized - got, market, 1e18));
-        assertGt(equity1, equity0, "the borrower is the winner of a forced bid");
     }
 }
 

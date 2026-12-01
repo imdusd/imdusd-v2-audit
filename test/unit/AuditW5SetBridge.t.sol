@@ -1,10 +1,27 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {TwoChains} from "../utils/TwoChains.sol";
 import {ImdBridge, IMintableBurnable} from "../../src/bridge/ImdBridge.sol";
 import {ILayerZeroEndpointV2} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
 import {MockLzEndpoint} from "../utils/MockLzEndpoint.sol";
+import {ImdUSD} from "../../src/ImdUSD.sol";
+import {Deploy} from "../../script/Deploy.s.sol";
+import {DeployChain} from "../../script/DeployChain.s.sol";
+import {DeployBase} from "../../script/deploy/DeployBase.sol";
+import {DeployTypes} from "../../script/DeployConfig.sol";
+import {LzChains} from "../../script/LzPaths.sol";
+
+contract ZeroEndpointBridge {
+    address public token;
+    address public governor;
+    address public treasury;
+    address public endpoint; // zero
+
+    constructor(address t, address g, address tr) {
+        (token, governor, treasury) = (t, g, tr);
+    }
+}
 
 /// @notice FIXED BEFORE AUDIT WAVE 5 (SET_BRIDGE named any contract with code). ImdUSD.setBridge is one-time and
 /// the bridge mints without a cap of its own, so a mistaken or compromised Safe could name any minter for good.
@@ -44,14 +61,78 @@ contract AuditW5SetBridgeTest is TwoChains {
         _refused(address(new ImdBridge(ep, IMintableBurnable(address(home.usd)), safe, t))); // token
     }
 
-    function test_wrongEndpointRefusedOnRealChains() public {
-        // On Ethereum and Robinhood Chain the endpoint must be LayerZero's EndpointV2 there.
+    /// The endpoint is the one the token was built with, on every chain (day 1: ImdUSD.lzEndpoint replaced the per-chain
+    /// constants, which accepted ANY endpoint contract on a chain they did not name).
+    function testFuzz_wrongEndpointRefusedOnEveryChain(uint64 chain) public {
         MockLzEndpoint other = new MockLzEndpoint(30_416);
         ImdBridge b = new ImdBridge(ILayerZeroEndpointV2(address(other)), IMintableBurnable(address(rh.usd)), safe, address(rh.treasury));
-        vm.chainId(4663);
-        _refused(address(b));
-        vm.chainId(1);
-        _refused(address(b));
+        uint256[4] memory ids = [uint256(1), 4663, 8453, (uint256(chain) >> 1) + 1];
+        for (uint256 i; i < 4; ++i) {
+            vm.chainId(ids[i]);
+            _refused(address(b));
+        }
+    }
+
+    /// The zero case: a token built with no endpoint (offline systems only) refuses even a correctly wired bridge, for good.
+    function test_zeroEndpointTokenNeverHasABridge() public {
+        ImdUSD u = new ImdUSD(address(this), 0, address(0));
+        u.wire(address(this), address(this), address(this));
+        ImdBridge b = new ImdBridge(ILayerZeroEndpointV2(address(rhEp)), IMintableBurnable(address(u)), safe, address(rh.treasury));
+        vm.expectRevert(ImdUSD.InvalidMinter.selector);
+        u.setBridge(address(b));
+        ZeroEndpointBridge z = new ZeroEndpointBridge(address(u), safe, address(rh.treasury));
+        vm.expectRevert(ImdUSD.InvalidMinter.selector); // zero == zero does not pass either
+        u.setBridge(address(z));
+        // the control: the same wiring with the endpoint is accepted
+        ImdUSD v = new ImdUSD(address(this), 0, address(rhEp));
+        v.wire(address(this), address(this), address(this));
+        v.setBridge(address(new ImdBridge(ILayerZeroEndpointV2(address(rhEp)), IMintableBurnable(address(v)), safe, address(rh.treasury))));
+        assertTrue(v.bridge() != address(0));
+    }
+
+    /// What this test contract answers as the token's Parameters (governor) and Ledger (treasury).
+    function governor() external view returns (address) {
+        return safe;
+    }
+
+    function treasury() external view returns (address) {
+        return address(rh.treasury);
+    }
+
+    function test_constructorRefusesAnEndpointWithoutCode() public {
+        vm.expectRevert(ImdUSD.InvalidMinter.selector);
+        new ImdUSD(address(this), 0, makeAddr("no code"));
+    }
+
+    /// A real chain's config (chainId set) is refused unless its endpoint is that chain's EndpointV2 answering its eid, so no
+    /// launch plan can build the token with the zero (or another) endpoint.
+    function test_realChainConfigRefusesAWrongEndpoint() public {
+        DeployTypes.Config memory c = _config(true, address(rhEp));
+        c.chain.chainId = block.chainid;
+        c.governor = address(new MockLzEndpoint(1)); // any contract
+        Deploy script = new DeployChain();
+        vm.expectRevert(abi.encodeWithSelector(LzChains.UnknownChain.selector, block.chainid));
+        script.deployAs(c, deployer);
+        vm.stopBroadcast(); // the reverted frame left it on
+        vm.chainId(8453);
+        c.chain.chainId = 8453;
+        vm.expectRevert(abi.encodeWithSelector(DeployBase.BadEndpoint.selector, uint256(8453), address(rhEp)));
+        script.deployAs(c, deployer);
+        vm.stopBroadcast(); // the reverted frame left it on
+        c.bridge.endpoint = address(0);
+        vm.expectRevert(abi.encodeWithSelector(DeployBase.BadEndpoint.selector, uint256(8453), address(0)));
+        script.deployAs(c, deployer);
+        vm.stopBroadcast(); // the reverted frame left it on
+        // the right address answering the wrong eid (a config for another chain of the same endpoint address)
+        c.bridge.endpoint = LzChains.base().endpoint;
+        vm.etch(c.bridge.endpoint, address(homeEp).code);
+        vm.expectRevert(abi.encodeWithSelector(DeployBase.BadEndpoint.selector, uint256(8453), c.bridge.endpoint));
+        script.deployAs(c, deployer);
+        vm.stopBroadcast(); // the reverted frame left it on
+        c.governor = makeAddr("eoa");
+        vm.expectRevert(abi.encodeWithSelector(DeployBase.NoSafe.selector, uint256(8453), c.governor));
+        script.deployAs(c, deployer);
+        vm.stopBroadcast(); // the reverted frame left it on
     }
 
     function test_correctlyWiredBridgeAccepted() public {
@@ -61,5 +142,11 @@ contract AuditW5SetBridgeTest is TwoChains {
         rh.params.applyPending();
         assertEq(rh.usd.bridge(), address(rh.bridge));
         assertTrue(rh.usd.isMinter(address(rh.bridge)));
+        // Day 1: with the bridge set the minters are exactly Ledger, hub and that one bridge.
+        assertTrue(rh.usd.isMinter(address(rh.ledger)) && rh.usd.isMinter(address(rh.hub)));
+        assertFalse(rh.usd.isMinter(address(rh.migrator)) || rh.usd.isMinter(address(rh.params)) || rh.usd.isMinter(address(rh.hook)));
+        vm.prank(address(rh.params));
+        vm.expectRevert(); // set once: a second bridge can never be named
+        rh.usd.setBridge(address(rh.bridge));
     }
 }

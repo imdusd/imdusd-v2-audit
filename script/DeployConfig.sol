@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
+import {FixedLoans} from "../src/spokes/FixedLoans.sol";
 import {ParametersBase} from "../src/ParametersBase.sol";
 import {Parameters} from "../src/Parameters.sol";
-import {SetConfigParam} from "layerzero-v2/protocol/interfaces/IMessageLibManager.sol";
+import {LzChains} from "./LzPaths.sol";
 
 /// @notice What a deployment is made of, as data. The script deploys exactly this and nothing else, and
 /// the fork test checks the result against the same struct.
 ///
 /// FEEDS are a list of nodes; a node may use earlier nodes by index (a ProductFeed of two, a RateFeed
-/// over one), so a price like "sIMD share rate x (v1 IMD/ETH spot x Chainlink ETH/USD)" is three nodes
+/// over one), so a price like "wstETH = stEthPerToken x Chainlink ETH/USD" is two nodes
 /// with no special case in the script.
 library DeployTypes {
     uint8 internal constant NONE = type(uint8).max;
@@ -20,19 +21,8 @@ library DeployTypes {
     uint8 internal constant CHAINLINK = 1; // ChainlinkFeed(source, decimals, maxAge)
     uint8 internal constant PRODUCT = 2; // ProductFeed(feeds[a], feeds[b])
     uint8 internal constant RATE = 3; // RateFeed(source, selector, passOneE18, feeds[a], cap)
-    uint8 internal constant LIVE_POOL = 4; // LivePoolPrice(source = PoolManager, poolId, passOneE18 = base is token0)
-    // Swarm-attested feeds of the MAINNET questions (src/feeds/SwarmFeeds.sol): new SwarmXFeed(maxAge, cap = maxDeviationBps).
-    // On mainnet as on a chain with no IMD market. Deployed EMPTY (priced 0 until the first relay).
-    uint8 internal constant SWARM_PRICE = 5;
-    uint8 internal constant SWARM_SPOT = 6;
-    uint8 internal constant SWARM_NHI = 7;
-    // The seat type's two attested legs (src/feeds/SwarmFeeds.sol, recipe nft-sale-median): new SwarmSeatXFeed(maxAge, cap).
-    // Deployed EMPTY: the first value of each is bought and relayed after the deploy.
-    uint8 internal constant SWARM_SEAT_MEDIAN = 8;
-    uint8 internal constant SWARM_SEAT_SPOT = 9;
-    // ProvenPoolPrice(source = PoolManager, poolId, passOneE18 = base is token0, maxAge): a v4 pool's end-of-block price,
-    // proven from state (audit wave 2: the depth samplers' reference).
-    uint8 internal constant PROVEN_POOL = 10;
+    // Feed kinds 4 (LIVE_POOL), 5-7 (SWARM_PRICE/SPOT/NHI) and 10 (PROVEN_POOL) left with the sIMD / IMD price stack, and 8-9
+    // with the seat type (day 1: the core is Chainlink-priced only); the numbers are not reused.
 
     struct FeedNode {
         uint8 kind;
@@ -44,7 +34,7 @@ library DeployTypes {
         uint256 cap;
         uint8 a;
         uint8 b;
-        bytes32 poolId; // LIVE_POOL and PROVEN_POOL only
+        bytes32 poolId; // unused since the pool-price kinds left (kept: the record's node shape)
     }
 
     struct IlkSpec {
@@ -52,85 +42,10 @@ library DeployTypes {
         address token;
         uint8 median; // feed node index
         uint8 spot; // feed node index
-        uint8 nhi; // feed node index or NONE
         uint8 yieldRate; // feed node index (a RATE node) or NONE
         address pegAggregator;
-        uint8 liveSpot; // feed node index or NONE (redemption payout leg only)
         bool redeemable;
         ParametersBase.Risk risk;
-    }
-
-    /// @notice PegLPVault on the v2 peg pool + PegHook. Needs `poolManager` (the peg hook).
-    /// @notice Peg positions, a type whose collateral is PegLPVault shares (needs `lpVault`). `risk` is the
-    /// type's risk; it is not redeemable (a redeemer would receive LP shares) and is not the depth-gated type.
-    struct PegPositionSpec {
-        bool enabled;
-        bytes32 ilk;
-        ParametersBase.Risk risk;
-    }
-
-    struct LpVaultSpec {
-        bool enabled;
-        int24 band; // ticks either side of the peg tick (100 = the at-peg band, ~$0.99-$1.01)
-    }
-
-    /// @notice One DepthSampler per IMD exit pool (v4 only: the sampler reads a v4 PoolManager). `feed0` /
-    /// `feed1` are node indices into `feeds` for the two currencies' USD prices; NO_FEED = a stablecoin at $1. `poolId`
-    /// is the expected id of the key (the stage refuses a key that hashes elsewhere).
-    struct SamplerSpec {
-        address currency0;
-        address currency1;
-        uint24 fee;
-        int24 tickSpacing;
-        address hooks;
-        bytes32 poolId;
-        uint256 feed0;
-        uint256 feed1;
-        uint256 bandBps;
-        uint24 maxDeviationTicks;
-        uint256 maxSteps;
-        bool soldIsToken0;
-    }
-
-    uint256 internal constant NO_FEED = type(uint256).max;
-
-    /// @notice The measured IMD depth (ImdDepth + its samplers), deployed and listed at genesis (stage 4).
-    struct DepthSpec {
-        bool enabled;
-        SamplerSpec[] samplers;
-    }
-
-    /// @notice LoopVault on one genesis type that has a live pool leg (sIMD).
-    struct LoopSpec {
-        bool enabled;
-        bytes32 ilk;
-    }
-
-    /// @notice The seat type: SeatJoin + SeatFeed + SeatSpotLeg, registered at genesis as an auction type.
-    /// The join can exist without the type, the feed cannot (it anchors on the live median at construction), so the
-    /// whole module is one switch.
-    struct SeatSpec {
-        bool enabled;
-        bytes32 ilk;
-        address nft; // the identity.md collection
-        address adapter; // the plane's Adapter8004
-        uint256 maxSeats;
-        uint256 perBorrower;
-        uint8 median; // feed node: attested 7-day p25 sale median, wei per seat; its figure = distinct seats sold
-        uint8 spot; // feed node: attested 1-day spot (median5), wei per seat
-        uint8 ethUsd; // feed node: USD per 1e18 wei
-        ParametersBase.Risk risk;
-    }
-
-    /// @notice The Compound DEX pool for two ERC-4626 vaults, fees and yield share to the v2 Treasury.
-    struct DexSpec {
-        bool enabled;
-        address vaultA;
-        address vaultB;
-        /// @dev The opening price (token1 per token0, underlying units, Q64.96). 0 = read `marketPoolId`'s slot0 on
-        /// `poolManager` at the deploy block (same token order: both pools sort the underlyings).
-        uint160 sqrtPriceX96;
-        bytes32 marketPoolId;
     }
 
     /// @notice What makes a deployment chain-specific. Mainnet: all off.
@@ -141,66 +56,96 @@ library DeployTypes {
         uint64 pulseGrace;
         bool capped; // set Parameters.chainLine at genesis (never uncapped afterwards)
         uint256 chainLine;
+        /// Parameters.exoticMargin at genesis: exotic hub losses past the reserve that the core
+        /// brake ignores. 0 = none (the brake reads every exotic loss past the reserve).
+        uint256 exoticMargin;
     }
 
     /// @notice imdUSD's LayerZero path (src/bridge/ImdBridge.sol). Deployed by the script; becoming the token's bridge minter
     /// (SET_BRIDGE) and opening each path (peer + limits, ImdBridge.SET_PATH) are the Safe's timelocked acts afterwards.
+    /// `endpoint` is also the token's `lzEndpoint` immutable, on every config, whether or not the bridge is `enabled`.
     struct BridgeSpec {
         bool enabled;
-        address endpoint; // LayerZero EndpointV2 (no guardian: only the Safe pauses, holds and voids)
+        address endpoint; // LayerZero EndpointV2 = LzChains.byId(chainId).endpoint (StageCore checks it on a real chain)
     }
 
-    /// @notice One Robinhood stock-token type: the token pooled in a StockVault, priced by its Chainlink
-    /// equity feed inside the NYSE session (MarketHoursFeed) x the vault's capped share rate (RateFeed), sold by a USDG Dutch
-    /// auction (StockJoin). Not redeemable.
-    struct StockSpec {
-        bytes32 ilk;
-        address stock; // the canonical token (docs.robinhood.com/chain/contracts, read from Robinhood's asset registry)
-        address aggregator; // its Chainlink feed (reference-data-directory feeds-robinhood-mainnet.json)
-        uint256 maxAge; // dead-feed bound inside the session (the feeds' heartbeat is 24h)
-        uint256 auctionTime; // seconds for the auction factor to fall from 1 to auctionFloor
-        uint64 auctionFloor; // 1e18
-        ParametersBase.Risk risk;
-    }
-
-    /// @notice The stock-token module: one calendar for every type, their debt-cap group and the settlement stable.
-    struct StocksSpec {
-        StockSpec[] types;
-        address usdg; // what auctions are paid in
-        uint32[] closedDays; // NYSE full-day closures, as UTC day numbers (timestamp / 1 days)
-        uint32[] earlyDays; // NYSE 13:00 closes
-        uint8 group; // Parameters debt-cap group shared by every stock / SGOV type
-        uint256 groupLine; // that group's line
-        uint256 rateCap; // RateFeed growth cap on each vault's share rate (per second, 1e18; type(uint256).max = none)
-    }
-
-    /// @notice One type a Backstop sleeve bids on. `genesisLine` = the edge bootstrap allowance (ignored on blue).
-    /// `saleMax` (collateral raw units) refills over a day: the most of this collateral the allocator may sell per day.
+    /// @notice One type the Backstop sleeve bids on.
     struct SleeveIlk {
         bytes32 ilk;
-        bool edge;
-        uint128 genesisLine;
-        uint128 saleMax;
     }
 
-    /// @notice The two sleeves (blue, edge), their PricerOracle and the Allocator (their seller). Fungible types only: seat
-    /// (auction) and stock types keep their Dutch auctions. `freezer` = the Safe on mainnet;
-    /// nothing on chain refuses zero.
+    /// @notice The blue sleeve and its PricerOracle. Fungible types only.
     struct BackstopSpec {
         bool enabled;
         SleeveIlk[] ilks;
-        uint64 edgePremium;
-        uint16 maxSlippageBps;
-        address freezer;
+    }
+
+    /// @notice The minter hub's constructor numbers (day 1). With no rows they mint nothing: every
+    /// spoke arrives by the hub's own 48 h ADD_SPOKE. PLACEHOLDERS until the cap research: settings for governance.
+    struct Hub {
+        uint128 totalCap;
+        uint128 exoticCap; // <= totalCap and <= exoticFloor (the reserve is empty at deploy)
+        uint128 exoticFloor;
+        uint32 reserveMultiple;
+    }
+
+    /// @notice One launch leg of the stable module. The curve, the band and the buffer rule take the
+    /// spec's starting numbers (StageGenesis); these are the fields that differ per stable. Caps: settings for governance.
+    struct StableLeg {
+        address stable;
+        address feed; // Chainlink USD aggregator
+        uint32 maxAge; // its heartbeat + 1 h
+        bytes4 freezeSelector; // the issuer's "is this account frozen" view (0 = none)
+        uint128 cap;
+        uint128 dailyCap;
+        uint128 target;
+        address vault; // ERC-4626 for the non-idle part (0 = all idle)
+        uint16 yieldBps;
+    }
+
+    /// @notice What the Safe's launch files propose after the deploy. Every number here is a SETTING FOR
+    /// GOVERNANCE; the values in the configs are PLACEHOLDERS so the files and rehearsals can run.
+    struct LaunchSpec {
+        /// File C1's gate: core lines are refused until the stable module's liquid reserve (Σ legs) holds at least this.
+        uint256 seedMin;
+        /// File C1: each core type's first line, in `ilks` order (genesis lines are 0).
+        uint128[] lines;
+        /// Hub rows (ADD_SPOKE): H1 the stable module, H2 the house, H3 the Morpho lender, H4 the Migrator.
+        uint128 moduleCap;
+        uint128 houseCap;
+        uint16 houseReserveBps;
+        uint128 lenderCap;
+        uint16 lenderReserveBps;
+        uint128 migratorCap;
+        /// H2 carries FixedLoans' row beside the house's.
+        uint128 fixedCap;
+        uint16 fixedReserveBps;
+    }
+
+    /// @notice Fixed loans (stage 6, Ethereum only): the constructor's settings. collateral 0 = not deployed.
+    struct FixedSpec {
+        address collateral;
+        uint128 lendPrice; // imdUSD per 1e18 underlying (a constructor argument, +25% a step never leaves 0)
+        FixedLoans.Terms terms;
+        FixedLoans.Limits limits;
     }
 
     struct Config {
+        /// @dev The Safe's launch files: placeholders until governance decides.
+        LaunchSpec launch;
+        /// @dev Fixed loans: the launch config of Ethereum alone.
+        FixedSpec fixedLoans;
+        /// @dev The stable module's launch legs (empty: no module on this config; the toll then goes to the Treasury).
+        StableLeg[] stableLegs;
         address governor; // the governance Safe: proposes and cancels on Parameters and Treasury
         address v1; // imdUSD v1, for the Migrator
         uint256 flashCap;
+        Hub hub;
+        /// @dev The cap the Safe's hub file proposes for the Migrator's row (SafeBatch file 3), inside the hub's exotic cap.
+        /// Day 1: the Migrator is a hub spoke, so it can mint nothing at genesis on any config (no row).
         uint256 migratorLine;
-        /// @dev True deploys with migrator line 0 (no v1 -> v2 conversion at genesis; it opens only
-        /// through the Safe's timelocked SET_MIGRATOR_LINE). False: max(migratorLine, 2 x v1 supply).
+        /// @dev The beta config (the Migrator row is proposed at Season 1's end). Since day 1 every config
+        /// deploys with v1 -> v2 conversion closed; the flag still selects the beta's Safe files.
         bool migratorClosed;
         uint64 savingsShare; // savers' share of interest, 1e18
         address poolManager; // Uniswap v4 PoolManager for the imdUSD v2 / USDC peg pool (zero: no peg hook)
@@ -208,88 +153,27 @@ library DeployTypes {
         /// @dev The peg hook's quote gate (Job 2): the quote stablecoin's Chainlink USD aggregator and its max age.
         address pegQuoteFeed;
         uint256 pegQuoteFeedMaxAge;
-        /// @dev D1: the depth-gated IMD-collateral type (zero: no rule), k and the first posted depth (USD, 1e18).
-        bytes32 depthIlk;
-        uint64 depthK;
-        uint256 depthIMD;
-        /// @dev E2: other chains' IMD-collateral lines counted against this chain's rule, and their chop.
-        uint256 otherImdLines;
-        uint64 otherImdChop;
-        /// @dev true: Parameters.maxLull = 0 at genesis, so NHI-linked types (sIMD) have no liquidation grace (the beta).
-        /// false: v1's 6h schedule. Moved later only through the timelock (SET_MAX_LULL).
-        bool graceOff;
         FeedNode[] feeds;
         IlkSpec[] ilks;
-        // Optional modules (the seat type is on in the beta: plane PR #701 made its recipe live, 2026-10-26).
-        LpVaultSpec lpVault;
-        LoopSpec loopVault;
-        SeatSpec seats;
-        DexSpec dex;
+        // Optional modules.
         ChainSpec chain;
         BridgeSpec bridge;
-        StocksSpec stocks; // Robinhood only; empty elsewhere
-        DepthSpec depth; // mainnet only (the k-rule's chain)
         BackstopSpec backstop; // the standing bid
-        PegPositionSpec pegPositions; // needs lpVault
-    }
-}
-
-/// @notice D1/E1: the largest whole-imdUSD line the depth rule admits:
-///   line x (1 + chop) + redeemCap + otherLines x (1 + otherChop) <= k x depth   (Parameters.depthRule)
-/// capped at `target`. A line in a config is a TARGET; the line set is this, so it grows only as the posted depth does.
-library DepthMath {
-    function fit(uint256 target, uint256 k, uint256 depth, uint256 chop, uint256 redeemCap, uint256 otherLines, uint256 otherChop)
-        internal
-        pure
-        returns (uint128)
-    {
-        uint256 room = k * depth / 1e18;
-        uint256 used = redeemCap + otherLines * (1e18 + otherChop) / 1e18;
-        uint256 l = room > used ? (room - used) * 1e18 / (1e18 + chop) : 0;
-        l = l / 1e18 * 1e18;
-        return uint128(l < target ? l : target);
     }
 }
 
 /// @notice Ethereum mainnet. Addresses from test/fork/MainnetAddresses.sol (each read on chain 2026-10-16).
 /// Debt ceilings, the migrator line and the flash cap are PROPOSED values, subject to governance sign-off.
 library MainnetConfig {
-    /// @notice A peg position holds imdUSD + USDC at ~2x its imdUSD debt and is solvent in imdUSD terms at every
-    /// price (below the band its shares are all imdUSD, which repays the debt at par; above it, ~2x the debt in USDC), so
-    /// it needs no market oracle and a low mat. 125% (not 110%: it bounds own-USDC leverage, and no zap open needs less) covers the ~1% a pool push can move the share value and a USDC
-    /// depeg to ~$0.80 on the USDC half. The rate floor is low (the holder supplies the peg's depth), the line is its own.
-    /// A USDC DEPEG IS NOT THE MIXED CASE: it drives the pool above the band (holders sell USDC for imdUSD), so positions go all
-    /// USDC and the whole value follows USDC, not just half. From test_R3_crTable, a position opened at the gate's low edge (the
-    /// tightest), pool above the band: 134.35% at $1, 131.66% at $0.98, 127.63% at $0.95, 120.92% at $0.90, 107.48% at $0.80, so it is
-    /// liquidatable from about $0.93. Opened at the centre: 200.43% at $1, 160.35% at $0.80. Opened at the high edge: 393.47%, 314.78%.
-    function pegRisk(uint128 line) internal pure returns (ParametersBase.Risk memory) {
-        return ParametersBase.Risk({
-            mat: 1.25e18, // a zap position opens at 134.09% or more inside the two-sided gate (25-75% USDC) at the floor rate, 131.61% with the average rate at max; own-USDC leverage 3.9x debt over own USDC (4.9x collateral over equity)
-            chop: 0.05e18,
-            cut: 0.5e18,
-            chip: 0.1e18,
-            rateFloor: 0.005e18,
-            yieldFee: 0,
-            skew: 0.01e18,
-            pegFloor: 0.98e18,
-            line: line,
-            dust: 100e18,
-            redeemFloor: 0.005e18,
-            redeemDivisor: 1,
-            redeemCap: 0
-        });
-    }
-
     // tokens
     address internal constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
     address internal constant WSTETH = 0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0;
     address internal constant CBBTC = 0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf;
     address internal constant WBTC = 0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599;
     address internal constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
-    address internal constant USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7;
     address internal constant SUSDS = 0xa3931d71877C0E7a3148CB7Eb4463524FEc27fbD;
+    address internal constant USDS = 0xdC035D45d973E3EC169d2276DDab16f1e407384F;
     address internal constant METAMORPHO_STEAKHOUSE_USDC = 0xBEEF01735c132Ada46AA9aA4c54623cAA92A64CB;
-    address internal constant SIMD = 0x9Efa934D9fAd4AE28c998a40195646b965a97247;
     address internal constant V1_IMDUSD = 0x61aAF8a992A3143e2B0C9cB0030b9fE702854a25;
     // Chainlink
     address internal constant CL_ETH_USD = 0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419;
@@ -298,23 +182,11 @@ library MainnetConfig {
     address internal constant CL_WBTC_BTC = 0xfdFD9C85aD200c506Cf9e21F1FD8dd01932FBB23;
     address internal constant CL_CBBTC_USD = 0x2665701293fCbEB223D11A08D826563EDcCE423A;
     address internal constant CL_USDC_USD = 0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6;
-    address internal constant CL_USDT_USD = 0x3E7d1eAB13ad0104d2750B8863b489D65364e32D;
     address internal constant CL_USDS_USD = 0xfF30586cD0F29eD462364C7e81375FC0C71219b1;
-    // IMD's deepest market: Uniswap v4 native ETH / IMD, fee 10000, tickSpacing 200, no hook (~$1.9M, 2026-10-18).
-    // currency0 = native ETH, so IMD is token1.
     address internal constant UNIV4_POOL_MANAGER = 0x000000000004444c5dc75cB358380D2e3dE08A90;
-    bytes32 internal constant IMD_ETH_POOL_ID = 0xb07d640fd9e2eb9dc81b953c8e4fd006bdfeaf276010fb5418eb763ca15abfb3;
 
     address internal constant GOVERNANCE_SAFE = 0xbeFd108085613662356aa26A2466Ad3426DA9C32;
 
-    // The Compound DEX pair: sIMD and a second ERC-4626 staked token, opened at that token's existing v4 pool price against
-    // IMD (fee 12500, tickSpacing 60, hook = the plane's PoolInitializationGuard 0x784F…6000; IMD is token1).
-    address internal constant SINFER = 0x5e3B440156Ce928Fda68b2378578dC9333846cE4;
-    bytes32 internal constant INFER_IMD_POOL_ID = 0x1f03dd2c202cf17b58305b73ae2f8b3143e9c056ed9c9e8dbd4924b350431e95;
-
-    // identity.md seats (the nft-sale-median recipe is live on the plane since PR #701, 2026-10-26).
-    address internal constant IDMD = 0x0000eC93127BAA929E58E97dd0095A2BFb38ec1D;
-    address internal constant IMD_AGENT_ADAPTER = 0xde152AfB7db5373F34876E1499fbD893A82dD336; // IMD6900.IMD_AGENT_ADAPTER()
 
     bytes4 internal constant CONVERT = bytes4(keccak256("convertToAssets(uint256)"));
     uint256 internal constant CAP = uint256(0.001e18) / 1 days; // share-rate growth cap, 0.1%/day
@@ -331,123 +203,37 @@ library MainnetConfig {
     uint8 internal constant F_SUSDS = 8;
     uint8 internal constant F_USDC = 9;
     uint8 internal constant F_SUSDC = 10;
-    uint8 internal constant F_USDT = 11;
-    /// @dev The sIMD legs and NHI are v2's own SwarmFeed leaves (2x stale cap, question binding), answering the
-    /// same swarm questions as v1's feeds, not v1's deployed feeds. Wei of ETH per 1e18 IMD.
-    uint8 internal constant F_IMD_MEDIAN = 12;
-    /// @dev Pool 0xb07d's END-OF-BLOCK price, proven from Ethereum state (ProvenPoolPrice), and x ETH/USD. Two readers: the
-    /// depth samplers' reference (audit wave 2), and since price design C (2026-11-14) sIMD's SPOT leg, in place of the
-    /// swarm spot leaf (same pool, one block, no attester: a compromised key or a wrong majority can no longer move it).
-    uint8 internal constant F_IMD_PROVEN = 13;
-    uint8 internal constant F_IMD_USD_PROVEN = 14;
-    /// @dev sIMD's spot leg: the proven product x sIMD's share rate. ProvenPoolPrice reports `proven()`, so the Pricer
-    /// gives sIMD the twin rule while the legs disagree (Pricer: the spot, or the median's attested value within one
-    /// allowance of the stored median, never below the spot).
-    uint8 internal constant F_SIMD_SPOT = 15;
-    uint8 internal constant F_NHI = 16;
-    uint8 internal constant F_IMD_LIVE = 17; // wei ETH per 1e18 IMD, this block
-    uint8 internal constant F_IMD_USD_LIVE = 18;
-    uint8 internal constant F_SIMD_LIVE = 19;
     /// @dev D4: wstETH's second leg, ETH/USD x stEthPerToken (the underlying's own feed, not stETH/USD).
-    uint8 internal constant F_WSTETH_ETH = 20;
-    /// @dev The sIMD median: IMD/ETH median x ETH/USD x sIMD's share rate (what v1's SharePriceFeed computed from v1's legs).
-    uint8 internal constant F_IMD_USD_MEDIAN = 21;
-    uint8 internal constant F_SIMD_MEDIAN = 22;
-    /// @dev A proven price is fresh for 6 hours after its block (gas review; a proof is ~887k gas). A push cannot move a proven
-    /// reference whatever its age; age matters only when the market really moved, and each sampler still refuses a live tick more
-    /// than 400 ticks (~4%) from it. The keeper re-proves when the pool drifts > 1.5% from it, a sample refuses it, or it nears 6 h.
-    /// As sIMD's spot leg (design C) the same 6 h applies: a stale spot stops borrowing (no agreement) and leaves liquidation
-    /// on the median; the keeper proves on drift, so in a moving market the spot is never more than ~1.5% from the pool.
-    uint256 internal constant PROVEN_MAX_AGE = 6 hours;
-    /// @dev v1's lifetimes and caps (1 h and 20% on the prices, 1 day and 20% on NHI).
-    uint256 internal constant IMD_LEG_MAX_AGE = 1 hours;
-    uint256 internal constant NHI_MAX_AGE = 1 days;
-    uint256 internal constant SWARM_CAP_BPS = 2_000;
-    /// @dev D1 defaults: k 0.8 on the 7-day minimum of IMD depth to -15%. The depth posted at
-    /// genesis is the 7-day low measured 2026-10-29 (block 26295670): $80.1k. Re-measure before posting.
-    uint64 internal constant DEPTH_K = 0.8e18;
-    uint256 internal constant DEPTH_IMD = 80_100e18;
-    /// @dev E1: the full config's sIMD line is a TARGET: the line set is min(100k, what D1 admits at the posted depth).
-    /// At $80.1k that is 33,733; 100k needs a posted depth of about $179.5k.
-    uint256 internal constant SIMD_LINE_TARGET = 100_000e18;
-    uint64 internal constant SIMD_CHOP = 0.2e18;
-    uint128 internal constant SIMD_REDEEM_CAP = 20_000e18;
-
-    // IMD's v4 exit pools (measured 2026-10-29: 0xb07d 77% of depth to -15%, POOL4 7%, the v1 imdUSD/IMD pool
-    // ~0.5%). The two v3 pools (USDC/IMD ~11%, USDT/IMD ~4%) are left out: DepthSampler reads v4 only, and leaving depth
-    // out only lowers the line (conservative).
-    address internal constant IMD_TOKEN = 0xD34a99Bc0f67aE1bbd63C660e6d0b0dd03E263B7;
-    address internal constant POOL4_HOOK = 0xc6C965Bd164c483e87d0B550671798e9A3602840;
-    bytes32 internal constant POOL4_ID = 0x415829f72e9f54531c26eae76f107618540e898a45d6ae35959e143f5faca704;
-    /// @dev The Treasury's v1 imdUSD/IMD pool, tickSpacing 10, opened by the Safe 2026-11-09 (block 26,379,044). It replaces the
-    /// spacing-60 pool 0x5e0b6d80..6c8e, stranded at IMD 4.17 imdUSD with nothing in range (the sampler refused PoolOffReference).
-    bytes32 internal constant IMDUSD_V1_IMD_POOL_ID = 0x617d697bdafcfd21b137e811149af6e13328d644ac18f189ffd54e079aefb472;
-
-    /// @dev Band 1500 = -15%, the analysis' definition. The IMD reference is pool 0xb07d's END-OF-BLOCK price, proven from
-    /// Ethereum state (ProvenPoolPrice), x ETH/USD (F_IMD_USD_PROVEN). Audit wave 2: the LIVE price used before could be pushed
-    /// with no capital held (push, sample, push back in one transaction or bundle, ~2% of the push; four pushed hours lowered
-    /// the sIMD line ~8 days). A proven price cannot move inside the sampling transaction; distorting it needs a push held
-    /// across a block's end. It is fresh for PROVEN_MAX_AGE (6 h): the keeper proves the previous block before a sample only when it is due (drift, a refusal, age), in the same bundle;
-    /// a stale reference refuses the sample (fail closed). An attested reference was rejected: bought on demand, stale most
-    /// hours. Each sampler still refuses a live tick more than `maxDeviationTicks` (400) from the reference.
-    function _depthSamplers(DeployTypes.Config memory c) private pure {
-        c.depth.enabled = true;
-        c.depth.samplers = new DeployTypes.SamplerSpec[](3);
-        c.depth.samplers[0] = _sampler(address(0), IMD_TOKEN, 10_000, 200, address(0), IMD_ETH_POOL_ID, F_ETH);
-        c.depth.samplers[1] = _sampler(address(0), IMD_TOKEN, 10_000, 60, POOL4_HOOK, POOL4_ID, F_ETH);
-        c.depth.samplers[2] =
-            _sampler(V1_IMDUSD, IMD_TOKEN, 3_000, 10, address(0), IMDUSD_V1_IMD_POOL_ID, DeployTypes.NO_FEED);
-    }
-
-    function _sampler(address c0, address c1, uint24 fee, int24 spacing, address hooks, bytes32 id, uint256 feed0)
-        private
-        pure
-        returns (DeployTypes.SamplerSpec memory)
-    {
-        return DeployTypes.SamplerSpec({
-            currency0: c0,
-            currency1: c1,
-            fee: fee,
-            tickSpacing: spacing,
-            hooks: hooks,
-            poolId: id,
-            feed0: feed0,
-            feed1: F_IMD_USD_PROVEN,
-            bandBps: 1_500,
-            maxDeviationTicks: 400,
-            maxSteps: 4_096,
-            soldIsToken0: false
-        });
-    }
-
-    /// @notice The sIMD line D1 admits at `depth` (k 0.8, Robinhood's IMD line counted: E2), capped at `target`.
-    function simdLineFor(uint256 target, uint256 depth) internal pure returns (uint128) {
-        return DepthMath.fit(
-            target, DEPTH_K, depth, SIMD_CHOP, SIMD_REDEEM_CAP, RobinhoodConfig.IMD_LINE, RobinhoodConfig.IMD_CHOP
-        );
-    }
+    uint8 internal constant F_WSTETH_ETH = 11;
 
     function get() internal pure returns (DeployTypes.Config memory c) {
         c.governor = GOVERNANCE_SAFE;
         c.v1 = V1_IMDUSD;
         c.flashCap = 10_000_000e18;
-        // FLOOR of the migrator line; the script sets max(floor, 2 x v1 supply at the deploy block) (Deploy.migratorLineFor).
-        // v1 supply: 56,631.59 on 2026-10-18, 110,900.44 on 2026-10-19. Later raises: the Safe, via the 48h timelock.
+        // The Migrator row's cap in the Safe's hub file (SafeBatch file 3). v1 supply: 56,631.59 on 2026-10-18, 110,900.44
+        // on 2026-10-19. Later raises: the Safe, via the hub's 48h SET_CAP.
         c.migratorLine = 150_000e18;
-        // The peg hook at genesis: keeper minter wired, keeperCap 0, bufferTarget 0. Setting the buffer
-        // target (5,000 USDC) and raising the cap are governance acts after launch.
+        // Minter hub constructor numbers: PLACEHOLDERS. The exotic cap
+        // sits inside the floor (no reserve yet) and covers the Migrator row above.
+        c.hub = DeployTypes.Hub({totalCap: 300_000e18, exoticCap: 150_000e18, exoticFloor: 150_000e18, reserveMultiple: 3}); // PLACEHOLDER(eth: hub totalCap 300k / exoticCap 150k / exoticFloor 150k, constructor)
+        // The toll hook at genesis: fee-only, no mint right and no buffer (kind 14 SET_BUFFER_TARGET is retired
+        // in the core): the token's keeper slot is the minter hub, and the toll is swept to the stable module.
         c.poolManager = UNIV4_POOL_MANAGER;
         c.pegQuote = USDC;
         // USDC/USD: "USDC / USD", 8 decimals, 24h heartbeat (read 2026-10-28: 0.99971556, updated 7.8h before)
         c.pegQuoteFeed = CL_USDC_USD;
         c.pegQuoteFeedMaxAge = 1 days + 1 hours;
+        // The stable module's launch legs (caps are PLACEHOLDERS, settings for governance). USDC idle,
+        // frozen-account view `isBlacklisted`; USDS with at most 75% in sUSDS behind the idle buffer, no freeze function.
+        c.stableLegs = new DeployTypes.StableLeg[](2);
+        c.stableLegs[0] = DeployTypes.StableLeg(
+            USDC, CL_USDC_USD, 1 days + 1 hours, bytes4(keccak256("isBlacklisted(address)")), 100_000e18, 25_000e18, 25_000e18, address(0), 0
+        ); // PLACEHOLDER(eth: USDC leg cap 100k / daily 25k / target 25k, StableModule constructor)
+        c.stableLegs[1] =
+            DeployTypes.StableLeg(USDS, CL_USDS_USD, 1 days + 1 hours, bytes4(0), 50_000e18, 12_500e18, 25_000e18, SUSDS, 7_500); // PLACEHOLDER(eth: USDS leg cap 50k / daily 12.5k / target 25k / 75% in sUSDS, StableModule constructor)
         c.savingsShare = 0.35e18; // 35%, governed 0-50%, 10 points per change
-        (c.depthIlk, c.depthK, c.depthIMD) = ("SIMD", DEPTH_K, DEPTH_IMD); // depthIMD = the posted CAP on the measured depth
-        _depthSamplers(c);
-        // E2: Robinhood's IMD type sells into the same IMD market: its line counts against this rule.
-        (c.otherImdLines, c.otherImdChop) = (RobinhoodConfig.IMD_LINE, RobinhoodConfig.IMD_CHOP);
 
-        c.feeds = new DeployTypes.FeedNode[](23);
+        c.feeds = new DeployTypes.FeedNode[](12);
         c.feeds[F_ETH] = _cl(CL_ETH_USD, 18, 1 hours + 10 minutes);
         c.feeds[F_STETH] = _cl(CL_STETH_USD, 18, 1 hours + 10 minutes);
         c.feeds[F_WSTETH] = _rate(WSTETH, bytes4(keccak256("stEthPerToken()")), false, F_STETH);
@@ -455,58 +241,31 @@ library MainnetConfig {
         c.feeds[F_BTC] = _cl(CL_BTC_USD, 8, 1 hours + 10 minutes);
         c.feeds[F_WBTC_BTC] = _cl(CL_WBTC_BTC, 18, 1 days + 1 hours);
         c.feeds[F_WBTC] = _product(F_BTC, F_WBTC_BTC);
-        // 24h heartbeat + 1h, as USDT and the peg quote: at exactly 1 day the USDC/USDS types read stale around every
+        // 24h heartbeat + 1h, as the peg quote: at exactly 1 day the USDC/USDS types read stale around every
         // heartbeat update (audit wave 1).
         c.feeds[F_USDS] = _cl(CL_USDS_USD, 18, 1 days + 1 hours);
         c.feeds[F_SUSDS] = _rate(SUSDS, CONVERT, true, F_USDS);
         c.feeds[F_USDC] = _cl(CL_USDC_USD, 6, 1 days + 1 hours);
         c.feeds[F_SUSDC] = _rate(METAMORPHO_STEAKHOUSE_USDC, CONVERT, true, F_USDC);
-        c.feeds[F_USDT] = _cl(CL_USDT_USD, 6, 1 days + 1 hours);
-        c.feeds[F_IMD_MEDIAN] = _swarm(DeployTypes.SWARM_PRICE, IMD_LEG_MAX_AGE);
-        c.feeds[F_IMD_PROVEN] = _proven(UNIV4_POOL_MANAGER, IMD_ETH_POOL_ID, false, PROVEN_MAX_AGE);
-        c.feeds[F_IMD_USD_PROVEN] = _product(F_IMD_PROVEN, F_ETH);
-        c.feeds[F_SIMD_SPOT] = _rate(SIMD, CONVERT, true, F_IMD_USD_PROVEN);
-        c.feeds[F_NHI] = _swarm(DeployTypes.SWARM_NHI, NHI_MAX_AGE);
-        c.feeds[F_IMD_LIVE] = _live(UNIV4_POOL_MANAGER, IMD_ETH_POOL_ID, false);
-        c.feeds[F_IMD_USD_LIVE] = _product(F_IMD_LIVE, F_ETH);
-        c.feeds[F_SIMD_LIVE] = _rate(SIMD, CONVERT, true, F_IMD_USD_LIVE);
         // D4. Read on chain 2026-10-29: ETH/USD 8 dec $2,303.66; BTC/USD 8 dec $79,753.84 (both
         // ~1h heartbeat); wstETH.stEthPerToken() = 1.2474.
         c.feeds[F_WSTETH_ETH] = _rate(WSTETH, bytes4(keccak256("stEthPerToken()")), false, F_ETH);
-        c.feeds[F_IMD_USD_MEDIAN] = _product(F_IMD_MEDIAN, F_ETH);
-        c.feeds[F_SIMD_MEDIAN] = _rate(SIMD, CONVERT, true, F_IMD_USD_MEDIAN);
 
         uint8 N = DeployTypes.NONE;
-        c.ilks = new DeployTypes.IlkSpec[](9);
-        c.ilks[0] = _ilk("ETH", WETH, F_ETH, F_ETH, N, N, address(0), _blue(_r(1.4e18, 0.1e18, 0.01e18, 0, 2_000_000e18)));
-        c.ilks[1] = _ilk("WSTETH", WSTETH, F_WSTETH, F_WSTETH_ETH, N, F_WSTETH, address(0), _blue(_r(1.45e18, 0.1e18, 0.01e18, 0.1e18, 2_000_000e18)));
-        c.ilks[2] = _ilk("CBBTC", CBBTC, F_CBBTC, F_BTC, N, N, address(0), _blue(_r(1.5e18, 0.12e18, 0.015e18, 0, 1_000_000e18)));
-        c.ilks[3] = _ilk("WBTC", WBTC, F_WBTC, F_BTC, N, N, address(0), _blue(_r(1.5e18, 0.12e18, 0.015e18, 0, 1_000_000e18)));
-        c.ilks[4] = _ilk("S-USDS", SUSDS, F_SUSDS, F_SUSDS, N, F_SUSDS, CL_USDS_USD, _stable(0.05e18, 0.1e18, 1_000_000e18));
-        c.ilks[5] = _ilk("S-USDC-STEAKHOUSE", METAMORPHO_STEAKHOUSE_USDC, F_SUSDC, F_SUSDC, N, F_SUSDC, CL_USDC_USD, _stable(0.05e18, 0.1e18, 1_000_000e18));
-        // mat follows NHI; line = E1's rule-admitted line at the genesis depth (target 100k)
-        ParametersBase.Risk memory ir = _r(1.7e18, SIMD_CHOP, 0.04e18, 0, simdLineFor(SIMD_LINE_TARGET, DEPTH_IMD));
-        ir.skew = 0.05e18; // 5% (was 10% in code)
-        // sIMD fee 0.5% / divisor 2, and at most 20k imdUSD redeemed per rolling 2h window
-        // (the simulator's no-profit bound was ~28k at 2026-10-18 pool depth).
-        ir.redeemFloor = 0.005e18;
-        ir.redeemDivisor = 2;
-        ir.redeemCap = SIMD_REDEEM_CAP;
-        c.ilks[6] = _ilk("SIMD", SIMD, F_SIMD_MEDIAN, F_SIMD_SPOT, F_NHI, N, address(0), ir);
-        c.ilks[6].liveSpot = F_SIMD_LIVE;
-        c.ilks[7] = _ilk("USDC", USDC, F_USDC, F_USDC, N, N, CL_USDC_USD, _held(500_000e18));
-        c.ilks[8] = _ilk("USDT", USDT, F_USDT, F_USDT, N, N, CL_USDT_USD, _held(500_000e18));
+        c.ilks = new DeployTypes.IlkSpec[](6);
+        c.ilks[0] = _ilk("ETH", WETH, F_ETH, F_ETH, N, address(0), _blue(_r(1.4e18, 0.1e18, 0.01e18, 0, 2_000_000e18)));
+        c.ilks[1] = _ilk("WSTETH", WSTETH, F_WSTETH, F_WSTETH_ETH, F_WSTETH, address(0), _blue(_r(1.45e18, 0.1e18, 0.01e18, 0.1e18, 2_000_000e18)));
+        c.ilks[2] = _ilk("CBBTC", CBBTC, F_CBBTC, F_BTC, N, address(0), _blue(_r(1.5e18, 0.12e18, 0.015e18, 0, 1_000_000e18)));
+        c.ilks[3] = _ilk("WBTC", WBTC, F_WBTC, F_BTC, N, address(0), _blue(_r(1.5e18, 0.12e18, 0.015e18, 0, 1_000_000e18)));
+        c.ilks[4] = _ilk("S-USDS", SUSDS, F_SUSDS, F_SUSDS, F_SUSDS, CL_USDS_USD, _stable(0.05e18, 0.1e18, 1_000_000e18));
+        c.ilks[5] = _ilk("S-USDC-STEAKHOUSE", METAMORPHO_STEAKHOUSE_USDC, F_SUSDC, F_SUSDC, F_SUSDC, CL_USDC_USD, _stable(0.05e18, 0.1e18, 1_000_000e18));
+        // Day 1: the sIMD type left the core (the IMD house keeps it).
+        // Day 1: the raw USDC / USDT held types left the core (the stable module replaces them).
 
-        c.lpVault = DeployTypes.LpVaultSpec({enabled: true, band: 100});
-        c.pegPositions = DeployTypes.PegPositionSpec({enabled: true, ilk: "PEG", risk: pegRisk(50_000e18)});
-        c.loopVault = DeployTypes.LoopSpec({enabled: true, ilk: "SIMD"});
-        c.dex = DeployTypes.DexSpec({
-            enabled: true, vaultA: SIMD, vaultB: SINFER, sqrtPriceX96: 0, marketPoolId: INFER_IMD_POOL_ID
-        });
-        // Off in the FULL config until the full launch: the beta registers it (BetaConfig) on its own seat leaves.
-        c.seats = seatSpec(false, N, N, F_ETH);
-        c.backstop = backstopSpec(SIMD_LINE_TARGET);
+        c.backstop = backstopSpec();
         c.chain.chainId = 1; // no Pulse (Chainlink-priced mainnet needs none)
+        // The token is always built with this chain's endpoint (ImdUSD.lzEndpoint); the bridge itself is EthConfig's.
+        c.bridge = DeployTypes.BridgeSpec({enabled: false, endpoint: LzChains.ethereum().endpoint});
         // The full config is UNCAPPED (explicit; only the beta config is capped): its per-type lines are the limit.
         // A cap set at genesis can never be removed (Parameters), so a full launch that wants one decides it here.
         (c.chain.capped, c.chain.chainLine) = (false, 0);
@@ -514,58 +273,16 @@ library MainnetConfig {
     }
 
     /// @notice On mainnet: the blue sleeve bids on ETH, wstETH, cbBTC, WBTC and the two staked stables (six
-    /// tokens of the sleeve's MAX_TOKENS 10: four slots stay free for later blue collateral); the edge sleeve on sIMD, with a bootstrap allowance of the sIMD line TARGET (the
-    /// genesis line is 0 in the beta: a 0 bootstrap would shut sIMD until the sleeve filled). Held USDC/USDT are not covered
-    /// (they are $1 collateral the caller path clears at no loss). Daily sale limits,
-    /// roughly $100k-200k of each token at 2026-11 prices.
-    function backstopSpec(uint256 simdBootstrap) internal pure returns (DeployTypes.BackstopSpec memory b) {
+    /// tokens of the sleeve's MAX_TOKENS 10: four slots stay free for later blue collateral).
+    function backstopSpec() internal pure returns (DeployTypes.BackstopSpec memory b) {
         b.enabled = true;
-        b.edgePremium = 0.2e18; // 20% of edge-type interest to the edge sleeve
-        b.maxSlippageBps = 200;
-        // The Allocator's freezer from genesis (audit wave 1) is the Safe: there is no separate freezer key.
-        // The four discretionary Allocator jobs are rule-driven, so no keeper key routes protocol funds and nothing needs a
-        // faster stop than the Safe; each action's daily bucket bounds a loss until it signs. The protocol's watcher alerts.
-        b.freezer = GOVERNANCE_SAFE;
-        b.ilks = new DeployTypes.SleeveIlk[](7);
-        b.ilks[0] = DeployTypes.SleeveIlk("ETH", false, 0, 50e18);
-        b.ilks[1] = DeployTypes.SleeveIlk("WSTETH", false, 0, 40e18);
-        b.ilks[2] = DeployTypes.SleeveIlk("CBBTC", false, 0, 2e8);
-        b.ilks[3] = DeployTypes.SleeveIlk("WBTC", false, 0, 2e8);
-        b.ilks[4] = DeployTypes.SleeveIlk("S-USDS", false, 0, 200_000e18);
-        b.ilks[5] = DeployTypes.SleeveIlk("S-USDC-STEAKHOUSE", false, 0, 200_000e18);
-        // sIMD shares: ~1.25e5 raw shares per IMD (Treasury 114.5M shares ~ 913 IMD, 2026-10): 1e27 ~ 8k IMD a day.
-        b.ilks[6] = DeployTypes.SleeveIlk("SIMD", true, uint128(simdBootstrap), 1e27);
-    }
-
-    /// @notice SEAT at the launch limits (25 seats, 3 per borrower, mat 250%, rate floor 8%, not redeemable,
-    /// skew 25%, 10% fee on rewards). Feed indices are nodes of the same config.
-    function seatSpec(bool enabled, uint8 median, uint8 spot, uint8 ethUsd)
-        internal
-        pure
-        returns (DeployTypes.SeatSpec memory s)
-    {
-        s.enabled = enabled;
-        s.ilk = "SEAT";
-        s.nft = IDMD;
-        s.adapter = IMD_AGENT_ADAPTER;
-        s.maxSeats = 25;
-        s.perBorrower = 3;
-        (s.median, s.spot, s.ethUsd) = (median, spot, ethUsd);
-        s.risk = ParametersBase.Risk({
-            mat: 2.5e18,
-            chop: 0.1e18,
-            cut: 0.5e18,
-            chip: 0.1e18,
-            rateFloor: 0.08e18,
-            yieldFee: 0.1e18,
-            skew: 0.25e18,
-            pegFloor: 0,
-            line: 40_000e18, // 25 x $4,000 x 40%; the 25-seat count binds first
-            dust: 100e18,
-            redeemFloor: 0.005e18,
-            redeemDivisor: 4,
-            redeemCap: 0
-        });
+        b.ilks = new DeployTypes.SleeveIlk[](6);
+        b.ilks[0] = DeployTypes.SleeveIlk("ETH");
+        b.ilks[1] = DeployTypes.SleeveIlk("WSTETH");
+        b.ilks[2] = DeployTypes.SleeveIlk("CBBTC");
+        b.ilks[3] = DeployTypes.SleeveIlk("WBTC");
+        b.ilks[4] = DeployTypes.SleeveIlk("S-USDS");
+        b.ilks[5] = DeployTypes.SleeveIlk("S-USDC-STEAKHOUSE");
     }
 
     // ---------------------------------------------------------------- builders
@@ -592,42 +309,16 @@ library MainnetConfig {
         n.b = b;
     }
 
-    function _live(address manager, bytes32 poolId, bool baseIsToken0) private pure returns (DeployTypes.FeedNode memory n) {
-        n.kind = DeployTypes.LIVE_POOL;
-        n.source = manager;
-        n.poolId = poolId;
-        n.passOneE18 = baseIsToken0;
-    }
-
-    function _proven(address manager, bytes32 poolId, bool baseIsToken0, uint256 maxAge)
-        private
-        pure
-        returns (DeployTypes.FeedNode memory n)
-    {
-        n.kind = DeployTypes.PROVEN_POOL;
-        n.source = manager;
-        n.poolId = poolId;
-        n.passOneE18 = baseIsToken0;
-        n.maxAge = maxAge;
-    }
-
-    function _swarm(uint8 kind, uint256 maxAge) private pure returns (DeployTypes.FeedNode memory n) {
-        n.kind = kind;
-        n.maxAge = maxAge;
-        n.cap = SWARM_CAP_BPS;
-    }
-
     function _ilk(
         bytes32 ilk,
         address token,
         uint8 median,
         uint8 spot,
-        uint8 nhi,
         uint8 yieldRate,
         address peg,
         ParametersBase.Risk memory risk
     ) private pure returns (DeployTypes.IlkSpec memory s) {
-        s = DeployTypes.IlkSpec(ilk, token, median, spot, nhi, yieldRate, peg, DeployTypes.NONE, true, risk);
+        s = DeployTypes.IlkSpec(ilk, token, median, spot, yieldRate, peg, true, risk);
     }
 
     function _r(uint64 mat, uint64 chop, uint64 rateFloor, uint64 yieldFee, uint128 line)
@@ -647,8 +338,7 @@ library MainnetConfig {
             line: line,
             dust: 100e18,
             redeemFloor: 0.005e18,
-            redeemDivisor: 4,
-            redeemCap: 0
+            redeemDivisor: 4
         });
     }
 
@@ -663,42 +353,25 @@ library MainnetConfig {
     function _stable(uint64 chop, uint64 yieldFee, uint128 line) private pure returns (ParametersBase.Risk memory r) {
         r = _r(1.08e18, chop, 0.005e18, yieldFee, line);
         r.pegFloor = 0.98e18;
-        r.redeemFloor = 0.001e18;
-        r.redeemDivisor = 8;
-    }
-
-    function _held(uint128 line) private pure returns (ParametersBase.Risk memory r) {
-        r = _r(1.05e18, 0.03e18, 0.005e18, 0, line);
-        r.pegFloor = 0.98e18;
-        r.redeemFloor = 0.001e18;
+        r.redeemFloor = 0.005e18; // at the stable module's top exit fee (0.5%), so a stable type is not redeemed while the module holds reserve
         r.redeemDivisor = 8;
     }
 }
 
 /// @notice The capped live beta: the full mainnet config with only these
 /// changes, so every feed, address and risk value other than the ceilings is the confirmed full-launch one.
-///   - debt ceilings: ETH/wstETH 50k each, cbBTC/WBTC 25k each, sIMD 50k, sUSDS/Steakhouse USDC 12.5k each,
-///     USDC/USDT (held) 25k each, PEG positions 25k: 300k in total (PEG counts in the chain cap, so its line
-///     is inside the budget, carved from the two yield-stable lines; the seat type's 40k sits on top, bounded by its
-///     25-seat count and by the 300k chain cap);
+///   - debt ceilings: ETH/wstETH 50k each, cbBTC/WBTC 25k each, sUSDS/Steakhouse USDC 12.5k each,
+///     175k in total (the PEG type's 25k, the held USDC/USDT 50k and sIMD's 50k left with the strip, not re-allotted;
+///     the 300k chain cap is above it);
 ///   - migrator line 0 (`migratorClosed`): v1 -> v2 opens later, through the timelock;
 ///   - flash-mint cap 100k;
 ///   - chain-wide debt cap 300k at genesis (`chain.capped`; full: uncapped);
 ///   - redemption divisor 16 on ETH/wstETH/cbBTC/WBTC (full: 4);
-///   - no liquidation grace on sIMD (`graceOff`: Parameters.maxLull 0; full: v1's 6h NHI schedule);
-///   - SEATS ON: two new swarm leaves (seat median + spot,
-///     nodes F_SEAT_MEDIAN / F_SEAT_SPOT appended to the feed list), SeatFeed reading the median's figure as sales7d,
-///     the launch limits (25 seats, 3 per borrower, mat 250%, line 40k). Deployed with EMPTY legs: the type prices at
-///     0 (no borrowing) until the deployment relays the first median + spot;
-///   - modules OFF: LoopVault (swarm design review + keeper wiring pending) and the Compound DEX.
-///     PegLPVault is ON from day 1 (`lpVault.enabled` below).
 /// Unchanged from the full config and already the beta values: keeper cap 0 at genesis (the script never sets it),
 /// savings share 35%, no fee-note series (FeeNotes is deployed dormant: a series opens only through the timelock),
 /// below-peg reserve empty at genesis (any USDC seed is a post-deploy governance act).
 library BetaConfig {
-    uint256 internal constant TOTAL_LINES = 300_000e18; // incl. the sIMD line opened on day 7 and the PEG line
-    uint128 internal constant SIMD_LINE_TARGET = 50_000e18;
-    uint128 internal constant PEG_LINE = 25_000e18;
+    uint256 internal constant TOTAL_LINES = 300_000e18; // the chain line; the type lines sum to 175k
     uint64 internal constant BLUE_REDEEM_DIVISOR = 16;
 
     function get() internal pure returns (DeployTypes.Config memory c) {
@@ -706,61 +379,23 @@ library BetaConfig {
         c.flashCap = 100_000e18;
         c.migratorClosed = true;
         // A chain-wide debt cap of 300k at genesis (Parameters.setGenesisChainLine; Ledger._checkLines counts
-        // Σ debt + bad debt of every type on each borrow). The type lines, PEG included, sum to 250k at genesis
-        // and 300k once the day-7 sIMD line reaches its 50k target; 340k with the seat type's 40k, where the chain line binds.
+        // Σ debt + bad debt of every type on each borrow). The type lines sum to 175k.
         // Raising it is SET_CHAIN_LINE (48h); it can never be removed.
         (c.chain.capped, c.chain.chainLine) = (true, TOTAL_LINES);
-        // The edge bootstrap's genesisLine = the beta's sIMD target. It falls linearly to 0 over 60 days from the genesis
-        // listing (Backstop.bootstrap), so on day 7 it is 50k x 53/60 (~44.2k), on day 20 ~33.3k, on day 60 zero.
-        c.backstop = MainnetConfig.backstopSpec(SIMD_LINE_TARGET);
-        // sIMD is bitten as soon as it is marked in the beta (no 6h grace). Restoring the grace is a
-        // SET_MAX_LULL proposal (48h), no redeploy.
-        c.graceOff = true;
+        c.backstop = MainnetConfig.backstopSpec();
         _line(c, "ETH", 50_000e18);
         _line(c, "WSTETH", 50_000e18);
         _line(c, "CBBTC", 25_000e18);
         _line(c, "WBTC", 25_000e18);
         _line(c, "S-USDS", 12_500e18);
         _line(c, "S-USDC-STEAKHOUSE", 12_500e18);
-        // D2: the sIMD line opens on day 7, in the same Safe batch as the keeper cap, at
-        // min(SIMD_LINE_TARGET, what D1 allows on the depth posted that day). 0 at genesis.
-        _line(c, "SIMD", 0);
-        _line(c, "USDC", 25_000e18);
-        _line(c, "USDT", 25_000e18);
-        c.pegPositions.risk.line = PEG_LINE; // inside the 300k (full config 50k)
         // The blue types' redemption base rate rises 4x slower in the beta (divisor 4 -> 16, the bound in
         // Parameters.MAX_REDEEM_DIVISOR): with small lines, one redemption is a large share of supply and would pin the
-        // fee near its 5% cap. Stables stay 8, sIMD 2. The full config keeps 4.
+        // fee near its 5% cap. Stables stay 8. The full config keeps 4 (not decided for the full launch).
         _divisor(c, "ETH", BLUE_REDEEM_DIVISOR);
         _divisor(c, "WSTETH", BLUE_REDEEM_DIVISOR);
         _divisor(c, "CBBTC", BLUE_REDEEM_DIVISOR);
         _divisor(c, "WBTC", BLUE_REDEEM_DIVISOR);
-        // F2: PegLPVault ON in the beta from day 1, deployed in stage 4 exactly as the full config does.
-        c.loopVault.enabled = false;
-        c.dex.enabled = false;
-        _seats(c);
-    }
-
-    uint8 internal constant F_SEAT_MEDIAN = 23; // appended after MainnetConfig's 23 nodes
-    uint8 internal constant F_SEAT_SPOT = 24;
-    /// @dev Both legs are refreshed about daily (2 x 0.5 IMD); a day and two hours of life covers one missed slot.
-    uint256 internal constant SEAT_MAX_AGE = 26 hours;
-    /// @dev Per-epoch move caps of the leaves (SwarmFeed). The median also has SeatFeed's 20%-per-update fall cap.
-    uint256 internal constant SEAT_MEDIAN_CAP_BPS = 3_000;
-    uint256 internal constant SEAT_SPOT_CAP_BPS = 5_000;
-
-    function _seats(DeployTypes.Config memory c) private pure {
-        DeployTypes.FeedNode[] memory f = new DeployTypes.FeedNode[](c.feeds.length + 2);
-        for (uint256 i; i < c.feeds.length; ++i) f[i] = c.feeds[i];
-        require(c.feeds.length == F_SEAT_MEDIAN, "beta: seat node index");
-        f[F_SEAT_MEDIAN].kind = DeployTypes.SWARM_SEAT_MEDIAN;
-        f[F_SEAT_MEDIAN].maxAge = SEAT_MAX_AGE;
-        f[F_SEAT_MEDIAN].cap = SEAT_MEDIAN_CAP_BPS;
-        f[F_SEAT_SPOT].kind = DeployTypes.SWARM_SEAT_SPOT;
-        f[F_SEAT_SPOT].maxAge = SEAT_MAX_AGE;
-        f[F_SEAT_SPOT].cap = SEAT_SPOT_CAP_BPS;
-        c.feeds = f;
-        c.seats = MainnetConfig.seatSpec(true, F_SEAT_MEDIAN, F_SEAT_SPOT, MainnetConfig.F_ETH);
     }
 
     error UnknownBetaIlk(bytes32 ilk);
@@ -781,15 +416,69 @@ library BetaConfig {
     }
 }
 
-/// @notice Robinhood Chain (chainId 4663, LayerZero eid 30416): the 3a core. Every address was read on chain
+/// @notice ETHEREUM LAUNCH CONFIG (BetaConfig and MainnetConfig collapse into this for the launch; the two older
+/// libraries stay for the one-run fork suites). The full mainnet config with: every core line 0 at genesis (file C1
+/// raises them once the stable module is seeded), fixed loans (stage 6), the ImdBridge deployed (stage 7: not a minter, no path), the blue
+/// redemption divisor of the beta (16; OPEN) and the launch files' numbers. Every cap below is a PLACEHOLDER.
+library EthConfig {
+    address internal constant SIMD = 0x9Efa934D9fAd4AE28c998a40195646b965a97247; // StakedIMD (renounced, not a proxy)
+    /// @notice Ethereum's chain line (an internal review: a line at genesis). Without one Ethereum would be uncapped FOR
+    /// GOOD (a chain line can only be set before the seal; SET_CHAIN_LINE moves an existing one, 48 h, <= 50M), and a
+    /// compromised Safe's ADD_ILK of a type it controls would mint without a ceiling after 48 h. 300,000 = the beta's.
+    uint256 internal constant CHAIN_LINE = 300_000e18; // PLACEHOLDER(eth: Ethereum chain line, 300,000 as the beta)
+
+    function get() internal pure returns (DeployTypes.Config memory c) {
+        DeployTypes.Config memory beta = BetaConfig.get();
+        c = MainnetConfig.get();
+        c.flashCap = beta.flashCap; // PLACEHOLDER(eth: flash mint cap, the beta's)
+        c.migratorClosed = true;
+        c.bridge.enabled = true;
+        (c.chain.capped, c.chain.chainLine) = (true, CHAIN_LINE); // set at genesis (stage 3); raisable by SET_CHAIN_LINE
+        c.chain.exoticMargin = 15_000e18; // PLACEHOLDER(eth: exotic margin 15k = 10% of the 150k exotic cap, Parameters genesis)
+        c.launch.lines = new uint128[](c.ilks.length);
+        for (uint256 i; i < c.ilks.length; ++i) {
+            c.launch.lines[i] = beta.ilks[i].risk.line; // C1's first lines: the beta's. PLACEHOLDER(eth: core first lines in file C1, the beta's)
+            c.ilks[i].risk.redeemDivisor = beta.ilks[i].risk.redeemDivisor;
+            c.ilks[i].risk.line = 0; // nothing borrowable at genesis
+        }
+        // PLACEHOLDERS: 30k seed minimum (a replay of one v1-size depeg; 25k -> 30k so the
+        // bridge's within-delay sum into Ethereum, 2 x 15,000, stays under it); hub rows inside the hub's numbers
+        // (total 300k, exotic 150k): module = Σ its leg caps (150k, not exotic), house 50k, Migrator 25k (small, O4).
+        c.launch.seedMin = 30_000e18; // PLACEHOLDER(eth: stable module seed minimum 30k, files C1/H2)
+        c.launch.moduleCap = 150_000e18; // PLACEHOLDER(eth: module hub row 150k, file H1)
+        (c.launch.houseCap, c.launch.houseReserveBps) = (50_000e18, 2_000); // PLACEHOLDER(eth: house hub row 50k / reserve 20%, file H2)
+        c.launch.migratorCap = 25_000e18; // PLACEHOLDER(eth: Migrator hub row 25k, file H4)
+        // Fixed loans (the starting set; SETTINGS FOR GOVERNANCE): cap 10,000, half the fee to the hub's reserve;
+        // $0.70 per IMD (0.4 x the 30-day low of 2026-11-21: the Safe lowers it to the day's figure in file FL before it
+        // affirms, so a stale number here only means "lower"); 14 days, 24 h grace, 1.0% up front, 3 extensions; sale from
+        // 8x halving every 6 h to 0.5x, 72 h; 1,000 a day, 3,000 per affirm, 50 the least, affirm every 7 days.
+        (c.launch.fixedCap, c.launch.fixedReserveBps) = (10_000e18, 5_000); // PLACEHOLDER(eth: fixed loans hub row 10k / reserve 50%, file H2)
+        // PLACEHOLDER(eth: fixed loans starting numbers below: lend price in the constructor, terms, limits)
+        c.fixedLoans = DeployTypes.FixedSpec({
+            collateral: SIMD,
+            lendPrice: 0.7e18,
+            terms: FixedLoans.Terms({
+                term: 14 days,
+                grace: 24 hours,
+                feeBps: 100,
+                maxExtensions: 3,
+                startMultipleBps: 80_000,
+                halfLife: 6 hours,
+                saleLength: 72 hours,
+                floorBps: 5_000
+            }),
+            limits: FixedLoans.Limits({dailyLimit: 1_000e18, surgeLimit: 3_000e18, minDebt: 50e18, affirmEvery: 7 days})
+        });
+    }
+}
+
+/// @notice Robinhood Chain (chainId 4663; its LayerZero description and its path to Ethereum: script/LzPaths.sol): the 3a core. Every address was read on chain
 /// on 2026-10-21 (block 94,795,954 on two RPCs). Types: ETH, S-USDG (USDG staked on deposit into Steakhouse
-/// USDG), IMD (raw IMD OFT, priced from swarm attestations of the MAINNET median and spot, NHI-linked like sIMD), plus the 3b
-/// stock types; the imdUSD/USDG peg pool + PegHook and FeeNotes for USDG (dormant). No earn vaults, seats
+/// USDG). Day 1: the IMD type left the core (no 4663 IMD market on day 1).
+/// The imdUSD/USDG peg pool + PegHook and FeeNotes for USDG (dormant). No earn vaults
 /// or DEX; no v1 to migrate. Ceilings are PROPOSED values, subject to governance sign-off.
 library RobinhoodConfig {
     uint256 internal constant CHAIN_ID = 4663;
-    uint32 internal constant EID = 30416;
-    uint32 internal constant MAINNET_EID = 30101;
 
     // tokens (docs.robinhood.com/chain/contracts + chain)
     address internal constant WETH = 0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73;
@@ -800,8 +489,6 @@ library RobinhoodConfig {
     // Chainlink (reference-data-directory feeds-robinhood-mainnet.json): 8 decimals, 24h heartbeat, 0.5% deviation
     address internal constant CL_ETH_USD = 0x78F3556b67E17Df817D51Ef5a990cDaF09E8d3A9;
     address internal constant CL_USDG_USD = 0x61B7e5650328764B076A108EFF5fa7282a1B9aD2;
-    // LayerZero V2 (metadata.layerzero-api.com)
-    address internal constant LZ_ENDPOINT = 0x6F475642a6e85809B1c36Fa62763669b1b48DD5B;
     /// @notice Uniswap v4 PoolManager on 4663 (sdk-core ROBINHOOD_ADDRESSES; 24,010 bytes of code, owner 0x2BAD…46CD, read
     /// 2026-10-24). The peg pool imdUSD/USDG lives here with the PegHook (fee 0.01%, tick spacing 1, opened at $1).
     address internal constant UNIV4_POOL_MANAGER = 0x8366a39CC670B4001A1121B8F6A443A643e40951;
@@ -812,59 +499,33 @@ library RobinhoodConfig {
     address internal constant PLANE_INTAKE_DELIVERY = 0xCE0E6a670AA75E161d02aca3C7F00B94cA428CCb;
 
     /// @notice The governance Safe on 4663: THE MAINNET SAFE'S ADDRESS, created on 4663 by the same factory, singleton,
-    /// initializer and salt (script/launch/Safe4663.s.sol: same owners and threshold, 2 of 3). It has NO CODE on
-    /// 4663 until the signers send Safe4663's two transactions; every launch path (launch.sh, DeployRobinhood) refuses a governor
+    /// initializer and salt (script/launch/SafeEverywhere.s.sol, 1207-LAUNCH: same owners and threshold, 2 of 3). It has NO CODE on
+    /// 4663 until its two transactions are sent; every launch path (launch.sh, DeployRobinhood) refuses a governor
     /// with no code, so nothing deploys against it before then, and an EOA can never be the governor.
     address internal constant GOVERNANCE_SAFE = 0xbeFd108085613662356aa26A2466Ad3426DA9C32;
 
     bytes4 internal constant CONVERT = bytes4(keccak256("convertToAssets(uint256)"));
     uint256 internal constant CAP = uint256(0.001e18) / 1 days; // share-rate growth cap, 0.1%/day
     uint256 internal constant CL_MAX_AGE = 1 days + 1 hours; // the 4663 feeds' heartbeat is 24h (mainnet ETH/USD: 1h)
-    /// @notice The IMD type's TARGET line and chop. E2: mainnet's depth rule counts this line (Parameters.otherImdLines,
-    /// MainnetConfig sets it to IMD_LINE at genesis), so the later raise on 4663 needs no mainnet act. Any raise ABOVE 3,000:
-    /// RAISE THE MAINNET VALUE FIRST (SET_OTHER_IMD, 48h), then this chain's line (the operator runbook, not public).
-    uint128 internal constant IMD_LINE = 3_000e18;
-    /// @notice The IMD line AT GENESIS = 0: the type is listed but borrows nothing until the three 4663 IMD
-    /// swarm feeds have been seeded and checked against mainnet for a few days; then the Safe raises it to IMD_LINE with the
-    /// timelocked SET_RISK in `imdLineRaise` (48h). Facts behind the caution (read 2026-11-15): 61,977 IMD exist on 4663;
-    /// ~$201k sits in the v4 IMD/ETH pool on mainnet (DexScreener), the only market the price legs attest; the IMD OFT's owner
-    /// is 0x047F...54B7, an EOA that can set peers and so mint IMD on 4663 with no delay.
-    uint128 internal constant IMD_LINE_GENESIS = 0;
-    uint64 internal constant IMD_CHOP = 0.2e18;
 
     // ---- chain-risk caps, PROPOSED
     /// @notice 10% of Ethereum debt, as an absolute number. v2 Ethereum is not live, so 10% of the beta's 300k of
-    /// lines (BetaConfig.TOTAL_LINES); the Safe moves it with Ethereum's debt through SET_CHAIN_LINE (48h, <= 50M).
-    uint256 internal constant CHAIN_LINE = 30_000e18;
-    /// @notice The most that may leave 4663 per window (refilling at that per day: up to ~2x inside any 24h, the
-    /// limiter's decaying form, audit wave 4). Mainnet's inbound from 4663 mirrors it (robinhoodPathOnMainnet).
-    /// 50,000 both ways: the LOSS bound on a forged inbound stream no longer comes from this limit but from
-    /// the inbound delay (a per-path INSTANT cap, 5,000/day, mints at once; anything above
-    /// it queues and is claimable after 12 h, where the Safe can stop it). The inbound delay carries the rule instant cap x 4
-    /// (the 72 h HOLD_TIME response: available + 3 refills) <= CHAIN_LINE. The 10,000 / 5,000 of wave 4 and before wave 5
-    /// were this limit doing the cap's job. RULE pinned here (test/unit/AuditW5BridgeInboundResponse.t.sol): both paths'
-    /// limits mirror each other and are within ImdBridge.MAX_LIMIT.
-    uint256 internal constant OUT_LIMIT = 50_000e18;
-    /// @notice The inbound (mint) limit into 4663; mainnet's outbound to 4663 mirrors it, so a send the 4663 side would
-    /// refuse is refused at the source. 50,000 (see OUT_LIMIT for where the loss bound now lives).
-    uint256 internal constant IN_LIMIT = 50_000e18;
-    uint256 internal constant LIMIT_WINDOW = 1 days;
-
+    /// lines (BetaConfig.TOTAL_LINES) was 30,000; RAISED to 50,000 so the bridge's weekend instant forgery
+    /// (instant cap 10,000 x 4 = 40,000, test/unit/LzAggregate.t.sol) stays under it. The Safe moves it with Ethereum's debt
+    /// through SET_CHAIN_LINE (48h, <= 50M).
+    uint256 internal constant CHAIN_LINE = 50_000e18; // PLACEHOLDER(robinhood: 4663 chain line 50k, set at genesis)
     // feed node indices
     uint8 internal constant F_ETH = 0;
     uint8 internal constant F_USDG = 1;
     uint8 internal constant F_SUSDG = 2;
-    uint8 internal constant F_IMD_ETH = 3; // swarm median, wei per 1e18 IMD (mainnet window)
-    uint8 internal constant F_IMD_ETH_SPOT = 4; // swarm spot
-    uint8 internal constant F_NHI = 5; // swarm NHI
-    uint8 internal constant F_IMD_USD = 6;
-    uint8 internal constant F_IMD_USD_SPOT = 7;
 
     function get() internal pure returns (DeployTypes.Config memory c) {
         c.governor = GOVERNANCE_SAFE;
-        c.v1 = address(0); // no imdUSD v1 on 4663: the migrator is deployed closed (line 0) and stays inert
+        c.v1 = address(0); // no imdUSD v1 on 4663: the migrator is deployed with no hub row and stays inert
         c.migratorClosed = true;
-        c.flashCap = 100_000e18;
+        // Minter hub constructor numbers on 4663: PLACEHOLDERS (settings for governance).
+        c.hub = DeployTypes.Hub({totalCap: 30_000e18, exoticCap: 30_000e18, exoticFloor: 30_000e18, reserveMultiple: 3});
+        c.flashCap = 100_000e18; // PLACEHOLDER(robinhood: flash mint cap 100k)
         c.savingsShare = 0.35e18;
         // the peg hook on imdUSD/USDG (keeper cap 0 and reserve empty at genesis, as on mainnet) + FeeNotes sold for USDG
         c.poolManager = UNIV4_POOL_MANAGER;
@@ -872,52 +533,38 @@ library RobinhoodConfig {
         // USDG/USD: "USDG / USD", 8 decimals, 24h heartbeat (read on 4663 2026-10-28: 0.99995, updated 10.8h before)
         c.pegQuoteFeed = CL_USDG_USD;
         c.pegQuoteFeedMaxAge = CL_MAX_AGE;
+        // The stable module on 4663: one leg, USDG, idle (the cap is a PLACEHOLDER).
+        c.stableLegs = new DeployTypes.StableLeg[](1);
+        c.stableLegs[0] = DeployTypes.StableLeg(
+            USDG, CL_USDG_USD, uint32(CL_MAX_AGE), bytes4(keccak256("isFrozen(address)")), 50_000e18, 12_500e18, 25_000e18, address(0), 0
+        ); // PLACEHOLDER(robinhood: USDG leg cap 50k / daily 12.5k / target 25k, StableModule constructor)
 
-        c.feeds = new DeployTypes.FeedNode[](8);
+        c.feeds = new DeployTypes.FeedNode[](3);
         c.feeds[F_ETH] = _cl(CL_ETH_USD, 18);
         c.feeds[F_USDG] = _cl(CL_USDG_USD, 6);
         c.feeds[F_SUSDG] = _node(DeployTypes.RATE, STEAKHOUSE_USDG, 0, F_USDG, 0);
         c.feeds[F_SUSDG].selector = CONVERT;
         c.feeds[F_SUSDG].passOneE18 = true;
         c.feeds[F_SUSDG].cap = CAP;
-        // v2-native SwarmFeed legs deployed EMPTY here (priced 0 until their first relayed attestation, bought with consumer
-        // chain 4663): median + spot of the MAINNET IMD/ETH market, live 1h, and NHI live 1 day, each capped at 20% per epoch
-        // (the same parameters as v1's mainnet feeds, read 2026-10-21). Both price legs are attested (no proven/live leg on
-        // 4663), so a compromised attester or wrong majority moves both, within the epoch cap: hence line 0 at genesis.
-        c.feeds[F_IMD_ETH] = _node(DeployTypes.SWARM_PRICE, address(0), 1 hours, 0, 2000);
-        c.feeds[F_IMD_ETH_SPOT] = _node(DeployTypes.SWARM_SPOT, address(0), 1 hours, 0, 2000);
-        c.feeds[F_NHI] = _node(DeployTypes.SWARM_NHI, address(0), 1 days, 0, 2000);
-        c.feeds[F_IMD_USD] = _node(DeployTypes.PRODUCT, address(0), 0, F_IMD_ETH, 0);
-        c.feeds[F_IMD_USD].b = F_ETH;
-        c.feeds[F_IMD_USD_SPOT] = _node(DeployTypes.PRODUCT, address(0), 0, F_IMD_ETH_SPOT, 0);
-        c.feeds[F_IMD_USD_SPOT].b = F_ETH;
 
         uint8 N = DeployTypes.NONE;
-        c.ilks = new DeployTypes.IlkSpec[](3);
-        c.ilks[0] = DeployTypes.IlkSpec("ETH", WETH, F_ETH, F_ETH, N, N, address(0), N, true, _r(1.4e18, 0.1e18, 0.01e18, 0, 20_000e18));
+        c.ilks = new DeployTypes.IlkSpec[](2);
+        c.ilks[0] = DeployTypes.IlkSpec("ETH", WETH, F_ETH, F_ETH, N, address(0), true, _r(1.4e18, 0.1e18, 0.01e18, 0, 20_000e18));
         ParametersBase.Risk memory sr = _r(1.08e18, 0.05e18, 0.005e18, 0.1e18, 20_000e18); // stable type; line <= 5% of TVL
         sr.pegFloor = 0.98e18;
-        sr.redeemFloor = 0.001e18;
+        sr.redeemFloor = 0.005e18; // (as `_stable` on Ethereum)
         sr.redeemDivisor = 8;
-        c.ilks[1] = DeployTypes.IlkSpec("S-USDG", STEAKHOUSE_USDG, F_SUSDG, F_SUSDG, N, F_SUSDG, CL_USDG_USD, N, true, sr);
-        // IMD: mat follows NHI (170-200%), chop 20% as sIMD, skew 10% (mainnet sIMD is 5%; this value
-        // is a judgement call, no 4663 analysis yet); NOT redeemable (no live pool leg to guard the payout),
-        // so a 5% floor rate; a small line (no IMD market on 4663: a liquidator bridges the IMD home to sell it).
-        c.ilks[2] = DeployTypes.IlkSpec("IMD", IMD, F_IMD_USD, F_IMD_USD_SPOT, F_NHI, N, address(0), N, false, imdRisk(IMD_LINE_GENESIS));
+        c.ilks[1] = DeployTypes.IlkSpec("S-USDG", STEAKHOUSE_USDG, F_SUSDG, F_SUSDG, F_SUSDG, CL_USDG_USD, true, sr);
 
         c.chain = DeployTypes.ChainSpec({
-            chainId: CHAIN_ID, pulse: true, pulseGap: 15 minutes, pulseGrace: 1 hours, capped: true, chainLine: CHAIN_LINE
+            chainId: CHAIN_ID, pulse: true, pulseGap: 15 minutes, pulseGrace: 1 hours, capped: true, chainLine: CHAIN_LINE, exoticMargin: 0
         });
-        c.bridge = DeployTypes.BridgeSpec({enabled: true, endpoint: LZ_ENDPOINT});
-        // On 4663 the blue sleeve bids on ETH and S-USDG. IMD is NOT covered: there is no IMD market on 4663
-        // (a liquidator bridges IMD home to sell it), so a sleeve holding IMD could not unwind; IMD keeps the caller path.
-        // The edge sleeve is deployed EMPTY (no edge type; premium 0) so a later type can be listed by ADD_SLEEVE_ILK.
+        c.bridge = DeployTypes.BridgeSpec({enabled: true, endpoint: LzChains.robinhood().endpoint});
+        // the blue sleeve bids on ETH and S-USDG.
         c.backstop.enabled = true;
-        c.backstop.maxSlippageBps = 200;
         c.backstop.ilks = new DeployTypes.SleeveIlk[](2);
-        c.backstop.ilks[0] = DeployTypes.SleeveIlk("ETH", false, 0, 10e18);
-        c.backstop.ilks[1] = DeployTypes.SleeveIlk("S-USDG", false, 0, 50_000e18);
-        c.stocks = stocks();
+        c.backstop.ilks[0] = DeployTypes.SleeveIlk("ETH");
+        c.backstop.ilks[1] = DeployTypes.SleeveIlk("S-USDG");
     }
 
     // ---- stock tokens. Tokens: Robinhood's asset registry (api.robinhood.com/rhj/assets, the source
@@ -945,78 +592,8 @@ library RobinhoodConfig {
     /// @notice The stock-token registry (AccessControlledRegistry + beacon): global pause, blocklist (`isBlocked`).
     address internal constant STOCK_REGISTRY = 0xe10b6f6B275de231345c20D14Ab812db62151b00;
 
-    /// @notice Stock + SGOV debt within 25% of the chain line: 7,500 of the 30k genesis chain line; the Safe
-    /// moves it with the chain line (SET_GROUP_LINE, 48h). Since AAPL (2026-10-24) the per-type lines sum to 8,250, so the
-    /// group line binds before every type is full (the group line is kept at chain line / 4).
-    uint8 internal constant STOCK_GROUP = 1;
-    uint256 internal constant STOCK_GROUP_LINE = CHAIN_LINE / 4;
-
-    /// @notice The allowlisted types (step 0-1). mat = (1 + chop) / ((1 - p99.9 closed-market gap) x auction floor), rounded up
-    /// to 5% plus 5% for the feed's 0.5% band and the auction hour (weekend-gap study, 2000-2026). CRCL and SPCX have under 2 years of
-    /// history, so the single-stock default (200%) stands. AAPL: measured mat, line 750.
-    function stocks() internal pure returns (DeployTypes.StocksSpec memory s) {
-        s.usdg = USDG;
-        s.group = STOCK_GROUP;
-        s.groupLine = STOCK_GROUP_LINE;
-        // Audit wave 5 (medium): no growth cap on a StockVault's share rate. It rises only with real stock (a reissue the
-        // issuer makes after a burn, forfeited to the holders who stayed), and a 0.1%/day cap priced those holders' custody at
-        // 2/3 of what it redeems for for ~500 days while liquidation takers redeemed the difference. A fall is live as before.
-        s.rateCap = RATE_UNCAPPED;
-        (s.closedDays, s.earlyDays) = nyse2026to2028();
-        s.types = new DeployTypes.StockSpec[](9);
-        s.types[0] = _stock("STOCK-SPY", SPY, CL_SPY, 1.4e18, 2_500e18);
-        s.types[1] = _stock("STOCK-NVDA", NVDA, CL_NVDA, 1.5e18, 1_000e18);
-        s.types[2] = _stock("STOCK-TSLA", TSLA, CL_TSLA, 1.5e18, 1_000e18);
-        s.types[3] = _stock("STOCK-USO", USO, CL_USO, 1.45e18, 750e18);
-        s.types[4] = _stock("STOCK-MSTR", MSTR, CL_MSTR, 1.75e18, 500e18);
-        s.types[5] = _stock("STOCK-CRCL", CRCL, CL_CRCL, 2e18, 250e18);
-        s.types[6] = _stock("STOCK-SPCX", SPCX, CL_SPCX, 2e18, 250e18);
-        // AAPL: p99.9 closed-market gap 9.9% (1,464 closures since 2000) -> formula 1.36 -> 1.40 -> 1.45 with the band.
-        s.types[7] = _stock("STOCK-AAPL", AAPL, CL_AAPL, 1.45e18, 750e18);
-        // SGOV: T-bill fund, no measurable weekend gap; penalty 5%, the auction ends at 97%, mat 115% (the stable-fund default).
-        s.types[8] = _stock("SGOV", SGOV, CL_SGOV, 1.15e18, 1_250e18);
-        s.types[8].risk.chop = 0.05e18;
-        s.types[8].risk.rateFloor = 0.04e18;
-        s.types[8].auctionFloor = 0.97e18;
-        // maxAge (every type: STOCK_MAX_AGE, set in _stock). History: wave 4 (low) raised SGOV 25 h -> 49 h (heartbeat-only:
-        // 3 of 114 rounds in session); wave 5 (low) SGOV -> 5 days (the weekend schedule); a review before wave 5b: the same
-        // schedule unpriced every QUIET ticker after one missed Sunday heartbeat, so all nine share the rule; a review before wave 5b: 6 days
-        // (the holiday calendar to 2027, a whole heartbeat of margin).
-    }
-
-    /// @notice maxAge of every stock type's MarketHoursFeed: the whole NYSE schedule with one missed heartbeat, plus a whole
-    /// heartbeat of margin. Measured on 4663 (the feeds' rounds and a calendar walk of their heartbeat schedule):
-    /// the heartbeat is a 24 h timer that fires only inside Robinhood's 24/5 session (20:00 New York on the eve of a trading
-    /// day to 20:00 on it) plus a print at its open; none over a weekend or holiday (SGOV: Thu 07-02 -> Sun 07-05 over July
-    /// 3, Thu 09-03 -> Mon 09-07 20:00 over Labor Day). So a QUIET ticker's standing answer before a closure is at worst the
-    /// eve's 20:00 print. Worst in-session age with one print missed, over this calendar 2026-11-20..2027-12-31: 115.9 h
-    /// (Mon 2026-12-28 15:55 from Wed 12-23 20:00: Christmas Friday; the same shape at New Year, Good Friday, July 5 and
-    /// Labor Day 2027); measured 06-21..11-20: SGOV 115.9 h (Tuesday after Labor Day), SPY 100.7 h, AAPL 70.4 h, the
-    /// others under 24 h (they print in session). Two missed: 139.9 h. 6 days = 144 h: 28 h over the one-missed worst (more
-    /// than a heartbeat: a late or shifted DON schedule is not a few hours of slack), and two missed still price. One value
-    /// for all nine: every ticker can have a quiet day. Trade-off: maxAge only detects a DEAD feed (a live one is held
-    /// within 0.5% by its deviation trigger); a dead feed prices up to 6 days, so the keeper's per-ticker calendar-time
-    /// silence alert (critical well before maxAge) is what catches one.
-    uint256 internal constant STOCK_MAX_AGE = 6 days;
-    /// @notice RateFeed.UNCAPPED: the stock types' RateFeeds follow the vault's live rate.
-    uint256 internal constant RATE_UNCAPPED = type(uint256).max;
-
-    function _stock(bytes32 ilk, address token, address agg, uint64 mat, uint128 line)
-        private
-        pure
-        returns (DeployTypes.StockSpec memory t)
-    {
-        t.ilk = ilk;
-        t.stock = token;
-        t.aggregator = agg;
-        t.maxAge = STOCK_MAX_AGE;
-        t.auctionTime = 1 hours;
-        t.auctionFloor = 0.9e18;
-        t.risk = _r(mat, 0.1e18, 0.05e18, 0, line);
-    }
-
     /// @notice NYSE closures and 13:00 closes from 2026-10-22 to the end of 2028, as UTC day numbers, from nyse.com/markets/
-    /// hours-calendars (read 2026-10-22). The Safe extends the calendar each year (MarketCalendar.SET_DAYS, 48h).
+    /// hours-calendars (read 2026-10-22). The Safe extends the calendar each year (MarketCalendar2.SET_DAYS, 48h).
     function nyse2026to2028() internal pure returns (uint32[] memory closed, uint32[] memory early) {
         uint32[21] memory c = [
             uint32(20783), 20812, 20819, 20836, 20864, 20903, 20969, 20987, 21004, 21067, 21147, 21176, 21200, 21235, 21288,
@@ -1029,192 +606,22 @@ library RobinhoodConfig {
         for (uint256 i; i < 5; ++i) early[i] = e[i];
     }
 
-    // ---- LayerZero libraries and the DVN SET (the IMD OFT's two DVNs on this path + P2P, 3 required =
-    // ImdBridge.MIN_REQUIRED_DVNS; P2P serves both chains (LayerZero metadata, V2, dstConfig
-    // set both ways, checked 2026-10-31) and is neither LayerZero nor the USDG issuer (Paxos). The endpoint's defaults are a
-    // dead DVN for a new OApp, so a path needs its own config before it sends).
-    address internal constant SEND_ULN = 0xC39161c743D0307EB9BCc9FEF03eeb9Dc4802de7;
-    address internal constant RECEIVE_ULN = 0xe1844c5D63a9543023008D332Bd3d2e6f1FE1043;
-    address internal constant LZ_EXECUTOR = 0x4208D6E27538189bB48E603D6123A94b8Abe0A0b;
-    address internal constant DVN_TWINSTAKE = 0x0Ffe02DF012299A370D5dd69298A5826EAcaFdF8; // sorted ascending
-    address internal constant DVN_P2P = 0x8ed0A851964604BB1b6b1a703F4c8234EE684d76;
-    address internal constant DVN_LZ_LABS = 0xd01ae6905d48315f7bE10C7330aeCF8360Ef5b12;
-    address internal constant M_SEND_ULN = 0xbB2Ea70C9E858123480642Cf96acbcCE1372dCe1;
-    address internal constant M_RECEIVE_ULN = 0xc02Ab410f0734EFa3F14628780e6e695156024C2;
-    address internal constant M_LZ_EXECUTOR = 0x173272739Bd7Aa6e4e214714048a9fE699453059;
-    address internal constant M_DVN_P2P = 0x06559EE34D85a88317Bf0bfE307444116c631b67; // sorted ascending
-    address internal constant M_DVN_LZ_LABS = 0x589dEDbD617e0CBcB916A9223F4d1300c294236b;
-    address internal constant M_DVN_TWINSTAKE = 0xa59BA433ac34D2927232918Ef5B2eaAfcF130BA5;
-    // 4663 -> mainnet: 20 (ImdBridge.MIN_CONFIRMATIONS_FROM_OTHER, LayerZero's Arbitrum-family default). The IMD
-    // OFT uses 5 (~1-2 s of sequencer soft confirmations), which the bridge now refuses.
-    uint64 internal constant CONF_FROM_4663 = 20;
-    uint64 internal constant CONF_FROM_MAINNET = 15; // mainnet -> 4663
-    /// @dev optionalDVNCount = NIL: no optional DVNs. 0 would mean "LayerZero's default optional set" (ULN302 merges it), which
-    /// ImdBridge refuses (audit wave 4).
-    uint8 internal constant NIL = 255;
 
-    struct UlnConfig {
-        uint64 confirmations;
-        uint8 requiredDVNCount;
-        uint8 optionalDVNCount;
-        uint8 optionalDVNThreshold;
-        address[] requiredDVNs;
-        address[] optionalDVNs;
-    }
-
-    struct ExecutorConfig {
-        uint32 maxMessageSize;
-        address executor;
-    }
-
-    /// @notice ImdBridge BATCH items for 4663's side of the mainnet path: executor + DVNs on the send library, DVNs on the
-    /// receive library. Append to the SET_PATH item in one BATCH proposal (one 48h window).
-    function lzConfig4663() internal pure returns (bytes memory send_, bytes memory receive_) {
-        (send_, receive_) = _lzConfig(
-            MAINNET_EID,
-            SEND_ULN,
-            RECEIVE_ULN,
-            LZ_EXECUTOR,
-            [DVN_TWINSTAKE, DVN_P2P, DVN_LZ_LABS],
-            CONF_FROM_4663,
-            CONF_FROM_MAINNET
-        );
-    }
-
-    /// @notice The same for mainnet's ImdBridge on its 4663 path.
-    function lzConfigMainnet() internal pure returns (bytes memory send_, bytes memory receive_) {
-        (send_, receive_) = _lzConfig(
-            EID,
-            M_SEND_ULN,
-            M_RECEIVE_ULN,
-            M_LZ_EXECUTOR,
-            [M_DVN_P2P, M_DVN_LZ_LABS, M_DVN_TWINSTAKE],
-            CONF_FROM_MAINNET,
-            CONF_FROM_4663
-        );
-    }
-
-    /// @notice ImdBridge BATCH items that PIN 4663's send and receive library for the mainnet path: without them
-    /// the OApp follows LayerZero's default library, and a default move would put it where it has no DVN config. Grace 0.
-    function lzLibraries4663() internal pure returns (bytes memory send_, bytes memory receive_) {
-        send_ = abi.encode(uint8(3), MAINNET_EID, SEND_ULN);
-        receive_ = abi.encode(uint8(4), MAINNET_EID, RECEIVE_ULN, uint256(0));
-    }
-
-    /// @notice The same pins on mainnet's ImdBridge for its 4663 path.
-    function lzLibrariesMainnet() internal pure returns (bytes memory send_, bytes memory receive_) {
-        send_ = abi.encode(uint8(3), EID, M_SEND_ULN);
-        receive_ = abi.encode(uint8(4), EID, M_RECEIVE_ULN, uint256(0));
-    }
-
-    /// @notice The inbound delay settings both paths launch with, set per path by ImdBridge.SET_DELAY
-    /// (kind 15) in the launch BATCH; the bridge also writes the same values at a path's first SET_PATH (its DEFAULT_*), so a
-    /// rule test pins these to them. Governable afterwards: loosening through the 48h timelock, tightening
-    /// instantly (`tighten`, which also takes the bulk-cancel cutoff); no bound on the cap and the breaker, the delay within [1 h, 7 days].
-    /// INSTANT_CAP: most imdUSD a path mints at once per day (decaying); a larger message, or one past what is left, waits.
-    uint256 internal constant INSTANT_CAP = 5_000e18;
-    /// CLAIM_DELAY: how long a queued transfer waits before anyone may claim it: the Safe's window to pause or cancel.
-    uint256 internal constant CLAIM_DELAY = 12 hours;
-    /// QUEUE_BREAKER: most imdUSD a path may queue in 4 UTC days before its claims stop until a timelocked RESET_BREAKER
-    /// (50,000 for whales: with no human action a 72 h weekend can lose 4 x 5,000 + 50,000 = 70,000, above the
-    /// 30,000 chain line, accepted; the line holds when the Safe acts within CLAIM_DELAY: 5,000 + 2,500 = 7,500).
-    uint256 internal constant QUEUE_BREAKER = 50_000e18;
-
-    /// @notice ImdBridge.SET_DELAY for the path from `srcEid`, at the launch values.
-    function delaySettings(uint32 srcEid) internal pure returns (bytes memory) {
-        return abi.encode(uint8(15), srcEid, INSTANT_CAP, CLAIM_DELAY, QUEUE_BREAKER, uint256(0), uint256(0)); // no cutoff; version 0: a fresh path
-    }
-
-    /// @notice 4663's whole launch BATCH for the mainnet path: SET_PATH, the delay settings, both library pins, then the
-    /// executor + DVN config on the pinned libraries (one 48h window). `path` = `mainnetPath(...)`.
-    function launchBatch4663(bytes memory path) internal pure returns (bytes memory) {
-        (bytes memory sl, bytes memory rl) = lzLibraries4663();
-        (bytes memory sc, bytes memory rc) = lzConfig4663();
-        return _batch6(path, delaySettings(MAINNET_EID), sl, rl, sc, rc);
-    }
-
-    /// @notice Mainnet's launch BATCH for the 4663 path. `path` = `robinhoodPathOnMainnet(...)`.
-    function launchBatchMainnet(bytes memory path) internal pure returns (bytes memory) {
-        (bytes memory sl, bytes memory rl) = lzLibrariesMainnet();
-        (bytes memory sc, bytes memory rc) = lzConfigMainnet();
-        return _batch6(path, delaySettings(EID), sl, rl, sc, rc);
-    }
-
-    function _batch6(bytes memory a, bytes memory f, bytes memory b, bytes memory c, bytes memory d, bytes memory e)
-        private
-        pure
-        returns (bytes memory)
-    {
-        bytes[] memory items = new bytes[](6);
-        (items[0], items[1], items[2], items[3], items[4], items[5]) = (a, f, b, c, d, e);
-        return abi.encode(uint8(6), items);
-    }
-
-    function _lzConfig(
-        uint32 remote,
-        address sendLib,
-        address receiveLib,
-        address executor,
-        address[3] memory sorted,
-        uint64 sendConf,
-        uint64 receiveConf
-    ) private pure returns (bytes memory send_, bytes memory receive_) {
-        address[] memory dvns = new address[](3);
-        (dvns[0], dvns[1], dvns[2]) = (sorted[0], sorted[1], sorted[2]);
-        SetConfigParam[] memory sp = new SetConfigParam[](2);
-        sp[0] = SetConfigParam(remote, 1, abi.encode(ExecutorConfig(10_000, executor)));
-        sp[1] = SetConfigParam(remote, 2, abi.encode(UlnConfig(sendConf, 3, NIL, 0, dvns, new address[](0))));
-        send_ = abi.encode(uint8(2), sendLib, sp);
-        SetConfigParam[] memory rp = new SetConfigParam[](1);
-        rp[0] = SetConfigParam(remote, 2, abi.encode(UlnConfig(receiveConf, 3, NIL, 0, dvns, new address[](0))));
-        receive_ = abi.encode(uint8(2), receiveLib, rp);
-    }
-
-    /// @notice The IMD type's risk at `line` (genesis: IMD_LINE_GENESIS).
-    function imdRisk(uint128 line) internal pure returns (ParametersBase.Risk memory ir) {
-        ir = _r(1.7e18, IMD_CHOP, 0.05e18, 0, line);
-        ir.skew = 0.1e18;
-    }
-
-    /// @notice The 4663 Safe's Parameters.propose payload that opens the IMD type: SET_RISK (kind 1, 48h, then anyone calls
-    /// applyPending) with the line set to IMD_LINE (3,000) and every other field as `live` = Parameters.storedRisk("IMD")
-    /// read on 4663 at build time (SET_RISK replaces the whole struct: building it from the genesis config would undo any
-    /// change the Safe made meanwhile). Propose only after the three IMD swarm feeds are seeded, fresh and within 5% of
-    /// mainnet for a few days (the operator runbook, not public). Mainnet already counts 3,000 in otherImdLines, so no mainnet act is needed.
-    function imdLineRaise(ParametersBase.Risk memory live) internal pure returns (bytes memory) {
-        live.line = IMD_LINE;
-        return abi.encode(uint8(1), bytes32("IMD"), live);
-    }
-
-    /// @notice Destination gas for ImdBridge.lzReceive, enforced on both paths: without it a sender's own
-    /// options set the delivery gas, and an under-funded message waits at the endpoint (retryable, but stuck until someone
-    /// pays). MEASURED on the real mainnet EndpointV2 WITH THE REAL ImdUSD (test/fork/AuditW4BridgeEndpoint.t.sol
-    /// test_fork_lzReceiveGasRealImdUsd; re-measured on the audited code after the instant meter + governable delay: the earlier
-    /// 155,179 / 163,815 used a two-slot stub token): a path's first message on a token's first mint 192,299; first message to
-    /// a new holder after an expired hold 166,812; a steady path to a new holder 124,083, 132,827 after an expired hold with
-    /// the fee-base bucket rolled. 250,000 covers all today.
-    /// GLAMSTERDAM (EIP-8037/8038 as published, not final: a new slot 22,100 -> 110,020, an update 5,000 -> 12,100) would
-    /// make them ~653,175 / 466,072 / 261,703 / 270,447 (estimate from the slots written): 250,000 would NOT cover a path's
-    /// first messages nor a steady-path worst case. Raise it (SET_PATH, 48 h) before the fork; a short message only waits at
-    /// the endpoint (anyone retries with more gas). The 4663 side runs the same code (ArbOS meters EVM execution like L1).
-    /// A sender's extra options ADD to this.
-    uint128 internal constant LZ_RECEIVE_GAS = 250_000;
-
-    /// @notice The enforced options for SET_PATH: one type-3 executor lzReceive option (OptionsBuilder.addExecutorLzReceiveOption:
-    /// TYPE_3, worker 1 = executor, size 17, option 1 = LZRECEIVE, uint128 gas; no native value).
-    function enforcedOptions() internal pure returns (bytes memory) {
-        return abi.encodePacked(uint16(3), uint8(1), uint16(17), uint8(1), LZ_RECEIVE_GAS);
-    }
-
-    /// @notice The Safe's ImdBridge.SET_PATH payload for the 4663 -> mainnet path (after SET_BRIDGE on both chains), with the
-    /// enforced delivery gas.
-    function mainnetPath(bytes32 mainnetPeer) internal pure returns (bytes memory) {
-        return abi.encode(uint8(1), MAINNET_EID, mainnetPeer, OUT_LIMIT, LIMIT_WINDOW, IN_LIMIT, LIMIT_WINDOW, enforcedOptions());
-    }
-
-    /// @notice The mirror on mainnet's bridge: out = 4663's in, in = 4663's out (a forged 4663 message mints at most that).
-    function robinhoodPathOnMainnet(bytes32 robinhoodPeer) internal pure returns (bytes memory) {
-        return abi.encode(uint8(1), EID, robinhoodPeer, IN_LIMIT, LIMIT_WINDOW, OUT_LIMIT, LIMIT_WINDOW, enforcedOptions());
+    /// @notice THE 4663 LAUNCH CONFIG: `get()` with every core line 0 at genesis (file C1 raises them after the
+    /// USDG seed), the hub numbers sized for the module row + the Morpho lender row, and the launch files' numbers.
+    /// PLACEHOLDERS throughout: hub total 100k (module 50k + lender 30k), exotic 30k (= the stock caps' top of range).
+    function launch() internal pure returns (DeployTypes.Config memory c) {
+        c = get();
+        c.hub = DeployTypes.Hub({totalCap: 100_000e18, exoticCap: 30_000e18, exoticFloor: 30_000e18, reserveMultiple: 3}); // PLACEHOLDER(robinhood: hub totalCap 100k / exoticCap 30k / exoticFloor 30k, constructor)
+        c.chain.exoticMargin = 3_000e18; // PLACEHOLDER(robinhood: exotic margin 3k = 10% of the 30k exotic cap, Parameters genesis)
+        c.launch.lines = new uint128[](c.ilks.length); // PLACEHOLDER(robinhood: core first lines in file C1, the lines of get)
+        for (uint256 i; i < c.ilks.length; ++i) {
+            c.launch.lines[i] = c.ilks[i].risk.line;
+            c.ilks[i].risk.line = 0;
+        }
+        c.launch.seedMin = 25_000e18; // 4663 not modelled by the depeg replay. PLACEHOLDER(robinhood: seed minimum 25k)
+        c.launch.moduleCap = 50_000e18; // PLACEHOLDER(robinhood: module hub row 50k, file H1)
+        (c.launch.lenderCap, c.launch.lenderReserveBps) = (30_000e18, 2_000); // 2,000 (the lender applies 50% itself). PLACEHOLDER(robinhood: lender hub row 30k, file H3)
     }
 
     function _cl(address agg, uint8 dec) private pure returns (DeployTypes.FeedNode memory n) {
@@ -1253,8 +660,187 @@ library RobinhoodConfig {
             line: line,
             dust: 100e18,
             redeemFloor: 0.005e18,
-            redeemDivisor: 4,
-            redeemCap: 0
+            redeemDivisor: 4
         });
+    }
+}
+
+/// @notice BASE (chainId 8453: a day-1 chain). Token, blue-chip core (ETH, cbBTC, wstETH), hub, USDC stable module,
+/// toll pool, savings, blue sleeve, Pulse, bridge, and a blue-chip MorphoLender with no market and no hub row. No house,
+/// Migrator, stocks or fixed loans. Every address and heartbeat was read 2026-11-25 on two RPCs and in
+/// Chainlink's / LayerZero's directories. Ratios are mainnet's; lines, chain line and caps are PLACEHOLDERS for governance.
+library BaseConfig {
+    uint256 internal constant CHAIN_ID = 8453;
+
+    // tokens
+    address internal constant WETH = 0x4200000000000000000000000000000000000006;
+    address internal constant CBBTC = 0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf; // 8 decimals
+    address internal constant WSTETH = 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452; // Lido's bridged token: no rate on this chain
+    address internal constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
+    // Chainlink. ETH/USD and BTC/USD are the PRIMARY proxies. The long-known 0x71041ddd…Bb70 (ETH/USD) and 0x64c91199…848F
+    // (BTC/USD) became the SVR SECONDARY proxies of the same aggregators (Chainlink directory, "Shared SVR"): an update can be held
+    // back for a backrun auction, so they read behind the primary 12 to 15% of the time, by up to 1,201 s and 48 bps (600
+    // samples over ~23 h, 2026-11-25).
+    address internal constant CL_ETH_USD = 0x50015f8b17fb2C290Dde41fDc246ed0dcEE93a8b;
+    address internal constant CL_BTC_USD = 0xC01502b887D09B0f329981764268fC32a94cB453;
+    address internal constant CL_CBBTC_USD = 0x07DA0E54543a844a80ABE69c8A12F22B3aA59f9D;
+    address internal constant CL_USDC_USD = 0x7e860098F58bBFC8648a4311b374B1D669a2bc6B;
+    address internal constant CL_WSTETH_ETH = 0x43a5C292A453A3bF3606fa856197f09D7B74251a; // the MARKET price of wstETH in ETH, 18 dec
+    address internal constant CL_WSTETH_RATE = 0xB88BAc61a4Ca37C43a3725912B1f472c9A5bc061; // stETH per wstETH, 18 dec
+    address internal constant UNIV4_POOL_MANAGER = 0x498581fF718922c3f8e6A244956aF099B2652b2b;
+    address internal constant MORPHO = 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb;
+    address internal constant IRM = 0x46415998764C29aB2a25CbeA6254146D50D22687; // AdaptiveCurveIRM (enabled, MORPHO() = the above)
+    /// @dev The lender's allocator at deploy: 0 = the Safe alone (as on 4663; SET_ALLOCATOR later, 48 h).
+    address internal constant LENDER_ALLOCATOR = address(0);
+
+    uint256 internal constant CAP = uint256(0.001e18) / 1 days; // share-rate growth cap, 0.1%/day
+    /// @dev ETH/USD, BTC/USD, cbBTC/USD: heartbeat 20 min (largest gap in the last 800 rounds of each: 1,230 s; a degraded
+    /// sequencer was seen to land an answer up to 435 s late). 30 min.
+    uint256 internal constant MAX_AGE_FAST = 30 minutes;
+    /// @dev The 24 h feeds (largest gap seen 86,490 s).
+    uint256 internal constant MAX_AGE_DAY = 1 days + 1 hours;
+    /// @dev 4663's number.
+    uint256 internal constant CHAIN_LINE = 50_000e18; // PLACEHOLDER(base: Base chain line 50k, set at genesis)
+
+    // feed node indices
+    uint8 internal constant F_ETH = 0;
+    uint8 internal constant F_CBBTC = 1;
+    uint8 internal constant F_BTC = 2;
+    uint8 internal constant F_WSTETH_ETH = 3;
+    uint8 internal constant F_WSTETH = 4;
+    uint8 internal constant F_WSTETH_RATE = 5;
+
+    function get() internal pure returns (DeployTypes.Config memory c) {
+        c.governor = MainnetConfig.GOVERNANCE_SAFE; // the same Safe address, created on Base by script/launch/SafeEverywhere.s.sol
+        c.migratorClosed = true; // no v1 here: no Migrator (v1 = 0)
+        // No exotic spoke on Base on day 1, so the exotic cap is 0; the total covers the module's row. PLACEHOLDERS.
+        c.hub = DeployTypes.Hub({totalCap: 50_000e18, exoticCap: 0, exoticFloor: 0, reserveMultiple: 3}); // PLACEHOLDER(base: hub totalCap 50k, constructor)
+        c.flashCap = 100_000e18; // PLACEHOLDER(base: flash mint cap 100k)
+        c.savingsShare = 0.35e18;
+        c.poolManager = UNIV4_POOL_MANAGER;
+        c.pegQuote = USDC;
+        c.pegQuoteFeed = CL_USDC_USD;
+        c.pegQuoteFeedMaxAge = MAX_AGE_DAY;
+        // One USDC leg, idle reserves (caps PLACEHOLDERS, 4663's numbers).
+        c.stableLegs = new DeployTypes.StableLeg[](1);
+        c.stableLegs[0] = DeployTypes.StableLeg(
+            USDC, CL_USDC_USD, uint32(MAX_AGE_DAY), bytes4(keccak256("isBlacklisted(address)")), 50_000e18, 12_500e18, 25_000e18, address(0), 0
+        ); // PLACEHOLDER(base: USDC leg cap 50k / daily 12.5k / target 25k, StableModule constructor)
+
+        c.feeds = new DeployTypes.FeedNode[](6);
+        c.feeds[F_ETH] = _cl(CL_ETH_USD, 18, MAX_AGE_FAST);
+        c.feeds[F_CBBTC] = _cl(CL_CBBTC_USD, 8, MAX_AGE_FAST);
+        c.feeds[F_BTC] = _cl(CL_BTC_USD, 8, MAX_AGE_FAST);
+        // wstETH. Base's token has no exchange rate, only two Chainlink feeds: the market price of wstETH in ETH, and the rate.
+        // Median = market x ETH/USD (both legs' staleness). Spot = RateFeed over the Chainlink rate (growth-capped, a fall in
+        // full) x ETH/USD; it is also the yield rate. PROPERTY (test/unit/BaseWsteth.t.sol): no answer of the rate feed
+        // (any value, any age, none at all) can raise what wstETH borrows above the capped rate x ETH/USD, nor liquidate
+        // a position the market leg holds more than `skew` away; a market above the capped rate by any amount borrows
+        // nothing extra; a dead or wrong rate only closes borrowing (liquidation goes on at the market leg).
+        c.feeds[F_WSTETH_ETH] = _cl(CL_WSTETH_ETH, 18, MAX_AGE_DAY);
+        c.feeds[F_WSTETH].kind = DeployTypes.PRODUCT;
+        (c.feeds[F_WSTETH].a, c.feeds[F_WSTETH].b) = (F_WSTETH_ETH, F_ETH);
+        c.feeds[F_WSTETH_RATE].kind = DeployTypes.RATE;
+        c.feeds[F_WSTETH_RATE].source = CL_WSTETH_RATE;
+        c.feeds[F_WSTETH_RATE].selector = bytes4(keccak256("latestAnswer()"));
+        c.feeds[F_WSTETH_RATE].cap = CAP;
+        c.feeds[F_WSTETH_RATE].a = F_ETH;
+
+        // Ratios, penalties, rate floors, yield fee and divisors: the Ethereum launch config's for the same types (EthConfig).
+        DeployTypes.Config memory m = EthConfig.get();
+        uint8 N = DeployTypes.NONE;
+        c.ilks = new DeployTypes.IlkSpec[](3);
+        c.ilks[0] = DeployTypes.IlkSpec("ETH", WETH, F_ETH, F_ETH, N, address(0), true, _risk(m, "ETH", 20_000e18));
+        c.ilks[1] = DeployTypes.IlkSpec("WSTETH", WSTETH, F_WSTETH, F_WSTETH_RATE, F_WSTETH_RATE, address(0), true, _risk(m, "WSTETH", 10_000e18));
+        c.ilks[2] = DeployTypes.IlkSpec("CBBTC", CBBTC, F_CBBTC, F_BTC, N, address(0), true, _risk(m, "CBBTC", 10_000e18));
+
+        // Pulse: 4663's numbers (they fit Base's measured halts: test/unit/BasePulse.t.sol).
+        c.chain = DeployTypes.ChainSpec({
+            chainId: CHAIN_ID, pulse: true, pulseGap: 15 minutes, pulseGrace: 1 hours, capped: true, chainLine: CHAIN_LINE, exoticMargin: 0
+        });
+        c.bridge = DeployTypes.BridgeSpec({enabled: true, endpoint: LzChains.base().endpoint});
+        c.backstop.enabled = true;
+        c.backstop.ilks = new DeployTypes.SleeveIlk[](3);
+        c.backstop.ilks[0] = DeployTypes.SleeveIlk("ETH");
+        c.backstop.ilks[1] = DeployTypes.SleeveIlk("WSTETH");
+        c.backstop.ilks[2] = DeployTypes.SleeveIlk("CBBTC");
+    }
+
+    /// @notice THE BASE LAUNCH CONFIG: `get()` with every core line 0 at genesis and the launch files' numbers.
+    function launch() internal pure returns (DeployTypes.Config memory c) {
+        c = get();
+        c.launch.lines = new uint128[](c.ilks.length);
+        for (uint256 i; i < c.ilks.length; ++i) {
+            c.launch.lines[i] = c.ilks[i].risk.line;
+            c.ilks[i].risk.line = 0;
+        }
+        c.launch.seedMin = 25_000e18; // PLACEHOLDER(base: seed minimum 25k)
+        c.launch.moduleCap = 50_000e18; // PLACEHOLDER(base: module hub row 50k, file H1)
+        // lenderCap stays 0: the blue-chip lender gets no hub row on day 1 (file H3 is refused).
+    }
+
+    function _risk(DeployTypes.Config memory m, bytes32 ilk, uint128 line) private pure returns (ParametersBase.Risk memory r) {
+        for (uint256 i; i < m.ilks.length; ++i) {
+            if (m.ilks[i].ilk == ilk) {
+                r = m.ilks[i].risk;
+                r.line = line; // PLACEHOLDER(base: core first lines in file C1)
+                return r;
+            }
+        }
+        revert("BaseConfig: type not on Ethereum");
+    }
+
+    function _cl(address agg, uint8 dec, uint256 maxAge) private pure returns (DeployTypes.FeedNode memory n) {
+        n.kind = DeployTypes.CHAINLINK;
+        n.source = agg;
+        n.decimals = dec;
+        n.maxAge = maxAge;
+    }
+}
+
+/// @notice Robinhood Chain stage 6: MarketCalendar2 (seeded 2026-2028), one StockOracle per ticker, the
+/// MorphoLender (hub spoke), the StockMarketSeeder and the StockLiquidator. Oracle constants are taken from the design,
+/// flagged for review. LLTV and caps per ticker are GOVERNANCE'S: the values below
+/// are the researched CANDIDATES and placeholder caps, used only by the Safe's ML files and the rehearsals. A market's
+/// LLTV is immutable once created: decide it before file ML / the market's creation.
+library StocksConfig {
+    address internal constant MORPHO = 0x9D53d5E3bd5E8d4Cbfa6DB1ca238AEA02E651010; // Morpho Blue on 4663
+    address internal constant IRM = 0x2BD3d5965B26B51814AC95127B2b80dD6CcC0fa1; // AdaptiveCurveIRM
+    uint256 internal constant SMALL_STEP = 0.01e18;
+    uint256 internal constant MAX_ANSWER = 1e13;
+    /// @dev OPEN: the lender's allocator at deploy. 0 = the Safe alone supplies (SET_ALLOCATOR later, 48 h).
+    address internal constant ALLOCATOR = address(0); // PLACEHOLDER(robinhood: lender allocator at deploy, 0 = the Safe)
+    /// @dev OPEN: the StockLiquidator's operator is IMMUTABLE. PLACEHOLDER = the 4663 Safe until the stocks keeper's
+    /// key exists; deploying with the Safe means only the Safe can run our liquidations from the float.
+    address internal constant OPERATOR = RobinhoodConfig.GOVERNANCE_SAFE; // PLACEHOLDER(robinhood: StockLiquidator operator, IMMUTABLE)
+    /// @dev The seeder's dead supply and dead borrow per market (the collateral, 10 imdUSD of stock).
+    uint256 internal constant DEAD_SUPPLY = 1e18;
+    uint256 internal constant DEAD_BORROW = 1e18;
+
+    struct Ticker {
+        bytes32 name;
+        address token;
+        address feed;
+        bool hours24;
+        uint256 hold;
+        uint256 bound;
+        uint256 up;
+        uint256 down;
+        uint256 lltv; // OPEN: the researched candidate
+        uint128 cap; // OPEN: placeholder
+    }
+
+    function tickers() internal pure returns (Ticker[] memory t) {
+        // PLACEHOLDER(robinhood: per-ticker LLTV and cap below, files ML; a market's LLTV is immutable)
+        t = new Ticker[](9);
+        t[0] = Ticker("SPY", RobinhoodConfig.SPY, RobinhoodConfig.CL_SPY, true, 3600, 800, 1000, 2000, 0.77e18, 5_000e18);
+        t[1] = Ticker("AAPL", RobinhoodConfig.AAPL, RobinhoodConfig.CL_AAPL, true, 3600, 1000, 2000, 3500, 0.625e18, 3_000e18);
+        t[2] = Ticker("NVDA", RobinhoodConfig.NVDA, RobinhoodConfig.CL_NVDA, true, 3600, 1000, 2000, 3500, 0.625e18, 5_000e18);
+        t[3] = Ticker("TSLA", RobinhoodConfig.TSLA, RobinhoodConfig.CL_TSLA, true, 3600, 1000, 2000, 3500, 0.625e18, 3_000e18);
+        t[4] = Ticker("USO", RobinhoodConfig.USO, RobinhoodConfig.CL_USO, true, 7200, 1000, 2000, 3500, 0.625e18, 2_000e18);
+        t[5] = Ticker("SPCX", RobinhoodConfig.SPCX, RobinhoodConfig.CL_SPCX, true, 7200, 1000, 2000, 3500, 0.625e18, 2_000e18);
+        t[6] = Ticker("CRCL", RobinhoodConfig.CRCL, RobinhoodConfig.CL_CRCL, false, 0, 1000, 2000, 3500, 0.385e18, 1_500e18);
+        t[7] = Ticker("MSTR", RobinhoodConfig.MSTR, RobinhoodConfig.CL_MSTR, false, 0, 1000, 2000, 3500, 0.385e18, 1_500e18);
+        t[8] = Ticker("SGOV", RobinhoodConfig.SGOV, RobinhoodConfig.CL_SGOV, false, 0, 300, 100, 300, 0.86e18, 7_000e18);
     }
 }

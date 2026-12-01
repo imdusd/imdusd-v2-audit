@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
+
+import {LzPaths} from "../../script/LzPaths.sol";
 
 import {Test, console2, Vm} from "forge-std/Test.sol";
 import {ImdUSD} from "../../src/ImdUSD.sol";
 import {RobinhoodConfig} from "../../script/DeployConfig.sol";
+import {LzChains} from "../../script/LzPaths.sol";
 import {ImdBridge, IMintableBurnable} from "../../src/bridge/ImdBridge.sol";
 import {ILayerZeroEndpointV2, Origin} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
 import {SetConfigParam} from "layerzero-v2/protocol/interfaces/IMessageLibManager.sol";
@@ -224,7 +227,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
 
     /// @dev Since a review before wave 5b: a payload the Safe held or voided runs as a claim; anyone claims it after the path's delay.
     function _claimLater(uint64 n) internal {
-        vm.warp(vm.getBlockTimestamp() + bridge.DEFAULT_DELAY());
+        vm.warp(vm.getBlockTimestamp() + LzPaths.CLAIM_DELAY);
         bytes32 k = keccak256(abi.encodePacked(n, RH, peer, uint32(30101), bytes32(uint256(uint160(address(bridge))))));
         vm.prank(makeAddr("anyone"));
         bridge.claim(RH, k);
@@ -335,7 +338,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
         assertFalse(_exec(h));
     }
 
-    /// Gas (stub token): lzReceive (endpoint + bridge) stays under the enforced-options gas (RobinhoodConfig.LZ_RECEIVE_GAS).
+    /// Gas (stub token): lzReceive (endpoint + bridge) stays under the enforced-options gas (LzChains.RECEIVE_GAS).
     function test_fork_lzReceiveGasUnderTheEnforcedOption() public {
         _launch();
         Pkt memory h = _pkt(1, alice, 100e18);
@@ -344,7 +347,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
         assertTrue(_exec(h));
         g -= gasleft();
         console2.log("endpoint.lzReceive gas (cold):", g);
-        assertLt(g, RobinhoodConfig.LZ_RECEIVE_GAS);
+        assertLt(g, LzChains.RECEIVE_GAS);
     }
 
     // ---------------------------------------------------------------- P2 / C1 / C6: voids, the Kelp sequence (no guardian)
@@ -519,7 +522,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
         assertTrue(_exec(h));
         g -= gasleft();
         console2.log("endpoint.lzReceive gas after an expired hold:", g);
-        assertLt(g, RobinhoodConfig.LZ_RECEIVE_GAS);
+        assertLt(g, LzChains.RECEIVE_GAS);
     }
 
     // ---------------------------------------------------------------- fixed before audit wave 5: the REAL ImdUSD
@@ -529,7 +532,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
     function _realToken(uint256 preSupply) internal returns (ImdUSD u) {
         address tr = makeAddr("treasury");
         ForkSetter fs = new ForkSetter(safe, tr);
-        u = new ImdUSD(address(this), 0);
+        u = new ImdUSD(address(this), 0, address(EP));
         u.wire(address(fs), address(fs), address(fs));
         bridge = new ImdBridge(ILayerZeroEndpointV2(address(EP)), IMintableBurnable(address(u)), safe, tr);
         fs.setBridge(u, address(bridge));
@@ -574,7 +577,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
     function test_fork_lzReceiveGasFirstMessageAfterSetBridge() public {
         address tr = makeAddr("treasury");
         ForkSetter fs = new ForkSetter(safe, tr);
-        ImdUSD u = new ImdUSD(address(this), 0);
+        ImdUSD u = new ImdUSD(address(this), 0, address(EP));
         u.wire(address(fs), address(fs), address(fs));
         bridge = new ImdBridge(ILayerZeroEndpointV2(address(EP)), IMintableBurnable(address(u)), safe, tr);
         _launch(); // the path first, then SET_BRIDGE a day later (the reviewer's order)
@@ -585,7 +588,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
         assertTrue(_exec(p));
         g -= gasleft();
         console2.log("endpoint.lzReceive gas, first message after SET_BRIDGE (starts the meter, queues):", g);
-        assertLt(g, RobinhoodConfig.LZ_RECEIVE_GAS);
+        assertLt(g, LzChains.RECEIVE_GAS);
         assertEq(u.balanceOf(alice), 0, "minted at once at the first message after SET_BRIDGE");
         assertEq(bridge.queued(), 100e18);
     }
@@ -629,7 +632,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
 
     /// FIXED BEFORE AUDIT WAVE 5 (C4): lzReceive on the REAL EndpointV2 with the REAL ImdUSD (fee-base low-water slot,
     /// transient supply mark), the worst paths: the token's first mint ever; a new holder after an expired hold with the
-    /// fee-base bucket rolled. Property: the enforced lzReceive gas (RobinhoodConfig.LZ_RECEIVE_GAS, 250,000) covers each,
+    /// fee-base bucket rolled. Property: the enforced lzReceive gas (LzChains.RECEIVE_GAS, 250,000) covers each,
     /// today AND at Glamsterdam's storage prices (a shortfall only delays: anyone retries with more gas, the message stays).
     function test_fork_lzReceiveGasRealImdUsd() public {
         uint256 snap = vm.snapshotState();
@@ -647,10 +650,10 @@ contract AuditW4BridgeEndpointForkTest is Test {
             if (r[i][0] > g) g = r[i][0];
             if (r[i][1] > x) x = r[i][1];
         }
-        console2.log("worst today / at Glamsterdam (estimate) / enforced:", g, x, uint256(RobinhoodConfig.LZ_RECEIVE_GAS));
+        console2.log("worst today / at Glamsterdam (estimate) / enforced:", g, x, uint256(LzChains.RECEIVE_GAS));
         // TODAY the enforced gas covers every path. AT GLAMSTERDAM it does not (the enforced
         // option must be raised by SET_PATH before the fork; a shortfall only delays, the message stays retryable).
-        assertLt(g, RobinhoodConfig.LZ_RECEIVE_GAS, "today");
+        assertLt(g, LzChains.RECEIVE_GAS, "today");
     }
 
     // ---------------------------------------------------------------- endpoint acts (burn / skip), same pin

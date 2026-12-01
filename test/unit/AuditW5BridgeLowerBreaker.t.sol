@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {W5Bridge} from "../utils/W5Bridge.sol";
 
@@ -13,35 +13,35 @@ contract AuditW5BridgeLowerBreakerTest is W5Bridge {
         _setUpW5();
     }
 
-    /// The auditor's sequence: 5,000 instant, 40,000 queued; the Safe lowers B to 10,000: the path trips, the claim waits.
+    /// The auditor's sequence: C instant, 80,000 queued (under B; the auditor's 20,000 x4 with the 2026-11-30 numbers); the Safe lowers B to 40,000: the path trips, the claim waits.
     function test_tightenBreakerBelowQueuedTrips() public {
-        (, bool ok1) = _forgeRun(5_000e18);
-        (uint256 i2, bool ok2) = _forgeRun(40_000e18);
+        (, bool ok1) = _forgeRun(C);
+        (uint256 i2, bool ok2) = _forgeRun(80_000e18);
         assertTrue(ok1 && ok2);
         _warp(1 hours);
         vm.prank(safe);
-        rh.tighten(HOME, C, D, 10_000e18, 0);
-        assertTrue(_tripped(), "40,000 queued in the window > the new breaker 10,000, yet the path is not tripped");
+        rh.tighten(HOME, C, D, 40_000e18, 0);
+        assertTrue(_tripped(), "80,000 queued in the window > the new breaker 40,000, yet the path is not tripped");
         _warp(D);
         assertFalse(_tryClaim(i2), "the forged claim minted after B was tightened");
-        assertEq(rhTok.balanceOf(attacker), 5_000e18);
+        assertEq(rhTok.balanceOf(attacker), C);
     }
 
     /// The same through a timelocked SET_DELAY lowering B.
     function test_setDelayLoweringBreakerTrips() public {
-        (, bool ok) = _forgeRun(40_000e18);
+        (, bool ok) = _forgeRun(80_000e18);
         assertTrue(ok);
-        _governRh(_setDelayP(C, D, 10_000e18, 0));
+        _governRh(_setDelayP(C, D, 40_000e18, 0));
         assertTrue(_tripped());
     }
 
     /// Queues that fell out of the 4-UTC-day window do not count: lowering B then does not trip.
     function test_outOfWindowQueuesDoNotTrip() public {
-        (, bool ok) = _forgeRun(40_000e18);
+        (, bool ok) = _forgeRun(80_000e18);
         assertTrue(ok);
         _warp(4 days);
         vm.prank(safe);
-        rh.tighten(HOME, C, D, 10_000e18, 0);
+        rh.tighten(HOME, C, D, 40_000e18, 0);
         assertFalse(_tripped());
     }
 
@@ -51,7 +51,7 @@ contract AuditW5BridgeLowerBreakerTest is W5Bridge {
         uint256[] memory amt = new uint256[](4);
         uint256[] memory dayOf = new uint256[](4);
         for (uint256 j; j < 4; ++j) {
-            uint256 a = bound(uint256(keccak256(abi.encode(seed, j))), 5_001, 12_000) * 1e18; // above C: queued
+            uint256 a = bound(uint256(keccak256(abi.encode(seed, j))), 20_001, 48_000) * 1e18; // above C: queued
             (, bool ok) = _forgeRun(a);
             if (ok) {
                 amt[j] = a;
@@ -60,7 +60,7 @@ contract AuditW5BridgeLowerBreakerTest is W5Bridge {
             _warp(bound(uint256(keccak256(abi.encode(seed, j, "dt"))), 1 hours, 30 hours));
         }
         bool before = _tripped();
-        b = bound(b, 0, 60_000) * 1e18;
+        b = bound(b, 0, 240_000) * 1e18;
         uint256 at = timelocked ? vm.getBlockTimestamp() + 48 hours : vm.getBlockTimestamp();
         uint256 sum;
         for (uint256 j; j < 4; ++j) {

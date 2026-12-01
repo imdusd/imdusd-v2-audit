@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
@@ -7,20 +7,13 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {TransientReentrancyGuard} from "../TransientReentrancyGuard.sol";
-import {IBackstop, IBackstopOracle, ILedgerCover, IBackstopSeller} from "./IBackstop.sol";
+import {IBackstop, IBackstopOracle, ILedgerCover} from "./IBackstop.sol";
 
-/// @title Backstop sleeve: a standing bid for liquidated collateral, and the edge types' first loss.
+/// @title Backstop sleeve: a standing bid for liquidated collateral.
 /// @notice Depositors pool imdUSD. When a covered type's position is liquidated, the sleeve is the payer: it buys the
 /// collateral in the liquidation's own transaction at the liquidation price plus the type's penalty, so the
-/// liquidation's value goes to depositors and the kicker earns only the marker's chip. Two instances of this contract
-/// exist per chain: `blue` (ETH, BTC, staked stables) and `edge` (sIMD, and later fungible edge types). Seat and stock
-/// types sell by Dutch auction: no sleeve can list them (ADD_SLEEVE_ILK refuses an auction type), so they have no standing
-/// bid and no first loss, and their bad debt goes to the Treasury. The edge sleeve also burns its
-/// imdUSD against edge types' bad debt before the Treasury does (`coverBadDebt`), earns a premium (a share of edge
-/// interest, minted here by the Ledger and streamed), and bounds edge lines (`edgeCapacity`).
-///
-/// ONE CONTRACT PER SLEEVE (not two share classes in one): independent accounting, a share token per risk, a smaller
-/// contract and no path by which one sleeve's loss can touch the other's assets.
+/// liquidation's value goes to depositors and the kicker earns only the marker's chip. One instance per chain: the blue
+/// sleeve (ETH, BTC, staked stables).
 ///
 /// POOLED, MULTI-ASSET. Assets = vested imdUSD + the collateral bought, held per token (at most MAX_TOKENS). Exits are
 /// pro rata IN KIND (imdUSD and each collateral), so no price is needed to leave and a sleeve that holds only collateral
@@ -38,41 +31,30 @@ import {IBackstop, IBackstopOracle, ILedgerCover, IBackstopSeller} from "./IBack
 /// A matured request may be paid only within CLAIM_WINDOW (2 days) after its 7 days; after that it must be re-queued, so
 /// no holder keeps a standing instant exit.
 ///
-/// BOOKED LOSSES FIRST. On the edge sleeve, bad debt the Ledger has booked on a listed edge type but nobody has yet
-/// covered (`owedBadDebt`) is netted out of the imdUSD used to price conversions, pay exits, bid and size edge lines, up
-/// to the room a cover could take. An exit before the cover therefore takes its share of the loss, and a bucket that
-/// converts while a loss is booked does not buy into it. While the booked loss EXCEEDS that room (`_lossOverRoom`, the
-/// Treasury has yet to pay the rest) buckets wait: a conversion would put new money where the next cover burns it. Waiting
-/// deposits are not bid room or capacity and can be cancelled in full; they convert once the loss fits the room.
-///
-/// STREAMED ARRIVALS. imdUSD that arrives without a deposit (the edge premium, donations) joins a 7-day linear stream
+/// STREAMED ARRIVALS. imdUSD that arrives without a deposit (donations) joins a 7-day linear stream
 /// (SavingsVault's rule), so no arrival can move the share price inside a block. Collateral sent outside a bid is not
 /// counted (it is stuck: never send collateral here).
 ///
-/// FLOOR. A bid or a bad-debt cover never spends below a fixed residue of MIN_RESIDUE (1 imdUSD) of
+/// FLOOR. A bid never spends below a fixed residue of MIN_RESIDUE (1 imdUSD) of
 /// vested imdUSD. The floor is NOT derived from the share supply: a supply-derived floor reached exactly turns every new
 /// share into floor (a recapitalisation of a wiped sleeve was swallowed whole). With a fixed residue a deposit after a
 /// wipe converts at the true (tiny) share price, so the old shares keep exactly the residue's worth and the new money
 /// is the new depositors'. Share amounts are uint256 throughout (no silent truncation); imdUSD amounts are SafeCast.
 /// Conversions wait (never revert) if the share price ever falls under 1/MAX_RATE per wei (only after many wipes).
-/// What a cover cannot take stays bad debt for the Treasury.
 contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
     using SafeERC20 for IERC20;
 
     uint256 public constant STREAM = 7 days;
     uint256 public constant QUEUE = 7 days;
-    uint256 public constant BOOTSTRAP = 60 days;
-    uint256 public constant EDGE_MULTIPLE = 3;
     uint256 public constant MAX_TOKENS = 10; // was 6: BetaConfig filled blue at genesis (wave 2, 3-running Q4)
     uint256 public constant MAX_ILKS = 12;
     /// @notice How long a matured withdrawal request stays payable before it must be re-queued.
     uint256 public constant CLAIM_WINDOW = 2 days;
-    uint256 public constant MAX_SALE_SLIPPAGE_BPS = 200; // a sale returns >= 98% of the collateral's low price
     /// @dev Minted to DEAD at the first conversion into an empty pool, so entries and exits price over the same supply (an
     /// entry-only offset hands its share of the pool to the next converter).
     uint256 private constant VIRTUAL_SHARES = 1e6;
     address private constant DEAD = 0x000000000000000000000000000000000000dEaD;
-    /// @notice The least vested imdUSD a bid or a cover leaves in the pool (a fixed residue, not supply-derived).
+    /// @notice The least vested imdUSD a bid leaves in the pool (H2: a fixed residue, not supply-derived).
     uint256 public constant MIN_RESIDUE = 1e18;
     /// @notice Most shares per wei a conversion may mint at; above it buckets wait (bounds every share figure < 2^256).
     uint256 public constant MAX_RATE = 1e36;
@@ -84,20 +66,11 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
     uint256 private constant T_USD = 0x8a3b1f1c4b5e8f6c0d2a7e9b3c5d1f0e2a4b6c8d0e1f3a5b7c9d1e3f5a7b9c02;
     uint256 private constant T_COLL = 0x8a3b1f1c4b5e8f6c0d2a7e9b3c5d1f0e2a4b6c8d0e1f3a5b7c9d1e3f5a7b9c03;
     uint256 private constant T_ROOM = 0x8a3b1f1c4b5e8f6c0d2a7e9b3c5d1f0e2a4b6c8d0e1f3a5b7c9d1e3f5a7b9c04;
-    uint256 private constant T_SALE = 0x8a3b1f1c4b5e8f6c0d2a7e9b3c5d1f0e2a4b6c8d0e1f3a5b7c9d1e3f5a7b9c05; // sale in progress
 
     struct Ilk {
         address token; // the collateral a liquidation of this type pays out
         uint64 listedAt;
-        uint128 genesisLine; // edge: the bootstrap allowance at listing
         bool on;
-    }
-
-    struct Limit {
-        uint128 max; // most collateral (raw units) the seller may take at once
-        uint128 slope; // refill per second
-        uint128 level; // available at `at`
-        uint64 at;
     }
 
     struct Bucket {
@@ -120,26 +93,20 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
     IERC20 public immutable imdUSD;
     ILedgerCover public immutable ledger;
     IBackstopOracle public immutable oracle;
-    bool public immutable edge;
     address public immutable deployer;
 
     address public liquidator;
     /// @notice Parameters: lists and disables types after `seal` (its timelock governs that).
     address public params;
-    address public seller;
     bool public isSealed;
 
     mapping(bytes32 ilk => Ilk) public ilks;
-    /// @notice Every type ever listed (bounded by MAX_ILKS): the edge sleeve nets their booked bad debt.
+    /// @notice Every type ever listed (bounded by MAX_ILKS).
     bytes32[] public ilkList;
     address[] public tokens;
     mapping(address token => bool) public isToken;
-    /// @notice Collateral held per token (bought in bids, not yet paid out or sold).
+    /// @notice Collateral held per token (bought in bids, not yet paid out).
     mapping(address token => uint256) public coll;
-    /// @notice Every unit of `token` the standing bid has ever credited: only rises. The Allocator's auction compares it
-    /// with the run's start to see new collateral; `coll` cannot tell, since an in-kind exit lowers it (audit wave 2).
-    mapping(address token => uint256) public collIn;
-    mapping(address token => Limit) public saleLimit;
     /// @notice The last good high price seen per held token (imdUSD per 1e18 raw), for the dust rule.
     mapping(address token => uint256) public lastHigh;
     /// @notice Tokens Parameters has retired: valued at 0 for conversions while unpriced.
@@ -172,10 +139,8 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
     event Unsent(address indexed user, address indexed token, uint256 amount);
     event Claimed(address indexed user, address indexed token, address to, uint256 amount);
     event Bid(bytes32 indexed ilk, uint256 spent, uint256 received);
-    event BadDebtCovered(bytes32 indexed ilk, uint256 amount);
     event Streamed(uint256 received, uint256 unvested, uint256 streamEnd);
-    event Sold(address indexed token, uint256 amount, uint256 imdUSDIn);
-    event IlkListed(bytes32 indexed ilk, address token, uint256 genesisLine);
+    event IlkListed(bytes32 indexed ilk, address token);
     event IlkDisabled(bytes32 indexed ilk);
     event Retired(address indexed token, bool retired);
 
@@ -192,19 +157,16 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
     error NotReady();
     error OverRoom();
     error BadPrice();
-    error SaleLimit();
-    error SaleShort();
     error Exists();
     error Expired();
     error StillPriced();
 
-    constructor(IERC20 imdUSD_, ILedgerCover ledger_, IBackstopOracle oracle_, bool edge_, string memory name_, string memory symbol_)
+    constructor(IERC20 imdUSD_, ILedgerCover ledger_, IBackstopOracle oracle_, string memory name_, string memory symbol_)
         ERC20(name_, symbol_)
     {
         imdUSD = imdUSD_;
         ledger = ledger_;
         oracle = oracle_;
-        edge = edge_;
         deployer = msg.sender;
         lastSync = uint64(block.timestamp);
         streamEnd = uint64(block.timestamp);
@@ -217,29 +179,24 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
 
     // ================================================================ setup
 
-    /// @notice Deployer, once: the Liquidator (bids), Parameters (listing after seal) and the seller (may be zero).
-    function wire(address liquidator_, address params_, address seller_) external {
+    /// @notice Deployer, once: the Liquidator (bids) and Parameters (listing after seal).
+    function wire(address liquidator_, address params_) external {
         if (msg.sender != deployer) revert Unauthorized();
         if (liquidator != address(0)) revert AlreadyWired();
         liquidator = liquidator_;
         params = params_;
-        seller = seller_;
     }
 
-    /// @notice List a type: the deployer before `seal`, then only Parameters. `genesisLine` is the edge bootstrap
-    /// allowance (ignored on the blue sleeve). The sale limit bounds the seller per collateral token. A type disabled
-    /// earlier may be listed again with the same token (disabling is not final); its listing restarts, `listedAt`
-    /// and `genesisLine` included, so a re-listing opens a fresh 60-day bootstrap allowance (a governance power: the
-    /// Safe's instant disable plus a 48h ADD_SLEEVE_ILK can keep edge capacity above what vested imdUSD supports).
-    function addIlk(bytes32 ilk, address token, uint128 genesisLine, uint128 saleMax, uint128 saleSlope) external {
+    /// @notice List a type: the deployer before `seal`, then only Parameters. A type disabled
+    /// earlier may be listed again with the same token (disabling is not final); its listing restarts.
+    function addIlk(bytes32 ilk, address token) external {
         if (isSealed ? msg.sender != params : msg.sender != deployer) revert Unauthorized();
         Ilk storage k = ilks[ilk];
         if (k.token != address(0)) {
             if (k.on || k.token != token) revert Exists();
             k.on = true;
             k.listedAt = uint64(block.timestamp);
-            k.genesisLine = edge ? genesisLine : 0;
-            emit IlkListed(ilk, token, edge ? genesisLine : 0);
+            emit IlkListed(ilk, token);
             return;
         }
         if (token == address(0) || token == address(imdUSD)) revert UnknownIlk();
@@ -247,12 +204,11 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
             if (tokens.length == MAX_TOKENS) revert TooManyTokens();
             isToken[token] = true;
             tokens.push(token);
-            saleLimit[token] = Limit({max: saleMax, slope: saleSlope, level: saleMax, at: uint64(block.timestamp)});
         }
         if (ilkList.length == MAX_ILKS) revert TooManyTokens();
         ilkList.push(ilk);
-        ilks[ilk] = Ilk({token: token, listedAt: uint64(block.timestamp), genesisLine: edge ? genesisLine : 0, on: true});
-        emit IlkListed(ilk, token, edge ? genesisLine : 0);
+        ilks[ilk] = Ilk({token: token, listedAt: uint64(block.timestamp), on: true});
+        emit IlkListed(ilk, token);
     }
 
     /// @notice Stop bidding on a type (instant: the safe direction). Parameters after seal, the deployer before.
@@ -269,7 +225,7 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
     }
 
     /// @notice Parameters only (RETIRE_SLEEVE_TOKEN, its 48h timelock): value a held token at 0 for conversions while it has no price (a dead
-    /// feed, a written-off stock), so new deposits convert again. It dilutes the holders' claim on that token's value,
+    /// feed), so new deposits convert again. It dilutes the holders' claim on that token's value,
     /// which they still receive in kind on exit; RETIRE_SLEEVE_TOKEN with `on` false undoes it. Refused while the token has a
     /// price (at apply), and it holds only while the token's legs have not updated since: a recovery nobody transacted in
     /// must not leave it at 0 at the next stale read, a gift to whoever's bucket converted then. The next
@@ -302,35 +258,14 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
         return tracked - unvested();
     }
 
-    /// @notice The least imdUSD a bid or a cover leaves in the pool.
+    /// @notice The least imdUSD a bid leaves in the pool.
     function floor() public pure returns (uint256) {
         return MIN_RESIDUE;
     }
 
-    /// @notice Edge sleeve: bad debt booked on its live types that a cover would take now (0 on the blue sleeve).
-    function owedBadDebt() public view returns (uint256 owed) {
-        if (!edge) return 0;
-        for (uint256 i; i < ilkList.length; ++i) {
-            bytes32 ilk = ilkList[i];
-            if (!ilks[ilk].on) continue; // a disabled type's losses are the Treasury's (coverBadDebt refuses it)
-            (,,,, uint128 bad) = ledger.ilkState(ilk);
-            owed += bad;
-        }
-    }
-
-    /// @notice Vested imdUSD less the booked, uncovered edge bad debt a cover would burn (never below the floor's
-    /// residue): the figure conversions, exits, bids and edge lines use.
-    function netVested() public view returns (uint256 a) {
-        a = vested();
-        uint256 f = floor();
-        if (a <= f) return a;
-        uint256 owed = owedBadDebt();
-        a -= Math.min(owed, a - f);
-    }
-
     function bidRoom(bytes32 ilk) public view returns (uint256) {
         if (!ilks[ilk].on) return 0;
-        uint256 a = netVested();
+        uint256 a = vested();
         uint256 f = floor();
         return a > f ? a - f : 0;
     }
@@ -343,21 +278,20 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
         uint256 matured;
         // The same gates as `_convert`: a bucket it would leave waiting is no room.
         (uint256 value, bool ok) = nav();
-        bool waits = !ok || _lossOverRoom() || _priceSupply() / (value + 1) >= MAX_RATE;
+        bool waits = !ok || _priceSupply() / (value + 1) >= MAX_RATE;
         for (uint256 h = waits ? openDays.length : openHead; h < openDays.length; ++h) {
             uint256 day = openDays[h];
             if (day + 2 > today) break;
             matured += buckets[day].amount;
         }
-        uint256 a = netVested() + matured;
+        uint256 a = vested() + matured;
         uint256 f = floor();
         return a > f ? a - f : 0;
     }
 
-    /// @notice Net asset value with collateral at its high price and booked edge bad debt netted (`netVested`); `ok`
-    /// false while any held collateral is unpriced.
+    /// @notice Net asset value with collateral at its high price; `ok` false while any held collateral is unpriced.
     function nav() public view returns (uint256 value, bool ok) {
-        value = netVested();
+        value = vested();
         for (uint256 i; i < tokens.length; ++i) {
             uint256 c = coll[tokens[i]];
             if (c == 0) continue;
@@ -370,20 +304,6 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
             value += Math.mulDiv(c, high, 1e18);
         }
         ok = true;
-    }
-
-    /// @notice The edge bootstrap allowance for `ilk`: its genesis line, falling linearly to zero over 60 days.
-    function bootstrap(bytes32 ilk) public view returns (uint256) {
-        Ilk memory k = ilks[ilk];
-        uint256 elapsed = block.timestamp - k.listedAt;
-        if (elapsed >= BOOTSTRAP) return 0;
-        return Math.mulDiv(k.genesisLine, BOOTSTRAP - elapsed, BOOTSTRAP);
-    }
-
-    function edgeCapacity(bytes32 ilk, uint256 inAuction) external view returns (uint256) {
-        if (!edge || !ilks[ilk].on) return 0;
-        uint256 c = Math.max(EDGE_MULTIPLE * netVested(), bootstrap(ilk));
-        return c > inAuction ? c - inAuction : 0;
     }
 
     /// @notice A user's deposits still in buckets: (day, amount) for each slot.
@@ -497,7 +417,7 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
         uint256 shares = r.shares;
         uint256 supply = totalSupply();
         delete requests[msg.sender];
-        usdOut = Math.mulDiv(netVested(), shares, supply);
+        usdOut = Math.mulDiv(vested(), shares, supply);
         collOut = new uint256[](tokens.length);
         for (uint256 i; i < tokens.length; ++i) {
             collOut[i] = Math.mulDiv(coll[tokens[i]], shares, supply);
@@ -574,41 +494,17 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
         }
         tracked -= spent;
         coll[token] += received;
-        collIn[token] += received;
         emit Bid(ilk, spent, received);
-    }
-
-    // ================================================================ edge first loss
-
-    function coverBadDebt(bytes32 ilk) external nonReentrant notInBid returns (uint256 covered) {
-        if (!edge || !ilks[ilk].on) revert UnknownIlk();
-        sync();
-        (,,,, uint128 bad) = ledger.ilkState(ilk);
-        uint256 a = vested();
-        uint256 f = floor();
-        uint256 room = a > f ? a - f : 0;
-        uint256 amount = Math.min(bad, room);
-        if (amount == 0) return 0;
-        uint256 before = imdUSD.balanceOf(address(this));
-        ledger.cover(ilk, amount);
-        covered = before - imdUSD.balanceOf(address(this));
-        if (covered > amount) revert OverRoom();
-        tracked -= covered;
-        emit BadDebtCovered(ilk, covered);
     }
 
     // ================================================================ arrivals
 
-    /// @notice Fold imdUSD that arrived without a deposit (premium, donations) into the 7-day stream. Permissionless.
-    /// A no-op during a bid and during a sale (the sale counts what arrives in it, once).
+    /// @notice Fold imdUSD that arrived without a deposit (donations) into the 7-day stream. Permissionless.
+    /// A no-op during a bid.
     function sync() public {
         uint256 bal = imdUSD.balanceOf(address(this));
         uint256 counted = tracked + staged;
-        uint256 inSale;
-        assembly ("memory-safe") {
-            inSale := tload(T_SALE)
-        }
-        if (bal <= counted || inSale != 0 || _openIlk() != bytes32(0)) return;
+        if (bal <= counted || _openIlk() != bytes32(0)) return;
         uint256 received = bal - counted;
         uint256 u = unvested();
         uint256 end = streamEnd;
@@ -621,44 +517,6 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
         lastSync = uint64(block.timestamp);
         streamEnd = uint64(block.timestamp + duration);
         emit Streamed(received, total, block.timestamp + duration);
-    }
-
-    // ================================================================ sale path (the allocator)
-
-    /// @notice The allowlisted seller takes `amount` of held collateral and must pay at least `minOut` imdUSD (and at
-    /// least 98% of its low price) back in the same call. Rate-limited per token.
-    function sell(address token, uint256 amount, uint256 minOut, bytes calldata data)
-        external
-        nonReentrant
-        notInBid
-        returns (uint256 got)
-    {
-        if (msg.sender != seller || seller == address(0)) revert Unauthorized();
-        if (amount == 0 || amount > coll[token]) revert ZeroAmount();
-        Limit storage l = saleLimit[token];
-        uint256 level = Math.min(uint256(l.max), uint256(l.level) + uint256(l.slope) * (block.timestamp - l.at));
-        if (amount > level) revert SaleLimit();
-        l.level = uint128(level - amount);
-        l.at = uint64(block.timestamp);
-        (uint256 low, uint256 high, bool ok) = oracle.priceOf(token);
-        if (!ok) revert BadPrice();
-        if (high != 0) lastHigh[token] = high;
-        uint256 floorOut = Math.mulDiv(Math.mulDiv(amount, low, 1e18), 10_000 - MAX_SALE_SLIPPAGE_BPS, 10_000);
-        sync();
-        uint256 before = imdUSD.balanceOf(address(this));
-        coll[token] -= amount;
-        assembly ("memory-safe") {
-            tstore(T_SALE, 1)
-        }
-        IERC20(token).safeTransfer(msg.sender, amount);
-        IBackstopSeller(msg.sender).onBackstopSell(token, amount, data);
-        assembly ("memory-safe") {
-            tstore(T_SALE, 0)
-        }
-        got = imdUSD.balanceOf(address(this)) - before;
-        if (got < minOut || got < floorOut) revert SaleShort();
-        tracked += got; // replaces the collateral's value at once: not an arrival
-        emit Sold(token, amount, got);
     }
 
     // ================================================================ internals
@@ -707,15 +565,8 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
         }
     }
 
-    /// @dev True while booked edge bad debt is more than a cover could take from the pool (a conversion now would be burned).
-    function _lossOverRoom() internal view returns (bool) {
-        uint256 a = vested();
-        uint256 f = floor();
-        return owedBadDebt() > (a > f ? a - f : 0);
-    }
-
     /// @dev Convert every bucket that has matured (day + 2 <= today), oldest first, at the asset value now. Waits (all of
-    /// them convert later) while held collateral is unpriced (fail closed) or a booked loss exceeds the room (BOOKED LOSSES).
+    /// them convert later) while held collateral is unpriced (fail closed).
     function _convert() internal {
         _clearRetired();
         uint256 today = block.timestamp / 1 days;
@@ -728,7 +579,7 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
             if (good && high != 0) lastHigh[tokens[i]] = high; // the dust rule's reference
         }
         (uint256 value, bool ok) = nav();
-        if (!ok || _lossOverRoom()) return;
+        if (!ok) return;
         while (h < n) {
             uint256 day = openDays[h];
             if (day + 2 > today) break;

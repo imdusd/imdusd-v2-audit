@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Treasury} from "../../src/Treasury.sol";
@@ -87,58 +87,6 @@ contract ReviewLedgerTest is CoreTest {
     }
 
     // ------------------------------------------------------------ L2: clear does not renew the grace
-
-    function test_review_L2_clearDoesNotRenewTheGrace() public {
-        _open(alice, SIMD, 1_000e18, 2_900e18, 0.05e18); // $5,000 vs 2,900: CR 172%
-        _open(dave, ETH, 100e18, 50_000e18, 0.05e18);
-        simdFeed.set(4e18); // CR 138% < 170%
-        vm.prank(dave);
-        liquidator.bark(_pid(SIMD, alice));
-        uint256 t0 = vm.getBlockTimestamp();
-        (, uint64 end,) = liquidator.graces(_pid(SIMD, alice));
-        assertEq(end, t0 + 6 hours);
-        vm.warp(t0 + 6 hours - 1);
-        _refresh();
-        // Alice tops up to exactly healthy and clears the mark.
-        vm.prank(alice);
-        ledger.open(SIMD, 0, Adjust(240e18, 0, 0, 0, 0, false, type(uint256).max, address(0)));
-        liquidator.clear(_pid(SIMD, alice));
-        (uint64 at,) = liquidator.marks(_pid(SIMD, alice));
-        assertEq(at, 0, "mark gone");
-        // A hair lower and she is unhealthy again; the new mark inherits the OLD grace end (t0 + 6h).
-        simdFeed.set(3.9e18);
-        vm.warp(t0 + 6 hours);
-        _refresh();
-        vm.prank(dave);
-        liquidator.bark(_pid(SIMD, alice));
-        (, end,) = liquidator.graces(_pid(SIMD, alice));
-        assertEq(end, t0 + 6 hours, "inherited: the grace already ran");
-        vm.prank(dave);
-        (uint256 repaid,,) = liquidator.bite(_pid(SIMD, alice));
-        assertGt(repaid, 0, "bitten at once, no second 6h");
-    }
-
-    /// The memory lasts a mark's lifetime: a position unmarked for 24h gets a fresh grace.
-    function test_review_L2_graceMemoryExpiresWithTheMark() public {
-        _open(alice, SIMD, 1_000e18, 2_900e18, 0.05e18);
-        _open(dave, ETH, 100e18, 50_000e18, 0.05e18);
-        simdFeed.set(4e18);
-        vm.prank(dave);
-        liquidator.bark(_pid(SIMD, alice));
-        uint256 t0 = vm.getBlockTimestamp();
-        vm.prank(alice);
-        ledger.open(SIMD, 0, Adjust(240e18, 0, 0, 0, 0, false, type(uint256).max, address(0)));
-        liquidator.clear(_pid(SIMD, alice));
-        vm.warp(t0 + 24 hours + 1);
-        _refresh();
-        simdFeed.set(3.9e18);
-        vm.prank(dave);
-        liquidator.bark(_pid(SIMD, alice));
-        uint256 t1 = vm.getBlockTimestamp();
-        vm.prank(dave);
-        vm.expectRevert(abi.encodeWithSelector(Liquidator.InGrace.selector, t1 + 6 hours));
-        liquidator.bite(_pid(SIMD, alice));
-    }
 
     // ------------------------------------------------------------ I8: the mark's 24h count priced time only
 
@@ -277,9 +225,10 @@ contract ReviewLedgerTest is CoreTest {
         // Lowering is instant, governor only, strictly lowering.
         vm.expectRevert(Governed.NotGovernor.selector);
         params.lowerUnbackedBrake(0.02e18);
+        uint256 r4Before229 = uint256(params.unbackedBrake()); // not a lowering = a no-op, never a revert
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
         params.lowerUnbackedBrake(0.05e18);
+        assertEq(uint256(params.unbackedBrake()), r4Before229, "no-op");
         vm.prank(governor);
         params.lowerUnbackedBrake(0.02e18);
         assertEq(params.unbackedBrake(), 0.02e18);
@@ -290,7 +239,7 @@ contract ReviewLedgerTest is CoreTest {
         vm.expectRevert(Governed.NotGovernor.selector);
         params.lowerLine(SIMD, before - 1);
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
+        // not a lowering = a no-op, never a revert (the value stands; checked below)
         params.lowerLine(SIMD, before);
         vm.prank(governor);
         vm.expectRevert(ParametersBase.UnknownIlk.selector);
@@ -338,23 +287,6 @@ contract ReviewLedgerTest is CoreTest {
     }
 
     // ------------------------------------------------------------ peg F2: keeper cap lowers at once
-
-    function test_review_pegF2_lowerKeeperCapInstant() public {
-        vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.lowerKeeperCap(0); // nothing to lower yet
-        bytes memory setCap = abi.encode(params.SET_KEEPER_CAP(), uint256(1_000e18));
-        vm.prank(governor);
-        params.propose(setCap);
-        vm.warp(block.timestamp + 48 hours);
-        params.applyPending();
-        assertEq(params.keeperCap(), 1_000e18);
-        vm.expectRevert(Governed.NotGovernor.selector);
-        params.lowerKeeperCap(500e18);
-        vm.prank(governor);
-        params.lowerKeeperCap(500e18);
-        assertEq(params.keeperCap(), 500e18);
-    }
 
     // ------------------------------------------------------------ C1: upfront fee after the last borrower closes
 
@@ -481,18 +413,13 @@ contract ReviewLedgerTest is CoreTest {
 
     // ------------------------------------------------------------ cross-stream (integration of the earlier review's fix streams)
 
-    /// F3 x peg keeper (characterisation, decision OPEN): the brake lives in `Ledger.adjust`; the peg keeper mints through
-    /// `ImdUSD.mint` under its minter role and is bounded only by `Parameters.keeperCap`. So while every type is braked,
-    /// the keeper still mints. Pinned here so a change either way is deliberate.
-    function test_review_cross_F3_brakeDoesNotStopTheKeeperMint() public {
+    /// F3 x minter hub (characterisation; day 1, was the peg keeper): the brake lives in `Ledger.adjust`; a hub spoke mints
+    /// through the hub under ITS caps and the Safe's freeze, not under the core's brake. So while every core type is braked
+    /// by the Ledger's own bad debt, a spoke still mints inside its cap. Pinned here so a change either way is deliberate.
+    function test_review_cross_F3_brakeDoesNotStopAHubSpokeMint() public {
         KeeperStub keeper = new KeeperStub(usd);
-        bytes memory pk = abi.encode(params.SET_KEEPER(), address(keeper));
-        vm.prank(governor);
-        params.propose(pk);
-        vm.warp(vm.getBlockTimestamp() + 48 hours);
-        params.applyPending();
-        _refresh();
-        assertTrue(usd.isMinter(address(keeper)));
+        _addSpoke(address(keeper), 10_000e18, false);
+        assertFalse(usd.isMinter(address(keeper)), "a spoke is not a minter: the hub is");
 
         _makeBadDebt();
         assertGt(ledger.unbacked() * 1e18 / usd.circulating(), params.unbackedBrake(), "the brake binds");
@@ -503,7 +430,7 @@ contract ReviewLedgerTest is CoreTest {
         uint256 unbacked0 = ledger.unbacked();
         keeper.mint(address(this), 5_000e18); // not braked
         assertEq(usd.balanceOf(address(this)), 5_000e18);
-        assertEq(ledger.unbacked(), unbacked0, "a keeper mint is outstanding supply, not bad debt");
+        assertEq(ledger.unbacked(), unbacked0, "a spoke's mint is outstanding supply at the hub, not bad debt");
         _assertSupply();
     }
 }
@@ -617,13 +544,13 @@ contract ReviewScenariosTest is System {
         _deploySystem(IERC20(address(new MockERC20("v1", 18))));
         ParametersBase.Risk memory er = _risk(1.4e18, 50_000e18);
         er.redeemDivisor = 4;
-        _addIlk(ETH, address(weth), ethFeed, ethFeed, IFeed(address(0)), address(0), address(0), true, er);
+        _addIlk(ETH, address(weth), ethFeed, ethFeed, address(0), address(0), true, er);
         ParametersBase.Risk memory sr = _risk(1.08e18, 200_000e18);
         sr.chop = 0.05e18;
         sr.rateFloor = 0.005e18;
         sr.redeemFloor = 0.001e18;
         sr.redeemDivisor = 8;
-        _addIlk(STABLE, address(usdx), usdxFeed, usdxFeed, IFeed(address(0)), address(0), address(0), true, sr);
+        _addIlk(STABLE, address(usdx), usdxFeed, usdxFeed, address(0), address(0), true, sr);
         savings = new SavingsVault(IERC20(address(usd)));
         params.setGenesisSavings(address(savings), 0.35e18);
         params.seal();
@@ -828,17 +755,19 @@ contract ReviewScenariosTest is System {
     }
 }
 
-/// @dev A stand-in peg keeper: mints under the keeper role and reports its outstanding for the supply equation.
+/// @dev A stand-in hub spoke (was a stand-in peg keeper): mints through the minter hub, which counts its outstanding.
 contract KeeperStub {
     ImdUSD public immutable usd;
-    uint256 public outstanding;
 
     constructor(ImdUSD usd_) {
         usd = usd_;
     }
 
     function mint(address to, uint256 amount) external {
-        outstanding += amount;
-        usd.mint(to, amount);
+        IHubMint(usd.hub()).mint(to, amount);
     }
+}
+
+interface IHubMint {
+    function mint(address to, uint256 amount) external returns (bool);
 }

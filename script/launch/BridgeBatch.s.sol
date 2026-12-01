@@ -1,104 +1,113 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {console2} from "forge-std/console2.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
-import {DeployTypes, RobinhoodConfig} from "../DeployConfig.sol";
-import {BetaEntry, RobinhoodEntry} from "./LaunchBase.sol";
+import {ImdUSD} from "../../src/ImdUSD.sol";
+import {Parameters} from "../../src/Parameters.sol";
+import {LzChains, LzPaths} from "../LzPaths.sol";
+import {EthEntry, RobinhoodEntry, BaseChainEntry} from "./LaunchBase.sol";
 import {SafeBatch} from "./SafeBatch.s.sol";
 
-/// @notice The Safe's bridge acts on ONE chain, as Safe Transaction Builder files, each SIMULATED FROM THAT
-/// CHAIN'S SAFE first and applied in the simulation after its timelock (nothing is broadcast). Two SEPARATE steps:
+/// @notice The Safe's bridge acts on ONE chain, as Safe Transaction Builder files, each SIMULATED FROM THAT CHAIN'S SAFE first and
+/// applied in the simulation after its timelock (nothing is broadcast). SET_BRIDGE is once per chain; the path and open files
+/// are PER REMOTE (LAUNCH_REMOTES = one config name; several comma-separated in one proposal only with LAUNCH_MULTI_REMOTE=yes,
+/// as the bridge has one pending slot, one file per remote means the next path's file waits for the last to apply).
+/// Topology: a star (LzPaths): on Ethereum the remotes are robinhood, base, ...; everywhere else the one remote is eth, and any
+/// other pair is refused (NotAPath).
 ///
-///   forge script script/launch/BridgeBatch.s.sol:BridgeBatch<Beta|Robinhood> --sig "path()" --rpc-url <rpc>
-///       (launch.sh bridgepath)  file B2: ImdBridge.propose(BATCH) = SET_PATH (peer = the OTHER chain's ImdBridge, out/in
-///       limits 50,000/day each way (RobinhoodConfig OUT_LIMIT / IN_LIMIT, mirrored), enforced lzReceive options) + both
-///       library pins (send ULN302, receive ULN302, grace 0)
-///       + the executor config + the ULN config on each library: 3 REQUIRED DVNs (LayerZero Labs, Twinstake, P2P, sorted),
-///       optional = NIL, 15 confirmations from mainnet / 20 from 4663. Needs LAUNCH_PEER_BRIDGE (the other record's bridge).
-///       Reversible: until SET_BRIDGE the bridge mints nothing, and the Safe can pause the path at once.
-///       SINCE A REVIEW BEFORE WAVE 5B: the file PAUSES the path first (instant, the same Safe transaction), so the
-///       path is created closed and stays closed until file B3; packets verified meanwhile wait at the endpoint.
+///   LAUNCH_REMOTES=base LAUNCH_PEERS=<Base's ImdBridge> forge script script/launch/BridgeBatch.s.sol:BridgeBatch<Eth|...> --sig "path()"
+///       (launch.sh bridgepath base)  file B2-<remotes>: ImdBridge.pause(eid) per remote, then ONE propose(BATCH) holding each
+///       remote's six items (LzPaths.batchItems): SET_PATH (peer = the far ImdBridge, limits, enforced lzReceive options), the delay
+///       settings, both library pins (grace 0), executor + ULN config (3 REQUIRED DVNs, NIL optional, the source chain's
+///       confirmations). Reversible: until SET_BRIDGE the bridge mints nothing. A REVIEW BEFORE WAVE 5b: the path is created
+///       PAUSED (instant, the same Safe transaction) and stays closed until its file B3.
+///       ADDING A REMOTE LATER touches no live path: the simulation compares every other path's raw state before and after.
 ///
-///   forge script script/launch/BridgeBatch.s.sol:BridgeBatch<Beta|Robinhood> --sig "setBridge()" --rpc-url <rpc>
-///       (launch.sh setbridge)  file B1: Parameters.propose(SET_BRIDGE, ImdBridge). ImdUSD.setBridge works ONCE
-///       (AlreadySet): the bridge contract becomes imdUSD's minter for good, only pausable. Refused unless
-///       LAUNCH_WAVE5_RECHECK=clean: write it only after the wave-5 audit re-check of the bridge came back clean.
+///   ... --sig "setBridge()"   (launch.sh setbridge)  file B1, ONCE PER CHAIN: Parameters.propose(SET_BRIDGE, ImdBridge).
+///       ImdUSD.setBridge works ONCE (AlreadySet): the bridge becomes imdUSD's minter for good, only pausable. Refused unless
+///       LAUNCH_BRIDGE_RECHECK=clean: write it only after the bridge re-check came back clean.
 ///
-///   forge script script/launch/BridgeBatch.s.sol:BridgeBatch<Beta|Robinhood> --sig "open()" --rpc-url <rpc>
-///       (launch.sh bridgeopen)  file B3: ImdBridge.propose(UNPAUSE). Refused unless SET_BRIDGE has APPLIED on this chain
-///       (imdUSD's bridge = this bridge), the path is set and paused, and LAUNCH_SWEEP_DONE=yes: the Safe has done the
-///       VOID SWEEP (voidPayload of every payload the endpoint stores for the path that no peer Sent matches at that
-///       nonce, ImdBridge header) after SET_BRIDGE applied. UNPAUSE restarts the instant allowance empty.
+///   LAUNCH_REMOTES=base LAUNCH_SWEEP_DONE=base ... --sig "open()"   (launch.sh bridgeopen base)  file B3-<remotes>:
+///       ImdBridge.propose(UNPAUSE), one BATCH for several. Refused unless SET_BRIDGE has APPLIED on this chain, each path is set
+///       and paused, and LAUNCH_SWEEP_DONE names exactly the same remotes: the Safe has done the VOID SWEEP of each of those
+///       paths (voidPayload of every payload the endpoint stores for it that no peer Sent matches at that nonce; for a replay of
+///       an honest packet of ANY peer: hold + RELEASE 0, ImdBridge header) after SET_BRIDGE applied. UNPAUSE restarts the instant
+///       allowance empty. UNPAUSE may not share a BATCH with a path change for the same eid; other remotes are fine.
 ///
-/// ORDER (a review before wave 5b): B2 (path, paused) and B1 (SET_BRIDGE) in either order, then the sweep, then B3 (48 h). The old order
-/// (the path OPEN before SET_BRIDGE) let packets verified in between run into a full allowance at SET_BRIDGE; B2 now
-/// refuses to leave the path open. All proposals wait 48 h (Parameters' SET_BRIDGE, ImdBridge's own Governed timelock);
-/// anyone applies after. Value can cross only once SET_BRIDGE x2, path x2 and UNPAUSE x2 have applied on both chains.
-/// Files go to LAUNCH_SAFE_DIR/bridge/.
+/// ORDER: B2 (path, paused) and B1 (SET_BRIDGE) in either order, then the sweep, then B3 (48 h). All proposals wait 48 h;
+/// anyone applies after. Value crosses a path only once SET_BRIDGE x2, path x2 and UNPAUSE x2 have applied at its two ends.
+/// Files go to LAUNCH_SAFE_DIR/.
 abstract contract BridgeBatch is SafeBatch {
-    function run() external pure override {
-        revert("BridgeBatch: call path(), setBridge() or open() (separate steps, 1207-LAUNCH)");
+    function _start() internal returns (ImdUSD usd, Parameters p, ImdBridge b, string memory dir) {
+        dir = _dir(); // checks the plan landed
+        (usd, p, b) = (_usd(), _params(), _bridge());
+        require(address(b) != address(0), "no bridge in the plan");
     }
 
-    /// @notice The path's enforced options: the ONE source is RobinhoodConfig.enforcedOptions() (lzReceive gas LZ_RECEIVE_GAS =
-    /// 250,000; the worst path measured with the real ImdUSD today is 192,299, see its note for Glamsterdam), so a path cannot
-    /// carry another value.
-    function enforcedOptions() public pure returns (bytes memory) {
-        return RobinhoodConfig.enforcedOptions();
+    function _local() internal pure returns (uint256) {
+        return config().chain.chainId;
     }
 
-    /// @dev The other side's eid and this side's whole launch BATCH for it.
-    function _remoteEid() internal pure virtual returns (uint32);
-
-    function _pathBatch(bytes32 peer) internal pure virtual returns (bytes memory);
-
-    function _start() internal returns (Deployed memory d, string memory dir) {
-        Rec memory r;
-        (d, r) = _load();
-        require(r.exists, "no record");
-        DeployTypes.Config memory cfg = config();
-        for (uint8 s = 1; s <= 4; ++s) _checkStage(cfg, d, r, s, false);
-        _checkStage(cfg, d, r, cfg.bridge.enabled ? 5 : 6, false); // the bridge landed
-        dir = string.concat(vm.envOr("LAUNCH_SAFE_DIR", string.concat("deploy/mainnet/out/safe/", configName())), "/bridge");
-        vm.createDir(dir, true);
+    /// @dev The remotes named by LAUNCH_REMOTES; each must have a path with this chain (the star).
+    function _remotes() internal view returns (LzChains.Chain[] memory r, string memory label) {
+        string[] memory names = vm.envString("LAUNCH_REMOTES", ",");
+        require(names.length != 0, "LAUNCH_REMOTES: the remote's config name (eth, robinhood, base), or several");
+        // ONE remote per proposal by default. Two remotes' B2 is ~5.5 KB = ~174 new storage slots in Governed's
+        // pending payload (one remote ~89): under Glamsterdam's state-gas pricing it may not fit one transaction, and one
+        // file per path keeps each path's 48 h and its review separate. Several only on purpose: LAUNCH_MULTI_REMOTE=yes.
+        require(
+            names.length == 1 || keccak256(bytes(vm.envOr("LAUNCH_MULTI_REMOTE", string("")))) == keccak256("yes"),
+            "LAUNCH_REMOTES: one remote per bridge proposal (several in one only with LAUNCH_MULTI_REMOTE=yes)"
+        );
+        r = new LzChains.Chain[](names.length);
+        for (uint256 i; i < names.length; ++i) {
+            r[i] = LzChains.byName(bytes32(bytes(names[i])));
+            LzPaths.link(_local(), r[i].chainId); // reverts NotAPath
+            for (uint256 j; j < i; ++j) require(r[j].eid != r[i].eid, "LAUNCH_REMOTES names a remote twice");
+            label = string.concat(label, i == 0 ? "" : "+", names[i]);
+        }
     }
 
-    /// @notice File B2, the path BATCH (see the contract note).
+    /// @notice File B2 (see the contract note).
     function path() external {
-        (Deployed memory d, string memory dir) = _start();
-        ImdBridge b = d.bridge;
-        address peer = vm.envAddress("LAUNCH_PEER_BRIDGE");
-        require(peer != address(0) && peer != address(b), "LAUNCH_PEER_BRIDGE: the OTHER chain's ImdBridge");
-        uint32 eid = _remoteEid();
-        if (b.peers(eid) != bytes32(0)) return console2.log("file B2 not written: the path is already set", vm.toString(b.peers(eid)));
+        (,, ImdBridge b, string memory dir) = _start();
+        (LzChains.Chain[] memory r, string memory label) = _remotes();
+        address[] memory peers = vm.envAddress("LAUNCH_PEERS", ",");
+        require(peers.length == r.length, "LAUNCH_PEERS: one ImdBridge address per remote, in the same order");
         if (b.pendingEta() != 0) return console2.log("file B2 not written: a proposal is pending on the bridge (apply or cancel it first)");
-        bytes32 peer32 = bytes32(uint256(uint160(peer)));
-        bytes memory payload = _pathBatch(peer32);
+        bytes[] memory items = new bytes[](6 * r.length);
+        Tx[] memory t = new Tx[](r.length + 1);
+        string memory what;
+        for (uint256 i; i < r.length; ++i) {
+            require(peers[i] != address(0) && peers[i] != address(b), "LAUNCH_PEERS: the FAR chain's ImdBridge");
+            if (b.peers(r[i].eid) != bytes32(0)) {
+                return console2.log("file B2 not written: the path is already set", vm.toString(b.peers(r[i].eid)));
+            }
+            bytes32 peer32 = bytes32(uint256(uint160(peers[i])));
+            bytes[] memory six =
+                LzPaths.batchItems(_local(), r[i].chainId, LzPaths.setPath(_local(), r[i].chainId, peer32));
+            for (uint256 j; j < 6; ++j) items[6 * i + j] = six[j];
+            t[i] = Tx(address(b), abi.encodeWithSignature("pause(uint32)", r[i].eid)); // created closed
+        }
+        t[r.length] = Tx(address(b), abi.encodeWithSignature("propose(bytes)", abi.encode(uint8(6), items)));
+        bytes32 live = _otherPaths(b, r);
         uint256 at = vm.getBlockTimestamp();
-        Tx[] memory t = new Tx[](2);
-        t[0] = Tx(address(b), abi.encodeWithSignature("pause(uint32)", eid)); // a review before wave 5b: created closed, opened by file B3
-        t[1] = Tx(address(b), abi.encodeWithSignature("propose(bytes)", payload));
-        _exec(config().governor, t);
+        _exec(t);
         _applyBridge(b);
-        require(b.peers(eid) == peer32, "simulated: peer");
-        require(b.sendLibrary(eid) != address(0) && b.receiveLibrary(eid) != address(0), "simulated: libraries pinned");
-        require(b.configured(b.sendLibrary(eid), eid) && b.configured(b.receiveLibrary(eid), eid), "simulated: ULN configs set");
-        require(keccak256(b.enforcedOptions(eid)) == keccak256(enforcedOptions()), "simulated: enforced options");
-        require(b.availableOut(eid) != 0 && b.availableIn(eid) != 0, "simulated: limits");
-        require(b.paused(eid), "simulated: path paused until SET_BRIDGE, the void sweep and file B3");
-        require(_delayIs(b, eid), "simulated: delay settings (instant cap, claim delay, queue breaker)");
-        _write(
+        require(_otherPaths(b, r) == live, "simulated: another path's state changed");
+        for (uint256 i; i < r.length; ++i) {
+            _checkPath(b, r[i], bytes32(uint256(uint160(peers[i]))));
+            what = string.concat(what, i == 0 ? "" : " ", _describe(b, r[i], peers[i]));
+        }
+        _writeFile(
             dir,
-            2,
+            string.concat("B2-", label),
             at,
-            string.concat("Bridge path to eid ", vm.toString(uint256(eid)), ": peer, limits, libraries, 3 DVNs"),
+            string.concat("Bridge path(s) to ", label, ": peer, limits, libraries, 3 DVNs"),
             string.concat(
-                "ImdBridge.propose(BATCH: SET_PATH peer ", vm.toString(peer), _limitsAndGas(b, eid),
-                "; SET_DELAY instant cap ", vm.toString(RobinhoodConfig.INSTANT_CAP / 1e18), " imdUSD/day, claim delay ",
-                vm.toString(RobinhoodConfig.CLAIM_DELAY / 1 hours), " h, queue breaker ", vm.toString(RobinhoodConfig.QUEUE_BREAKER / 1e18),
-                " imdUSD over 4 UTC days; pin send + receive ULN302; executor + ULN config, 3 required DVNs, optional NIL). ",
-                "Pauses the path first: it stays CLOSED until file B3 (after SET_BRIDGE and the void sweep). ",
+                "ImdBridge.propose(BATCH). ", what,
+                " Pauses each path first: it stays CLOSED until its file B3 (after SET_BRIDGE and the void sweep). ",
                 "Anyone calls ImdBridge.applyPending() 48 h after it executes."
             ),
             config().governor,
@@ -106,80 +115,130 @@ abstract contract BridgeBatch is SafeBatch {
         );
     }
 
+    function _checkPath(ImdBridge b, LzChains.Chain memory r, bytes32 peer32) internal view {
+        require(b.peers(r.eid) == peer32, "simulated: peer");
+        require(b.sendLibrary(r.eid) != address(0) && b.receiveLibrary(r.eid) != address(0), "simulated: libraries pinned");
+        require(b.configured(b.sendLibrary(r.eid), r.eid) && b.configured(b.receiveLibrary(r.eid), r.eid), "simulated: ULN configs set");
+        require(keccak256(b.enforcedOptions(r.eid)) == keccak256(LzPaths.enforcedOptions(r.chainId)), "simulated: enforced options");
+        require(b.availableOut(r.eid) != 0 && b.availableIn(r.eid) != 0, "simulated: limits");
+        require(b.paused(r.eid), "simulated: path paused until SET_BRIDGE, the void sweep and file B3");
+        require(_delayIs(b, r), "simulated: delay settings (instant cap, claim delay, queue breaker)");
+    }
+
     /// @dev What the signers read about the path, built from the SIMULATED bridge (its full windows after apply) and the one
-    /// source of the enforced options, so the description cannot drift from the payload (fixed before audit wave 5: it said 200,000
-    /// gas while the payload carried 250,000).
-    function _limitsAndGas(ImdBridge b, uint32 eid) internal view returns (string memory) {
+    /// source of the settings, so the description cannot drift from the payload (wave-5 pre-fix 4).
+    function _describe(ImdBridge b, LzChains.Chain memory r, address peer) internal view returns (string memory) {
+        LzPaths.Link memory l = LzPaths.link(_local(), r.chainId);
         return string.concat(
-            " limits ", vm.toString(b.availableOut(eid) / 1e18), " imdUSD/day out, ", vm.toString(b.availableIn(eid) / 1e18),
-            " imdUSD/day in + enforced lzReceive gas ", vm.toString(uint256(RobinhoodConfig.LZ_RECEIVE_GAS))
+            string.concat(
+                "[eid ", vm.toString(uint256(r.eid)), ": peer ", vm.toString(peer), ", limits ", vm.toString(b.availableOut(r.eid) / 1e18),
+                " out / ", vm.toString(b.availableIn(r.eid) / 1e18), " in imdUSD per ", vm.toString(l.window / 1 hours), " h, lzReceive gas ",
+                vm.toString(uint256(r.receiveGas))
+            ),
+            string.concat(
+                "; instant cap ", vm.toString(l.instantCap / 1e18), "/day, claim delay ", vm.toString(l.claimDelay / 1 hours),
+                " h, queue breaker ", vm.toString(l.queueBreaker / 1e18), " over 4 UTC days; confirmations ",
+                vm.toString(uint256(LzChains.byId(_local()).confirmations)), " out / ", vm.toString(uint256(r.confirmations)), " in; 3 required DVNs, optional NIL]"
+            )
         );
     }
 
-    /// @dev The simulated bridge holds the launch delay settings for `eid` (RobinhoodConfig, both paths).
-    function _delayIs(ImdBridge b, uint32 eid) internal view returns (bool) {
-        (,, uint64 capSD) = b.instantIn(eid);
-        (,,, uint64 breakerSD, uint32 delay,,) = b.breakers(eid);
-        return uint256(capSD) * 1e12 == RobinhoodConfig.INSTANT_CAP && delay == RobinhoodConfig.CLAIM_DELAY
-            && uint256(breakerSD) * 1e12 == RobinhoodConfig.QUEUE_BREAKER;
+    function _delayIs(ImdBridge b, LzChains.Chain memory r) internal view returns (bool) {
+        LzPaths.Link memory l = LzPaths.link(_local(), r.chainId);
+        (,, uint64 capSD) = b.instantIn(r.eid);
+        (,,, uint64 breakerSD, uint32 delay,,) = b.breakers(r.eid);
+        return uint256(capSD) * 1e12 == l.instantCap && delay == l.claimDelay && uint256(breakerSD) * 1e12 == l.queueBreaker;
     }
 
-    /// @notice File B1, SET_BRIDGE (see the contract note): only with LAUNCH_WAVE5_RECHECK=clean.
+    /// @dev The RAW state of every path of this chain that is not in `r` (no decayed figure: time alone must not move it).
+    function _otherPaths(ImdBridge b, LzChains.Chain[] memory r) internal view returns (bytes32 h) {
+        uint256[] memory all = LzPaths.remotes(_local());
+        for (uint256 i; i < all.length; ++i) {
+            uint32 eid = LzChains.byId(all[i]).eid;
+            bool mine;
+            for (uint256 j; j < r.length; ++j) mine = mine || r[j].eid == eid;
+            if (!mine) h = keccak256(abi.encode(h, _raw(b, eid)));
+        }
+    }
+
+    function _raw(ImdBridge b, uint32 eid) internal view returns (bytes32 h) {
+        string[11] memory keyed = [
+            "peers(uint32)", "enforcedOptions(uint32)", "paused(uint32)", "outbound(uint32)", "inbound(uint32)", "feeBps(uint32)",
+            "sendLibrary(uint32)", "receiveLibrary(uint32)", "instantIn(uint32)", "breakers(uint32)", "breakerBuckets(uint32)"
+        ];
+        for (uint256 i; i < keyed.length; ++i) {
+            (bool ok, bytes memory v) = address(b).staticcall(abi.encodeWithSignature(keyed[i], eid));
+            require(ok, keyed[i]);
+            h = keccak256(abi.encode(h, v));
+        }
+        h = keccak256(abi.encode(h, b.configured(b.sendLibrary(eid), eid), b.configured(b.receiveLibrary(eid), eid)));
+    }
+
+    /// @notice File B1, SET_BRIDGE (see the contract note): once per chain, only with LAUNCH_BRIDGE_RECHECK=clean.
     function setBridge() external {
         require(
-            keccak256(bytes(vm.envOr("LAUNCH_WAVE5_RECHECK", string("")))) == keccak256("clean"),
-            "SET_BRIDGE is one-time: set LAUNCH_WAVE5_RECHECK=clean only once the wave-5 re-check of the bridge is clean"
+            keccak256(bytes(vm.envOr("LAUNCH_BRIDGE_RECHECK", string("")))) == keccak256("clean"),
+            "SET_BRIDGE is one-time: set LAUNCH_BRIDGE_RECHECK=clean only once the bridge re-check (07 O11) is clean"
         );
-        (Deployed memory d, string memory dir) = _start();
-        if (d.usd.bridge() != address(0)) return console2.log("file B1 not written: imdUSD's bridge is already set", d.usd.bridge());
-        if (_held(d, _bit(d.params.SET_BRIDGE()) | _bit(d.params.BATCH()))) {
+        (ImdUSD usd, Parameters p, ImdBridge b, string memory dir) = _start();
+        if (usd.bridge() != address(0)) return console2.log("file B1 not written: imdUSD's bridge is already set", usd.bridge());
+        if (p.locked() & ((uint256(1) << p.SET_BRIDGE()) | (uint256(1) << p.BATCH())) != 0) {
             return console2.log("file B1 not written: a proposal on chain holds SET_BRIDGE");
         }
         uint256 at = vm.getBlockTimestamp();
         Tx[] memory t = new Tx[](1);
-        t[0] = Tx(address(d.params), abi.encodeWithSignature("propose(bytes)", abi.encode(d.params.SET_BRIDGE(), address(d.bridge))));
-        _exec(config().governor, t);
-        _applyAfterTimelock(d, d.params.SET_BRIDGE());
-        require(d.usd.bridge() == address(d.bridge) && d.usd.isMinter(address(d.bridge)), "simulated: SET_BRIDGE");
-        _write(
+        t[0] = Tx(address(p), abi.encodeWithSignature("propose(bytes)", abi.encode(p.SET_BRIDGE(), address(b))));
+        _exec(t);
+        _applyParams(address(p), p.SET_BRIDGE());
+        require(usd.bridge() == address(b) && usd.isMinter(address(b)), "simulated: SET_BRIDGE");
+        // C2: the minters are exactly the Ledger, the hub and this bridge.
+        require(usd.isMinter(_piece("Ledger")) && usd.isMinter(address(_hub())), "simulated: Ledger and hub stay minters");
+        _writeFile(
             dir,
-            1,
+            "B1",
             at,
-            string.concat("ONE-TIME, FINAL: imdUSD bridge = ", vm.toString(address(d.bridge))),
+            string.concat("ONE-TIME, FINAL: imdUSD bridge = ", vm.toString(address(b))),
             string.concat(
-                "Parameters.propose(SET_BRIDGE, ImdBridge ", vm.toString(address(d.bridge)),
-                "). ImdUSD.setBridge works once: this bridge becomes imdUSD's minter for good (pausable, never replaceable). ",
-                "Written only after the wave-5 audit re-check was declared clean. Anyone calls Parameters.applyPending() 48 h after it executes."
+                "Parameters.propose(SET_BRIDGE, ImdBridge ", vm.toString(address(b)),
+                "). ImdUSD.setBridge works once: this bridge becomes imdUSD's minter for good (pausable, never replaceable), for every path it has or ever gets. ",
+                "Written only after the bridge re-check was declared clean. Anyone calls Parameters.applyPending() 48 h after it executes."
             ),
             config().governor,
             t
         );
     }
 
-    /// @notice File B3, UNPAUSE of the path (a review before wave 5b): only after SET_BRIDGE has applied here and the Safe swept.
+    /// @notice File B3, UNPAUSE of the named path(s) (see the contract note).
     function open() external {
-        (Deployed memory d, string memory dir) = _start();
-        ImdBridge b = d.bridge;
-        uint32 eid = _remoteEid();
-        require(d.usd.bridge() == address(b), "file B3: SET_BRIDGE (file B1) has not applied on this chain");
-        require(b.peers(eid) != bytes32(0) && b.paused(eid), "file B3: the path (file B2) is not set, or not paused");
+        (ImdUSD usd,, ImdBridge b, string memory dir) = _start();
+        (LzChains.Chain[] memory r, string memory label) = _remotes();
+        require(usd.bridge() == address(b), "file B3: SET_BRIDGE (file B1) has not applied on this chain");
         require(
-            keccak256(bytes(vm.envOr("LAUNCH_SWEEP_DONE", string("")))) == keccak256("yes"),
-            "file B3: do the void sweep first (voidPayload of every stored payload no peer Sent matches at its nonce), then LAUNCH_SWEEP_DONE=yes"
+            keccak256(bytes(vm.envOr("LAUNCH_SWEEP_DONE", string("")))) == keccak256(bytes(vm.envString("LAUNCH_REMOTES"))),
+            "file B3: do the void sweep of EACH path first (voidPayload of every stored payload no peer Sent matches at its nonce), then LAUNCH_SWEEP_DONE=<the same remotes>"
         );
         if (b.pendingEta() != 0) return console2.log("file B3 not written: a proposal is pending on the bridge (apply or cancel it first)");
+        bytes[] memory items = new bytes[](r.length);
+        for (uint256 i; i < r.length; ++i) {
+            require(b.peers(r[i].eid) != bytes32(0) && b.paused(r[i].eid), "file B3: the path (file B2) is not set, or not paused");
+            items[i] = abi.encode(uint8(5), r[i].eid);
+        }
+        bytes32 live = _otherPaths(b, r);
         uint256 at = vm.getBlockTimestamp();
         Tx[] memory t = new Tx[](1);
-        t[0] = Tx(address(b), abi.encodeWithSignature("propose(bytes)", abi.encode(uint8(5), eid)));
-        _exec(config().governor, t);
+        t[0] = Tx(address(b), abi.encodeWithSignature("propose(bytes)", r.length == 1 ? items[0] : abi.encode(uint8(6), items)));
+        _exec(t);
         _applyBridge(b);
-        require(!b.paused(eid), "simulated: path open");
-        require(b.availableInstant(eid) == 0, "simulated: the instant allowance starts empty at the reopening");
-        _write(
+        require(_otherPaths(b, r) == live, "simulated: another path's state changed");
+        for (uint256 i; i < r.length; ++i) {
+            require(!b.paused(r[i].eid), "simulated: path open");
+            require(b.availableInstant(r[i].eid) == 0, "simulated: the instant allowance starts empty at the reopening");
+        }
+        _writeFile(
             dir,
-            3,
+            string.concat("B3-", label),
             at,
-            string.concat("Open the bridge path to eid ", vm.toString(uint256(eid)), " (UNPAUSE)"),
+            string.concat("Open the bridge path(s) to ", label, " (UNPAUSE)"),
             "ImdBridge.propose(UNPAUSE). Only after SET_BRIDGE applied on this chain and the void sweep. The instant allowance starts empty and refills over a day. Anyone calls ImdBridge.applyPending() 48 h after it executes.",
             config().governor,
             t
@@ -198,24 +257,8 @@ abstract contract BridgeBatch is SafeBatch {
     }
 }
 
-/// @dev Mainnet's side (the beta record + `launch.sh bridge`): its path to 4663.
-contract BridgeBatchBeta is BridgeBatch, BetaEntry {
-    function _remoteEid() internal pure override returns (uint32) {
-        return RobinhoodConfig.EID;
-    }
+contract BridgeBatchEth is BridgeBatch, EthEntry {}
 
-    function _pathBatch(bytes32 peer) internal pure override returns (bytes memory) {
-        return RobinhoodConfig.launchBatchMainnet(RobinhoodConfig.robinhoodPathOnMainnet(peer));
-    }
-}
+contract BridgeBatchRobinhood is BridgeBatch, RobinhoodEntry {}
 
-/// @dev 4663's side: its path to mainnet.
-contract BridgeBatchRobinhood is BridgeBatch, RobinhoodEntry {
-    function _remoteEid() internal pure override returns (uint32) {
-        return RobinhoodConfig.MAINNET_EID;
-    }
-
-    function _pathBatch(bytes32 peer) internal pure override returns (bytes memory) {
-        return RobinhoodConfig.launchBatch4663(RobinhoodConfig.mainnetPath(peer));
-    }
-}
+contract BridgeBatchBaseChain is BridgeBatch, BaseChainEntry {}

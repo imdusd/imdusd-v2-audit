@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
+
+import {LzPaths} from "../../script/LzPaths.sol";
 
 import {W4Bridge} from "../utils/W4Bridge.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
@@ -24,7 +26,7 @@ contract AuditW5BridgeBulkCancelTest is W4Bridge {
     function setUp() public {
         _setUpW4();
         _openBoth(L);
-        (D, B) = (rh.DEFAULT_DELAY(), rh.DEFAULT_QUEUE_BREAKER());
+        (D, B) = (LzPaths.CLAIM_DELAY, LzPaths.QUEUE_BREAKER);
         vm.prank(safe);
         rh.tighten(HOME, 0, D, B, 0); // cap 0: every message queues
     }

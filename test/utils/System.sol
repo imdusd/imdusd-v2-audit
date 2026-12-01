@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Modules} from "test/utils/Modules.sol";
 import {Test} from "forge-std/Test.sol";
@@ -14,16 +14,14 @@ import {Ledger, IPulse} from "../../src/Ledger.sol";
 import {Redeemer} from "../../src/Redeemer.sol";
 import {Liquidator} from "../../src/Liquidator.sol";
 import {Migrator} from "../../src/Migrator.sol";
+import {MinterHub} from "../../src/hub/MinterHub.sol";
+import {IMinterHub} from "../../src/hub/IMinterHub.sol";
 import {Join} from "../../src/Join.sol";
 import {SortedPositions} from "../../src/SortedPositions.sol";
 import {IFeed} from "../../src/interfaces/IFeed.sol";
 
 interface IBridgeNet {
     function netMinted() external view returns (int256);
-}
-
-interface IKeeperOutstanding {
-    function outstanding() external view returns (uint256);
 }
 
 /// @notice Deploys and wires the whole system in deploy-script order. Tests and the deploy script share it.
@@ -37,11 +35,12 @@ abstract contract System is Test {
     Ledger internal ledger;
     Redeemer internal redeemer;
     Liquidator internal liquidator;
+    MinterHub internal hub;
     Migrator internal migrator;
     SortedPositions internal sorted;
 
     function _deploySystem(IERC20 v1) internal {
-        usd = new ImdUSD(address(this), 10_000_000e18);
+        usd = new ImdUSD(address(this), 10_000_000e18, address(0));
         params = Modules.newParameters(governor, address(this));
         pricer = new Pricer(params);
         treasury = new Treasury(governor, IERC20(address(usd)), address(this));
@@ -52,10 +51,17 @@ abstract contract System is Test {
         redeemer = new Redeemer(ledger);
         liquidator = new Liquidator(ledger, pricer);
         ledger.wire(address(redeemer), address(liquidator));
-        migrator = new Migrator(v1, usd, params);
-        usd.wire(address(ledger), address(migrator), address(params));
+        (uint128 total_, uint128 exotic_, uint128 floor_, uint32 multiple_) = _hubNumbers();
+        hub = new MinterHub(usd, governor, address(treasury), total_, exotic_, floor_, multiple_);
+        migrator = new Migrator(v1, usd, IMinterHub(address(hub)));
+        usd.wire(address(ledger), address(hub), address(params));
         params.wire(address(ledger), address(usd));
         treasury.wire(ICoverable(address(ledger)));
+    }
+
+    /// @dev The minter hub's constructor numbers: roomy unless a suite overrides them (the hub suites do).
+    function _hubNumbers() internal virtual returns (uint128 total, uint128 exotic, uint128 floor, uint32 multiple) {
+        return (Modules.HUB_TOTAL, Modules.HUB_TOTAL, Modules.HUB_TOTAL, 3);
     }
 
     /// @dev The Ledger's Pulse: none unless a suite overrides it (Robinhood suites do).
@@ -74,24 +80,8 @@ abstract contract System is Test {
         address token,
         IFeed median,
         IFeed spot,
-        IFeed nhi,
         address yieldRate,
         address peg,
-        bool redeemable,
-        ParametersBase.Risk memory risk
-    ) internal returns (Join join) {
-        return _addIlk(ilk, token, median, spot, nhi, yieldRate, peg, IFeed(address(0)), redeemable, risk);
-    }
-
-    function _addIlk(
-        bytes32 ilk,
-        address token,
-        IFeed median,
-        IFeed spot,
-        IFeed nhi,
-        address yieldRate,
-        address peg,
-        IFeed liveSpot,
         bool redeemable,
         ParametersBase.Risk memory risk
     ) internal returns (Join join) {
@@ -104,21 +94,28 @@ abstract contract System is Test {
                 join: address(join),
                 median: median,
                 spot: spot,
-                nhi: nhi,
                 yieldRate: yieldRate,
                 pegAggregator: peg,
-                liveSpot: liveSpot,
-                redeemable: redeemable,
-                auction: false
+                redeemable: redeemable
             }),
             risk
         );
     }
 
-    /// @dev The supply equation's peg keeper term: what the keeper has minted and not bought back (0 when unwired).
-    function _keeperOutstanding() internal view returns (uint256) {
-        address k = usd.keeper();
-        return k == address(0) ? 0 : IKeeperOutstanding(k).outstanding();
+    /// @dev The supply equation's hub term (day 1): Σ used over the hub's spokes, the Migrator's included.
+    /// It took the place of the Migrator's and the peg keeper's own terms.
+    function _hubUsed() internal view returns (uint256) {
+        return hub.totalUsed() - hub.totalCovered(); // covered loss is burned supply
+    }
+
+    /// @dev Give the Migrator its row in the hub (was `params.setGenesisMigratorLine`): 48 h proposal, clock put back.
+    function _openMigrator(uint256 cap) internal {
+        Modules.addSpoke(hub, address(migrator), cap, true);
+    }
+
+    /// @dev Add any contract as a spoke of the hub (48 h proposal, clock put back). Returns its row index.
+    function _addSpoke(address spoke, uint256 cap, bool exotic) internal returns (uint256) {
+        return Modules.addSpoke(hub, spoke, cap, exotic);
     }
 
     function _risk(uint64 mat, uint128 line) internal pure returns (ParametersBase.Risk memory) {
@@ -134,8 +131,7 @@ abstract contract System is Test {
             line: line,
             dust: 100e18,
             redeemFloor: 0.005e18,
-            redeemDivisor: 2,
-            redeemCap: 0
+            redeemDivisor: 2
         });
     }
 }

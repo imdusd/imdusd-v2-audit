@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
+
+import {LzPaths} from "../../script/LzPaths.sol";
 
 import {W4Bridge} from "../utils/W4Bridge.sol";
 import {ImdBridge, IMintableBurnable} from "../../src/bridge/ImdBridge.sol";
@@ -22,7 +24,7 @@ contract AuditW5BridgeTightenUnsetTest is W4Bridge {
         rh.tighten(HOME, 0, 1, 0, 0);
         _govern(rh, _launchBatch(rh, HOME, _b32(address(home)), 50_000e18, 50_000e18));
         (,,,, uint32 d,,) = rh.breakers(HOME);
-        assertEq(uint256(d), rh.DEFAULT_DELAY(), "the launch values on the first SET_PATH");
+        assertEq(uint256(d), LzPaths.CLAIM_DELAY, "the launch values on the first SET_PATH");
     }
 
     /// Property, fuzzed: whatever the Safe tightens before the launch BATCH applies, the opened path's delay is within

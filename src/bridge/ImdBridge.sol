@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Governed} from "../Governed.sol";
 import {TransientReentrancyGuard} from "../TransientReentrancyGuard.sol";
@@ -56,6 +56,8 @@ interface IMintableBurnable {
 ///  - NO GUARDIAN: the governor (the Safe) is the only account with instant powers, and every one of them
 ///    can only CLOSE or DELAY: `pause` a path, `hold` one inbound message, `voidPayload` one payload hash. Everything that
 ///    opens or releases is timelocked: UNPAUSE, RELEASE (end a hold early), UNVOID (closable fast, reopened slowly).
+///    An instant act drops the pending proposal that would undo it (an internal review): `pause` an UNPAUSE of the path,
+///    `voidPayload` an UNVOID of the hash, `cancelClaim` an UNCANCEL on the path, alone or inside a BATCH (`_drop`).
 ///    A paused path refuses sends and leaves inbound messages at the endpoint, retryable once reopened.
 ///  - SUSPECT INBOUND MESSAGES ARE HELD HERE, NOT AT THE ENDPOINT (audit wave 4).
 ///    When lzReceive reverts, EndpointV2 keeps the packet verified (its DVN proofs were already consumed into the stored
@@ -125,7 +127,7 @@ interface IMintableBurnable {
 /// instant 4C. A tripped path loses no claim (no expiry).
 /// GOVERNABLE PER PATH (no bound on the cap or the breaker: millions in volume a day). C, D and B are
 /// per-path values (`instantIn.capSD`, `breakers.delay`, `breakers.breakerSD`). A path's first SET_PATH writes the launch
-/// values (DEFAULT_*: C 5,000/day, D 12h, B 50,000), so no open path is ever without a delay; SET_DELAY (48h) sets any C
+/// values (DEFAULT_*: C 10,000/day, D 12h, B 100,000), so no open path is ever without a delay; SET_DELAY (48h) sets any C
 /// and B the 64-bit shared-decimals fields hold (~1.8e13 imdUSD) and D within [MIN_DELAY 1h, MAX_DELAY 7d] (a zero delay
 /// would remove the Safe's window). LOOSENING (raise C or B, shorten D) only through the timelock; TIGHTENING (lower C or
 /// B, lengthen D) also instantly by the governor (`tighten`), which bumps the path's settings version: a SET_DELAY
@@ -155,10 +157,10 @@ interface IMintableBurnable {
 /// lost: the claims stay pending (and in `queued`); a timelocked SET_DELAY (48h) lifts the cutoff or moves it later,
 /// after the Safe has cancelled the forged ones one by one at leisure (or paused the path). The instant route only moves
 /// the cutoff earlier, and bumps the settings version, so a pending SET_DELAY is refused when applied.
-/// AT THE LAUNCH VALUES: no human action over a 72 h weekend, 4C + B = 20,000 + 50,000 = 70,000, ABOVE the 4663 chain line
-/// (30,000), accepted for whales; the bound that holds the line is the Safe acting within D (12h),
-/// which cancels every queued forgery before it matures, leaving only the instant part, C x (1 + D / 1 day) = 7,500 <=
-/// 30,000, PROVIDED the Safe also does the void sweep before any reopening (a review before wave 5b; without it each reopening adds up
+/// AT THE LAUNCH VALUES (raised per path, two paths into Ethereum): no human action over a 72 h weekend,
+/// 4C + B = 40,000 + 100,000 = 140,000 per path, ABOVE a spoke's chain line (50,000), accepted (whales); the bound that holds the line is the Safe acting within D (12h),
+/// which cancels every queued forgery before it matures, leaving only the instant part, C x (1 + D / 1 day) = 15,000 <=
+/// 50,000, PROVIDED the Safe also does the void sweep before any reopening (a review before wave 5b; without it each reopening adds up
 /// to C x (1 + D' / 1 day), D' = its time to answer the first forged Received after the reopening). The breaker is the
 /// backstop for a Safe that takes longer, not the line's guarantee; a larger C or B, or a shorter D, widens both bounds
 /// (the Safe decides it in public, 48h ahead).
@@ -170,7 +172,7 @@ interface IMintableBurnable {
 ///
 /// SUPPLY. `received` (minted here, at receipt or at claim) and `sent` (burned here, net of the fee re-minted to the
 /// Treasury) are cumulative, so on each chain (a queued claim is not supply until claimed: `queued` counts what waits)
-///   token.totalSupply() == Σ debt + Σ bad debt + reserveBacked + migrated + keeper + received − sent.
+///   token.totalSupply() == Σ debt + Σ bad debt + reserveBacked + hub.totalUsed + received − sent.
 contract ImdBridge is Governed, TransientReentrancyGuard {
     using OFTMsgCodec for bytes;
     using OFTMsgCodec for bytes32;
@@ -271,16 +273,16 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// open path is ever without a delay; SET_DELAY (48h) and `tighten` (instant) change them per path afterwards.
     /// Instant cap: most imdUSD a path mints at once per INSTANT_WINDOW (decaying), so the largest single message that can
     /// (Wormhole Governor); the rest waits the delay as a claim.
-    uint256 public constant DEFAULT_INSTANT_CAP = 5_000e18;
+    uint256 internal constant DEFAULT_INSTANT_CAP = 10_000e18; // (was 2,500 since 2026-11-25, 5,000 before)
     uint256 internal constant INSTANT_WINDOW = 1 days;
     /// @notice Claim delay: how long a queued inbound transfer waits before anyone may claim it, the Safe's window to pause
     /// the path or cancel a forgery before it is spendable.
-    uint256 public constant DEFAULT_DELAY = 12 hours;
+    uint256 internal constant DEFAULT_DELAY = 12 hours;
     /// @notice Queue breaker: most imdUSD a path may queue within its breaker window (the current UTC day and the
-    /// BREAKER_DAYS - 1 before) before its claims stop (raised 10,000 -> 50,000 for whales): with the
-    /// instant 4 x cap a 72 h no-action weekend can lose 70,000, above the 4663 chain line (30,000) by decision; the line
-    /// holds only if the Safe acts within the delay.
-    uint256 public constant DEFAULT_QUEUE_BREAKER = 50_000e18;
+    /// BREAKER_DAYS - 1 before) before its claims stop (raised 10,000 -> 50,000 for whales; halved per path
+    /// to 25,000; 100,000 per path): with the instant 4 x cap a 72 h no-action weekend can
+    /// lose 140,000 per path, above a spoke's chain line (50,000) by decision; the line holds only if the Safe acts within the delay.
+    uint256 internal constant DEFAULT_QUEUE_BREAKER = 100_000e18; // (was 25,000 since 2026-11-25, 50,000 before)
     /// @notice Bounds on a path's claim delay: a zero delay would remove the Safe's window; 7 days caps how
     /// long honest transfers can be made to wait. No bound on the cap or the breaker beyond their 64-bit shared-decimals
     /// fields (~1.8e13 imdUSD).
@@ -315,7 +317,9 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     uint64 internal constant MIN_CONFIRMATIONS_FROM_ETHEREUM = 15;
     /// @dev A block count, not time (audit wave 4, info): on 4663 (~0.1-0.25 s blocks, one sequencer) 20 is a few seconds of soft
     /// confirmations before batch posting; a sequencer reorg deeper than that after the DVNs sign leaves a mint on Ethereum
-    /// whose burn is gone, bounded by Ethereum's inbound limit from 4663 (2 x 10,000 per window).
+    /// whose burn is gone, bounded by Ethereum's inbound limit from that chain (the limit decays: up to 2 x the limit inside one window,
+    /// 2 x 50,000 at launch, inside any 4 days). A FLOOR only: the launch
+    /// configs (script/LzPaths.sol) ask 18,000 from 4663 and 9,000 from Base, numbers sized to Ethereum finality (property F).
     uint64 internal constant MIN_CONFIRMATIONS_FROM_OTHER = 20;
     uint32 internal constant ETHEREUM_EID = 30101;
     uint32 internal constant CONFIG_TYPE_EXECUTOR = 1;
@@ -352,8 +356,8 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// @notice Holds by path (srcEid, sender = the peer when placed) and nonce; at most one per nonce, ever.
     mapping(uint32 srcEid => mapping(bytes32 sender => mapping(uint64 nonce => HoldRecord))) public holds;
     /// @notice The receive library still valid at the endpoint after a re-pin with grace, and the block it stops (audit wave 4).
-    mapping(uint32 eid => address) public receiveGraceLibrary;
-    mapping(uint32 eid => uint256) public receiveGraceUntil;
+    mapping(uint32 eid => address) internal receiveGraceLibrary;
+    mapping(uint32 eid => uint256) internal receiveGraceUntil;
 
     /// @notice Cumulative imdUSD minted by inbound messages / burned by sends, here.
     uint256 public received;
@@ -612,6 +616,7 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// A claim that is not pending (claimed by anyone, already cancelled, or none) is left as it is, without a revert
     /// (a review of the wave-5 fixes): a stranger's claim just before cannot revert the Safe's incident batch [cancelClaim, pause].
     function cancelClaim(uint32 srcEid, bytes32 guid) external onlyGovernor {
+        _drop(UNCANCEL, srcEid);
         Claim storage c = claims[srcEid][guid];
         if (c.state != CLAIM_PENDING) return;
         c.state = CLAIM_CANCELLED;
@@ -621,9 +626,10 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
 
     /// @notice What `srcEid` may still mint at once now; a message larger than this is queued.
     /// @notice Trip a path's queue breaker now (governor, instant): it only stops claims; RESET_BREAKER (48h) releases.
+    /// a review before wave 6: on a path already tripped it trips AGAIN (a new trip number), so a RESET_BREAKER (alone or in a BATCH with
+    /// UNPAUSE) proposed before this act names a stale trip and is refused at apply: no reset outlives the Safe's act.
     function tripBreaker(uint32 srcEid) external onlyGovernor {
-        Breaker storage b = breakers[srcEid];
-        if (!b.tripped) _trip(b, srcEid, msg.sender);
+        _trip(breakers[srcEid], srcEid, msg.sender);
     }
 
     function availableInstant(uint32 srcEid) external view returns (uint256) {
@@ -684,6 +690,7 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
 
     /// @notice Close a path now (governor only; no guardian). Only the timelock's UNPAUSE reopens it.
     function pause(uint32 eid) external onlyGovernor {
+        _drop(UNPAUSE, eid);
         paused[eid] = true;
         emit Paused(eid, msg.sender);
     }
@@ -715,11 +722,61 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// PROPOSED within 24 h of the hold (72 h hold - 48 h timelock) with the slot free; if the hold ends first, the replay
     /// runs as a CLAIM (a review before wave 5b), to be cancelled within D.
     function voidPayload(bytes32 payloadHash) external onlyGovernor {
+        _drop(UNVOID, uint256(payloadHash));
         voided[payloadHash] = true;
         emit Voided(0, 0, bytes32(0), 0, payloadHash);
     }
 
     // ================================================================ internals
+
+    /// @dev An instant act drops the pending proposal that would undo it, as every other governed contract does:
+    /// the pending payload is dropped (as `cancel()`) if it is, or its BATCH holds, a `kind` item whose first argument is
+    /// `key`: pause(eid) drops UNPAUSE(eid), voidPayload(h) UNVOID(h), cancelClaim(eid, ..) any UNCANCEL on that path. Never
+    /// reverts. The other instant acts need none: `tighten` bumps the path's settings version, so a SET_DELAY proposed
+    /// before is refused at apply; `tripBreaker` bumps the trip number, so a RESET_BREAKER proposed before it names a stale
+    /// trip and is refused at apply (a review before wave 6); `hold` is once per nonce ever, so no RELEASE can be pending for a hold placed
+    /// later. The payload was validated at propose, so it decodes; a review before wave 6: `abi.decode` also accepts offsets that are not
+    /// whole words, which this word-by-word reader cannot follow, so a BATCH laid out that way is read as naming the undo
+    /// (dropped: the conservative side; the Safe's tooling encodes canonically).
+    function _drop(uint256 kind, uint256 key) private {
+        if (_names(0, kind, key, true)) _cancelPending();
+    }
+
+    /// @dev Is the payload stored at word `d` (0: the pending one, if any) a `kind` item whose first argument is `key`, or
+    /// (`batch`) a BATCH holding one. BATCH = (uint8, bytes[]): the array's offset, its length, the items' offsets, then
+    /// each item (length word, data). `pending` is a long bytes (every payload is >= 64 bytes): its words are at
+    /// keccak256(slot) + i.
+    function _names(uint256 d, uint256 kind, uint256 key, bool batch) private view returns (bool) {
+        if (d == 0) {
+            if (pendingEta == 0) return false;
+            assembly ("memory-safe") {
+                mstore(0, pending.slot)
+                d := keccak256(0, 0x20)
+            }
+        }
+        uint256 k;
+        uint256 a;
+        assembly ("memory-safe") {
+            k := sload(d)
+            a := sload(add(d, 1))
+        }
+        if (k != BATCH || !batch) return k == kind && a == key;
+        if (a % 32 != 0) return true; // a review before wave 6: not a whole-word offset: cannot be read here, so it is dropped
+        uint256 arr = d + a / 32;
+        uint256 n;
+        assembly ("memory-safe") {
+            n := sload(arr)
+        }
+        for (uint256 i; i < n; ++i) {
+            uint256 off;
+            assembly ("memory-safe") {
+                off := sload(add(add(arr, 1), i))
+            }
+            if (off % 32 != 0) return true;
+            if (_names(arr + 2 + off / 32, kind, key, false)) return true;
+        }
+        return false;
+    }
 
     function _peer(uint32 eid) private view returns (bytes32 peer) {
         peer = peers[eid];

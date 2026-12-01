@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Script} from "forge-std/Script.sol";
 import {ImdBridge, IMintableBurnable} from "../src/bridge/ImdBridge.sol";
 import {ILayerZeroEndpointV2} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
 import {MainnetConfig} from "./DeployConfig.sol";
+import {LzChains} from "./LzPaths.sol";
 
 /// @notice Ethereum's side of the 4663 path: one ImdBridge for the already-deployed v2 imdUSD,
 /// governed by the mainnet Safe, its per-destination fee minted to the v2 Treasury. Not yet a minter: the Safe then proposes
-/// SET_BRIDGE on Parameters (48h) and opens the path with RobinhoodConfig.launchBatchMainnet(robinhoodPathOnMainnet(...)) in
+/// SET_BRIDGE on Parameters (48h) and opens the path with LzPaths.launchBatch(ETHEREUM, <remote>, <peer>) in
 /// one BATCH (48h: path, both library pins, executor + DVN config). The deployer holds no power over it.
 /// NO GUARDIAN: only the Safe pauses a path, holds one inbound message (72h, once per nonce) or voids a
 /// payload, all instant; unpause, release and unvoid are timelocked. The ops watcher holds no key: it alerts the signers when a
@@ -18,7 +19,6 @@ import {MainnetConfig} from "./DeployConfig.sol";
 ///   forge script script/DeployMainnetBridge.s.sol:DeployMainnetBridge --sig 'run(address,address)' \
 ///     <imdUSD v2> <v2 Treasury> --rpc-url $MAINNET_RPC_URL --sender <deployer> --broadcast --verify
 contract DeployMainnetBridge is Script {
-    address internal constant ENDPOINT = 0x1a44076050125825900e736c501f859c50fE728c; // LayerZero EndpointV2, Ethereum
 
     error WrongChain(uint256 chainId);
     error NotAContract(address a);
@@ -33,7 +33,7 @@ contract DeployMainnetBridge is Script {
         if (!ok || abi.decode(g, (address)) != MainnetConfig.GOVERNANCE_SAFE) revert TreasuryMismatch(treasury);
         vm.startBroadcast();
         bridge = new ImdBridge(
-            ILayerZeroEndpointV2(ENDPOINT), IMintableBurnable(token), MainnetConfig.GOVERNANCE_SAFE, treasury
+            ILayerZeroEndpointV2(LzChains.ethereum().endpoint), IMintableBurnable(token), MainnetConfig.GOVERNANCE_SAFE, treasury
         );
         vm.stopBroadcast();
     }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../../utils/System.sol";
@@ -25,7 +25,6 @@ abstract contract LiqBase is System {
     MockFeed simdSpot;
     PricerOracle oracle;
     Backstop blue;
-    Backstop edge;
 
     address alice = makeAddr("alice"); // borrower
     address bob = makeAddr("bob"); // sleeve depositor
@@ -41,29 +40,23 @@ abstract contract LiqBase is System {
         simdMedian = new MockFeed(5e18);
         simdSpot = new MockFeed(5e18);
         _deploySystem(IERC20(address(new MockERC20("imdUSDv1", 18))));
-        _addIlk(ETH, address(weth), ethMedian, ethSpot, IFeed(address(0)), address(0), address(0), true, _risk(1.4e18, 10_000_000e18));
+        _addIlk(ETH, address(weth), ethMedian, ethSpot, address(0), address(0), true, _risk(1.4e18, 10_000_000e18));
         ParametersBase.Risk memory ir = _risk(1.7e18, 10_000_000e18);
         ir.chop = 0.2e18;
-        IFeed live = _simdLive();
-        if (address(live) != address(0)) ir.redeemCap = 1_000_000e18; // a type with a live leg must have a window cap
-        _addIlk(SIMD, address(simd), simdMedian, simdSpot, IFeed(address(0)), address(0), address(0), live, true, ir);
+        _addIlk(SIMD, address(simd), simdMedian, simdSpot, address(0), address(0), true, ir);
 
         oracle = new PricerOracle(pricer, address(params));
         oracle.setIlk(address(weth), ETH);
         oracle.setIlk(address(simd), SIMD);
         oracle.seal();
-        blue = new Backstop(IERC20(address(usd)), ILedgerCover(address(ledger)), IBackstopOracle(address(oracle)), false, "blue", "bB");
-        edge = new Backstop(IERC20(address(usd)), ILedgerCover(address(ledger)), IBackstopOracle(address(oracle)), true, "edge", "eB");
-        blue.wire(address(liquidator), address(params), address(0));
-        edge.wire(address(liquidator), address(params), address(0));
-        blue.addIlk(ETH, address(weth), 0, type(uint128).max, 0);
-        edge.addIlk(SIMD, address(simd), 20_000e18, type(uint128).max, 0);
+        blue = new Backstop(IERC20(address(usd)), ILedgerCover(address(ledger)), IBackstopOracle(address(oracle)), "blue", "bB");
+        blue.wire(address(liquidator), address(params));
+        blue.addIlk(ETH, address(weth));
+        blue.addIlk(SIMD, address(simd)); // day 1: one sleeve; the test type SIMD is a plain type in it
         blue.seal();
-        edge.seal();
 
-        params.setGenesisBackstops(address(blue), address(edge), 0.2e18);
-        params.setGenesisEdgeIlk(SIMD);
-        params.setGenesisMigratorLine(10_000_000e18);
+        params.setGenesisBackstops(address(blue));
+        _openMigrator(10_000_000e18);
         params.seal();
 
         address[4] memory us = [alice, bob, carol, dave];
@@ -74,14 +67,8 @@ abstract contract LiqBase is System {
             weth.approve(address(ledger), type(uint256).max);
             simd.approve(address(ledger), type(uint256).max);
             usd.approve(address(blue), type(uint256).max);
-            usd.approve(address(edge), type(uint256).max);
             vm.stopPrank();
         }
-    }
-
-    /// @dev The sIMD type's live pool leg (none by default); a test of the deployed sIMD shape overrides it.
-    function _simdLive() internal virtual returns (IFeed) {
-        return IFeed(address(0));
     }
 
     function _open(address u, bytes32 ilk, uint256 coll, uint256 debt, uint64 rate) internal {

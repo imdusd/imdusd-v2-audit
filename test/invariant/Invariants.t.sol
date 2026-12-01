@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
+pragma solidity 0.8.38;
 
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -266,8 +266,12 @@ contract Handler is Test {
         address user = _user(u);
         amount = bound(amount, 0, 10_000e18);
         vm.startPrank(user);
-        if (back) migrator.toV1(amount);
-        else migrator.toV2(amount);
+        if (back) {
+            usd.approve(address(migrator), amount); // day 1: the Migrator pulls with an allowance (the hub burns its caller's own)
+            migrator.toV1(amount);
+        } else {
+            migrator.toV2(amount);
+        }
         vm.stopPrank();
     }
 
@@ -352,21 +356,11 @@ contract Handler is Test {
         _refreshFeeds();
     }
 
-    function keeperProvide() external {
-        calls++;
-        try hook.provide() returns (uint256 m) {
-            ok_provide++;
-            minted += m;
-        } catch {}
-    }
-
     function keeperWithdraw() external {
         calls++;
-        try hook.withdraw() returns (uint256 b, uint256 bought) {
-            ok_withdraw++;
-            burned += b;
-            if (bought != 0) ok_buffer++;
-        } catch {}
+        // Day 1: the hook is fee-only. What is left for anyone to call is the sweep of its toll.
+        try hook.sweep(key.currency0) {} catch {}
+        try hook.sweep(key.currency1) {} catch {}
     }
 
     // ------------------------------------------------------------ fee notes (series 1)
@@ -428,12 +422,12 @@ contract InvariantsTest is PegSystem {
         usdc = IERC20(address(usdcMock));
         _deploySystem(IERC20(address(v1)));
         ParametersBase.Risk memory er = _risk(1.4e18, 2_000_000e18);
-        ethJoin = _addIlk(ETH, address(weth), ethFeed, ethFeed, IFeed(address(0)), address(0), address(0), true, er);
+        ethJoin = _addIlk(ETH, address(weth), ethFeed, ethFeed, address(0), address(0), true, er);
         ParametersBase.Risk memory sr = _risk(1.08e18, 5_000_000e18);
         sr.chop = 0.05e18;
         sr.yieldFee = 0.1e18;
-        vaultJoin = _addIlk(SUSDC, address(vault), IFeed(address(vr)), IFeed(address(vr)), IFeed(address(0)), address(vr), address(0), true, sr);
-        params.setGenesisMigratorLine(50_000e18);
+        vaultJoin = _addIlk(SUSDC, address(vault), IFeed(address(vr)), IFeed(address(vr)), address(vr), address(0), true, sr);
+        _openMigrator(50_000e18);
         savings = new SavingsVault(IERC20(address(usd)));
         params.setGenesisSavings(address(savings), 0.5e18);
         notes = new FeeNotes(IERC20(address(usd)), usdc, ITreasuryNotes(address(treasury)), address(params));
@@ -442,7 +436,6 @@ contract InvariantsTest is PegSystem {
         params.seal();
         // The peg pool: hook mined, keeper minter + cap through the timelock, pool open at $1.
         _openPeg(KEEPER_CAP);
-        _setBufferTarget(5_000e6); // keeper profit kept as the below-peg buyer
         // One note series, through the timelock: 30 days, 3% off, no practical size cap.
         bytes memory open = abi.encode(params.OPEN_NOTE_SERIES(), uint64(30 days), uint32(300), type(uint128).max);
         vm.prank(governor);
@@ -481,9 +474,14 @@ contract InvariantsTest is PegSystem {
         handler.setPeg(hook, router, key, usdcMock, notes);
         handler.hold(31 minutes); // a TWAP history at the peg
         targetContract(address(handler));
+        // The two setup calls are not actions (an internal review: setPeg reverted 338 of 338 fuzz calls, and setSavings, with no
+        // set-once guard, let the fuzzer swap the savings vault for a random address).
+        bytes4[] memory setup = new bytes4[](2);
+        (setup[0], setup[1]) = (Handler.setPeg.selector, Handler.setSavings.selector);
+        excludeSelector(FuzzSelector({addr: address(handler), selectors: setup}));
     }
 
-    /// supply == Σ type debt + Σ bad debt + reserve-backed + migrated + peg keeper outstanding + bridged in − out
+    /// supply == Σ type debt + Σ bad debt + reserve-backed + hub use (Σ used over its spokes: here the Migrator) + bridged in − out
     function invariant_supplyEquation() public {
         ledger.accrue(ETH);
         ledger.accrue(SUSDC);
@@ -491,7 +489,7 @@ contract InvariantsTest is PegSystem {
         (uint128 d2,,,, uint128 b2) = ledger.ilkState(SUSDC);
         assertEq(
             int256(usd.totalSupply()),
-            int256(uint256(d1) + b1 + d2 + b2 + ledger.reserveBacked() + migrator.outstanding() + _keeperOutstanding())
+            int256(uint256(d1) + b1 + d2 + b2 + ledger.reserveBacked() + _hubUsed())
                 + _bridgeNet(),
             "supply"
         );
@@ -567,10 +565,9 @@ contract InvariantsTest is PegSystem {
     /// The peg keeper's USDC always covers its outstanding imdUSD at $1 plus the buffer, and it never holds
     /// more imdUSD outstanding than the cap.
     function invariant_keeperSolvent() public view {
-        assertGe(usdc.balanceOf(address(hook)), hook.principal() + hook.buffer(), "keeper USDC >= principal + buffer");
-        assertLe(hook.outstanding(), KEEPER_CAP, "cap");
-        assertLe(hook.buffer(), params.bufferTarget(), "the buffer never exceeds its target");
-        assertEq(hook.outstanding(), handler.minted() - handler.burned(), "outstanding == minted - burned");
+        assertEq(usdc.balanceOf(address(hook)) + usd.balanceOf(address(hook)), 0, "the fee-only hook holds no token");
+        assertFalse(usd.isMinter(address(hook)), "day 1: the hook is not a minter");
+        assertEq(migrator.outstanding(), _hubUsed(), "hub use == migrated (the Migrator is the only spoke here)");
     }
 
     /// Every note sold and not redeemed is held by its buyer: outstanding face == Σ holders' balances.
@@ -619,24 +616,24 @@ contract InvariantsTest is PegSystem {
         assertEq(handler.ok_note(), 1, "note bought");
         assertEq(notes.outstanding(), 20e18);
 
-        // The peg: the market pushes imdUSD to ~+0.6%, holds it half an hour, and a keeper call sells minted
-        // imdUSD back to the peg; then a user dumps imdUSD to ~−0.6%, and the keeper buys back and burns.
+        // The peg (day 1: the hook no longer mints): the market pushes imdUSD to ~+0.6% and holds it half an hour, and
+        // nothing is minted; then a user dumps imdUSD to ~−0.6%, and with no outstanding mint and no buffer the hook has
+        // nothing to do. The hub term of the supply equation is the Migrator's row.
         handler.tradeUp(60_000e6);
-        assertGt(hook.spotTicks(), hook.TRIGGER_TICKS(), "pushed above the trigger");
+        assertGt(hook.spotTicks(), 25, "pushed above the band");
         handler.hold(31 minutes);
-        handler.keeperProvide();
-        assertEq(handler.ok_provide(), 1, "provide");
-        assertGt(_keeperOutstanding(), 0, "keeper term non-zero");
-        invariant_supplyEquation(); // positions + savings + keeper outstanding together
+        handler.migrate(3, 700e18, false);
+        handler.migrate(3, 200e18, true);
+        assertEq(_hubUsed(), 500e18, "hub term non-zero: v1 converted through the Migrator's row, part converted back");
+        invariant_supplyEquation(); // positions + savings + hub use together
         invariant_keeperSolvent();
-        handler.tradeDown(0, 65_000e18);
-        assertLt(hook.spotTicks(), -hook.TRIGGER_TICKS(), "pushed below the trigger");
+        handler.tradeDown(0, 130_000e18); // from +0.6% (no keeper sale closes the excursion above any more)
+        assertLt(hook.spotTicks(), -25, "pushed below the band");
         handler.hold(31 minutes);
         handler.keeperWithdraw();
-        assertEq(handler.ok_withdraw(), 1, "withdraw");
+        assertEq(handler.ok_withdraw(), 0, "nothing outstanding and no buffer: nothing to do");
         assertEq(handler.ok_trade(), 2, "trades");
-        assertGt(handler.burned(), 0);
-        assertLe(handler.burned(), handler.minted());
+        assertEq(handler.burned(), 0);
 
         // The note matures; interest settled since funds the Treasury; the holder is paid.
         handler.passTime(10 days);
