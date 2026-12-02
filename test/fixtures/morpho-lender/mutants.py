@@ -30,6 +30,9 @@ ROWS = [
     ("L4 accrual ignores the fee", M, "if (m.fee != 0) {", "if (false) {", "testFuzz_L4_assetsExactBeforeAccrual"),
     ("L5/L6 interest minted to the Treasury", L, "if (rest != 0) token.transfer(treasury, rest);", "if (rest != 0) hub.mint(treasury, rest);", "test_L6_interestNeverMints"),
     ("L6 harvest does not cover the spoke's loss", L, "        if (owed != 0) {\n            covered = hub.restore", "        if (false) {\n            covered = hub.restore", "test_L4_roundingDustIsReportedThenHealedByInterest"),
+    ("P6 assets() counts a donation", L, "            a += claimOf(i);\n        }\n    }", "            a += claimOf(i);\n        }\n        a += token.balanceOf(address(this));\n    }", "test_P6_aDonationDoesNotHideAnUnreportedLoss"),
+    ("D1 covered never restored by interest", L, "covered = hub.restore(owed < got ? owed : got);", "covered = 0;", "test_L4_reserveCoveredLoss_restoredByInterest_coveredBackToZero"),
+    ("D1 restored but not burned", L, "            hub.burn(covered);\n", "", "test_L4_reserveCoveredLoss_restoredByInterest_coveredBackToZero"),
     ("D8 bootstrap share 20%", L, "uint256 public constant BOOTSTRAP_SHARE = 5_000;", "uint256 public constant BOOTSTRAP_SHARE = 2_000;", "test_D8_reserveShare"),
     ("D8 hub floor ignored", L, "if (h > bps) bps = h;", "", "test_D8_reserveShare"),
     ("seeder dead deposit to the caller", S, "morpho.supply(p, deadSupply, 0, DEAD, \"\");", "morpho.supply(p, deadSupply, 0, msg.sender, \"\");", "test_seeder_deadDepositAndDeadBorrow"),
@@ -38,7 +41,7 @@ ROWS = [
 ]
 
 def run():
-    out = subprocess.run(["forge", "test", "--use", "solar", "--out", "/tmp/solar-d1lend-mut", "--cache-path",
+    out = subprocess.run(["forge", "test", "--use", "solar", "--no-dynamic-test-linking", "--out", "/tmp/solar-d1lend-mut", "--cache-path",
                           "/tmp/solar-d1lend-mut-cache", "--match-path", "test/*/*Lender*", "--json"],
                          capture_output=True, text=True)
     failed = set()

@@ -38,7 +38,9 @@ interface IStockOracleReads {
 ///    no function takes an address to send to; imdUSD goes only to Morpho (supply), the hub (burn, payReserve, cover)
 ///    and the Treasury (the interest left after the reserve share). Allowances are exact and spent in the same call.
 ///  - L3 exit: `pull` (anyone) withdraws principal above the cap as far as Morpho has it idle; `withdraw` (allocator /
-///    Safe) down to zero; principal leaves by `hub.burn` of the lender's own balance. No exit mints or reads the oracle.
+///    Safe) down to zero; principal leaves by `hub.burn` of the lender's own balance. No exit calls `hub.mint` or reads the
+///    oracle (a settle's `hub.restore` re-mints into the hub's OWN reserve only what that reserve burned for this spoke's
+///    reported loss, then the lender burns as much).
 ///  - L4 loss is seen: `settle` accrues the market and reports claim < principal to the hub in that call; every entry
 ///    point settles first and re-checks after its own Morpho call (Morpho rounds a supply or withdraw against the
 ///    supplier by up to a wei: that dust is reported too, then healed by the next interest harvest through `hub.cover`).
@@ -46,8 +48,10 @@ interface IStockOracleReads {
 ///  - L6 interest never mints: interest is withdrawn from Morpho; only `supply` calls `hub.mint`.
 ///
 /// Governance (`governor` = the Safe; GovernedByKind, 48 h, anyone applies): APPROVE a market with its cap, RAISE_CAP,
-/// SET_ALLOCATOR. Instant and never reverting on a valid index: `lowerCap` (0 = frozen), `revokeAllocator`, `cancel`;
+/// SET_ALLOCATOR. Instant and never reverting on a valid index: `lowerCap` (0 = frozen), `revokeAllocator`, `cancel(kind)`;
 /// each first drops the pending proposal that would loosen the same number, so no stranger's `applyPending` undoes it.
+/// The no-argument `cancel()` (GovernedByKind's one-slot convenience) REVERTS `SeveralPending` while two or more kinds are
+/// pending: an incident batch uses `cancel(kind)`, never `cancel()`.
 contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender {
     using MorphoMath for uint256;
 
@@ -170,12 +174,14 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
     // ---------------------------------------------------------------- views
 
     /// @inheritdoc IMorphoLender
+    /// @dev Claims only: nothing the lender does leaves imdUSD at rest here, and a plain transfer to it is stuck (no sweep),
+    /// so a balance backs nothing the hub can reach. Counting it let a donation hide an unreported loss from the keeper's
+    /// `assets() >= outstanding` check (a review before wave 7).
     function assets() external view returns (uint256 a) {
         uint256 n = _rows.length;
         for (uint256 i; i < n; ++i) {
             a += claimOf(i);
         }
-        a += token.balanceOf(address(this));
     }
 
     /// @inheritdoc IMorphoLender

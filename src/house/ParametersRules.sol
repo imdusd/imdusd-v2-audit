@@ -110,7 +110,8 @@ contract ParametersRules is ParametersBase {
             if (mapped != bytes32(0) && mapped != ilk) revert BadConfig();
             if (edge) _checkEdgeListing(sleeve, ilk, genesisLine);
         } else if (kind == RETIRE_SLEEVE_TOKEN) {
-            (, bool edge, address t) = abi.decode(payload, (uint8, bool, address));
+            // Wave-6 hub J4: the tuple `_apply` decodes, so a short payload is refused here (alone and inside a BATCH).
+            (, bool edge, address t,) = abi.decode(payload, (uint8, bool, address, bool));
             address sleeve = edge ? edgeBackstop : blueBackstop;
             if (sleeve == address(0) || !ISleeve(sleeve).isToken(t)) revert BadConfig();
         } else if (kind == SET_CAP) {

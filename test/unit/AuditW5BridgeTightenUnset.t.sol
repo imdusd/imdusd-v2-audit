@@ -56,7 +56,7 @@ contract AuditW5BridgeTightenUnsetTest is W4Bridge {
         vm.prank(safe);
         vm.expectRevert(ImdBridge.NotTighter.selector);
         b2.tighten(HOME, 0, 7 days, 0, 1);
-        (,,,, uint32 d,, uint16 v) = b2.breakers(HOME);
+        (,,,, uint32 d,, uint32 v) = b2.breakers(HOME);
         assertEq(d, 0);
         assertEq(v, 0);
     }

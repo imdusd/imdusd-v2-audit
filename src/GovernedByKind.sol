@@ -66,6 +66,7 @@ abstract contract GovernedByKind {
         _slots[kind] = Slot(payload, eta, locks);
         locked |= locks;
         pendingKinds |= 1 << kind;
+        _proposed(kind);
         emit Proposed(payload, eta);
     }
 
@@ -97,7 +98,8 @@ abstract contract GovernedByKind {
         emit Applied(payload);
     }
 
-    /// @notice `cancel(kind)` for the only pending proposal (reverts while several are pending; a no-op while none is).
+    /// @notice `cancel(kind)` for the only pending proposal (a no-op while none is). REVERTS `SeveralPending` while several
+    /// are pending (it cannot know which one is meant): an incident batch must use `cancel(kind)`, which never reverts.
     function cancel() external onlyGovernor {
         if (pendingKinds == 0) return; // nothing pending: nothing to do (as `cancel(kind)`), never a revert
         cancel(_onlyKind()); // the caller is checked first: a stranger learns nothing about what is pending
@@ -153,6 +155,10 @@ abstract contract GovernedByKind {
     }
 
     function _validate(bytes memory payload) internal virtual;
+
+    /// @dev Called once a proposal of `kind` is queued (its slot and `pendingKinds` already written). Default: nothing.
+    /// MinterHub starts the reserve's low-water mark here (wave-6 hub J0).
+    function _proposed(uint8 kind) internal virtual {}
 
     /// @dev The check `applyPending` runs before applying: `_validate` unless a kind's apply checks itself.
     function _validateAtApply(bytes memory payload) internal virtual {

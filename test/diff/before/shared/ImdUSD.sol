@@ -210,8 +210,12 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
 
     uint256 private constant LOW_MASK = (1 << 112) - 1;
 
-    /// @dev Record the supply before the transaction's first mint or burn (`circulating`), and the bucket lows (`feeBase`).
+    /// @dev Record the supply before the transaction's first mint or burn (`circulating`), and the bucket starts (`feeBase`).
     /// Flash mints are mints.
+    /// A REVIEW BEFORE WAVE 7, applied to this frozen copy too: the token is SHARED by both sides of the strip proof and not
+    /// part of the strip, so both run the same fee-base rule (the bucket's minimum of the supplies
+    /// standing at each transaction's start). Without this the proof would compare two token rules, not the strip. Identical to
+    /// src/ImdUSD.sol _update / _noteStart.
     function _update(address from, address to, uint256 value) internal override {
         if (from == address(0) || to == address(0)) {
             uint256 pre = totalSupply();
@@ -224,29 +228,23 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
                 assembly ("memory-safe") {
                     tstore(TX_SUPPLY_SLOT, mark)
                 }
+                _noteStart(pre);
             }
-            super._update(from, to, value);
-            _noteLow(pre, totalSupply());
-            return;
         }
         super._update(from, to, value);
     }
 
-    /// @dev The supply moved from `pre` to `post`. Between mints and burns it is constant, so the lows are exact: a new bucket
-    /// starts at `pre`; the bucket before it is the old bucket's low when they are adjacent, else `pre` (constant through it).
-    function _noteLow(uint256 pre, uint256 post) private {
+    function _noteStart(uint256 pre) private {
         uint256 rec = _lows;
         uint256 b = block.timestamp / FEE_BASE_WINDOW;
         uint256 rb = rec >> 224;
-        uint256 cur = (rec >> 112) & LOW_MASK;
-        uint256 prev = rec & LOW_MASK;
-        if (rb != b || rec == 0) {
-            prev = rb + 1 == b && rec != 0 ? cur : Math.min(pre, LOW_MASK);
-            cur = Math.min(pre, LOW_MASK);
+        uint256 at = Math.min(pre, LOW_MASK);
+        if (rb == b && rec != 0) {
+            if (at < ((rec >> 112) & LOW_MASK)) _lows = (rec & ~(LOW_MASK << 112)) | (at << 112);
+            return;
         }
-        if (post < cur) cur = post;
-        uint256 next = (b << 224) | (cur << 112) | prev;
-        if (next != rec) _lows = next;
+        uint256 prev = rb + 1 == b && rec != 0 ? (rec >> 112) & LOW_MASK : at;
+        _lows = (b << 224) | (at << 112) | prev;
     }
 
     /// @dev OpenZeppelin's `flashLoan` with the in-flight counter around the callback. `maxFlashLoan` already subtracts

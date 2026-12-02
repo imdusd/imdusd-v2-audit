@@ -56,8 +56,10 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
     /// @notice The redemption fee base's window (audit wave 3): `feeBase` is at most the lowest supply in the current and the
     /// previous FEE_BASE_WINDOW bucket, so debt counts in a redemption's fee only once it has stood for 1-2 hours.
     uint256 public constant FEE_BASE_WINDOW = 1 hours;
-    /// @dev The supply's low water mark per bucket: bucket (32 bits, timestamp / FEE_BASE_WINDOW) | lowest supply in that
-    /// bucket so far (112) | lowest supply in the bucket before it (112). Moved only by mints and burns.
+    /// @dev bucket (32 bits, timestamp / FEE_BASE_WINDOW) | the lowest supply standing at the START of a transaction that
+    /// minted or burned in that bucket (112) | the same for the bucket before it (112). Written only by a transaction's first
+    /// mint or burn (the fee-base rule: a dip inside one transaction leaves no trace; a supply added inside the bucket never raises
+    /// the record).
     uint256 private _lows;
     /// @notice The address allowed to call `setBridge` exactly once (wired: Parameters).
     address public bridgeSetter;
@@ -171,9 +173,10 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
         }
     }
 
-    /// @notice The supply as it stood before this transaction's first mint or burn: what the Redeemer's fee ramp and
-    /// base-rate rise, the savings uptake and the unbacked brake divide by, so nothing done earlier in the same transaction
-    /// moves them. Equals `totalSupply()` outside a transaction that has minted or burned.
+    /// @notice The supply as it stood before this transaction's first mint or burn, so nothing done earlier in the same
+    /// transaction moves it. The savings uptake divides by it; the Redeemer's fee ramp and base-rate rise and the unbacked
+    /// brake divide by `feeBase()`, which is at most this. Equals `totalSupply()` outside a transaction that has minted or
+    /// burned.
     /// History: it was the supply less flash loans in flight (review T1), then held at the outermost loan's start (audit
     /// wave 1, panel 2: a minter burn of flash-minted imdUSD under-read it). Audit wave 2 (medium): real debt borrowed earlier in
     /// the transaction and repaid before its end still raised it, diluting a redemption's fee and base-rate rise (a 9,000
@@ -186,15 +189,28 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
         return start == 0 ? totalSupply() : start - 1;
     }
 
-    /// @notice What the Redeemer's fee ramp and base-rate rise divide by: min(`circulating()`, the lowest supply of the current
-    /// and the previous FEE_BASE_WINDOW bucket). Property (audit wave 3, medium): the fee base does not count debt that exists
-    /// only around a redemption. `circulating()` alone held only within one transaction, so borrow / redeem / repay as three
-    /// transactions of one block (or consecutive blocks) diluted the fee (a 9,000 redemption on a 90,000 supply paid 2.99%
-    /// instead of 5%). Debt now counts only once it has stood for a whole bucket (1-2 hours), which no bundle can fake.
+    /// @notice What the Redeemer's fee ramp and base-rate rise and the Ledger's unbacked brake divide by: min(`circulating()`,
+    /// the lowest supply standing at the START of any transaction that minted or burned in the current or the previous
+    /// FEE_BASE_WINDOW bucket, and the supply standing at the current bucket's start).
+    /// Properties:
+    /// - (audit wave 3, medium; wave-6 J3; a review before wave 7) supply minted inside the current bucket never counts here before it
+    ///   has stood across a bucket boundary (1-2 h), in any order: a mint before a fall, or one that REFILLS a fall inside the
+    ///   bucket (a stable-module mint after a crash's exits and liquidation burns), is held at the lowest transaction-start
+    ///   supply the bucket saw. So borrow / redeem / repay in three transactions of one block cannot dilute a redemption's fee,
+    ///   and a mint cannot lift the core brake by refilling a fall.
+    /// - A fall counts from the next transaction: `circulating()` is the supply at this transaction's start, so inside the
+    ///   transaction that burns the base is still its start supply.
+    /// - (a review before wave 7) a burn and re-mint INSIDE ONE transaction (a refinance, a stable-module redeem then mint)
+    ///   leaves no trace: only the supply at the transaction's start is recorded.
+    /// Residual (claim, the fee-base rule): a round trip split over TWO transactions (burn in tx1, re-mint in tx2, bundleable in one
+    /// block) is a fall that stood at tx2's start, so it lowers this figure (brakes sooner, raises redemption fees) for the
+    /// rest of that bucket and the next (1-2 h). It costs the griefer one upfront fee (a repay is free) or the stable module's
+    /// exit and mint fees, and the capital. Safety over liveness: no rule built only from supply history tells "one holder
+    /// burns and re-mints" from "the market burns and a stranger mints".
     /// Bound, not a guarantee: debt held through the window is indistinguishable from any other debt, so the cost of a
     /// dilution is its upfront fee (7 days at the type's average rate) plus holding it 1-2 h across blocks with its price
-    /// risk. Supply that fell is counted at once (the lower figure: a higher fee), so a repay and re-borrow raises other
-    /// redeemers' fees for up to 2 h at the cost of an upfront fee. Before any supply was recorded it is `circulating()`.
+    /// risk. A record of 0 reads as no record: until two buckets after the first mint (no genesis mint: the first 1-2 h of a
+    /// chain's launch) it is `circulating()` and a fresh mint counts at once (a review before wave 7).
     function feeBase() external view returns (uint256) {
         uint256 c = circulating();
         uint256 rec = _lows;
@@ -209,7 +225,7 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
 
     uint256 private constant LOW_MASK = (1 << 112) - 1;
 
-    /// @dev Record the supply before the transaction's first mint or burn (`circulating`), and the bucket lows (`feeBase`).
+    /// @dev Record the supply before the transaction's first mint or burn (`circulating`), and the bucket starts (`feeBase`).
     /// Flash mints are mints.
     function _update(address from, address to, uint256 value) internal override {
         if (from == address(0) || to == address(0)) {
@@ -223,29 +239,28 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
                 assembly ("memory-safe") {
                     tstore(TX_SUPPLY_SLOT, mark)
                 }
+                _noteStart(pre);
             }
-            super._update(from, to, value);
-            _noteLow(pre, totalSupply());
-            return;
         }
         super._update(from, to, value);
     }
 
-    /// @dev The supply moved from `pre` to `post`. Between mints and burns it is constant, so the lows are exact: a new bucket
-    /// starts at `pre`; the bucket before it is the old bucket's low when they are adjacent, else `pre` (constant through it).
-    function _noteLow(uint256 pre, uint256 post) private {
+    /// @dev Called once per transaction, at its first mint or burn, with the supply standing at the transaction's start. Keeps
+    /// the bucket's MINIMUM of those (the fee-base rule): a fall is seen by the next transaction that mints or burns, a supply added
+    /// later in the bucket never raises the record. Between mints and burns the supply is constant, so the first record of a
+    /// bucket is the supply that stood at its start. The bucket before is the old record when adjacent, else `pre` too (the
+    /// supply was constant through it).
+    function _noteStart(uint256 pre) private {
         uint256 rec = _lows;
         uint256 b = block.timestamp / FEE_BASE_WINDOW;
         uint256 rb = rec >> 224;
-        uint256 cur = (rec >> 112) & LOW_MASK;
-        uint256 prev = rec & LOW_MASK;
-        if (rb != b || rec == 0) {
-            prev = rb + 1 == b && rec != 0 ? cur : Math.min(pre, LOW_MASK);
-            cur = Math.min(pre, LOW_MASK);
+        uint256 at = Math.min(pre, LOW_MASK);
+        if (rb == b && rec != 0) {
+            if (at < ((rec >> 112) & LOW_MASK)) _lows = (rec & ~(LOW_MASK << 112)) | (at << 112);
+            return;
         }
-        if (post < cur) cur = post;
-        uint256 next = (b << 224) | (cur << 112) | prev;
-        if (next != rec) _lows = next;
+        uint256 prev = rb + 1 == b && rec != 0 ? (rec >> 112) & LOW_MASK : at;
+        _lows = (b << 224) | (at << 112) | prev;
     }
 
     /// @dev OpenZeppelin's `flashLoan` with the in-flight counter around the callback. `maxFlashLoan` already subtracts

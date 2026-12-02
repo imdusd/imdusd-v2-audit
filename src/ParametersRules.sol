@@ -82,7 +82,8 @@ contract ParametersRules is ParametersBase {
             bytes32 mapped = ISleeveOracle(ISleeve(sleeve).oracle()).ilkOf(c.token);
             if (mapped != bytes32(0) && mapped != ilk) revert BadConfig();
         } else if (kind == RETIRE_SLEEVE_TOKEN) {
-            (, address t) = abi.decode(payload, (uint8, address));
+            // Wave-6 hub J4: the tuple `_apply` decodes, so a short payload is refused here (alone and inside a BATCH).
+            (, address t,) = abi.decode(payload, (uint8, address, bool));
             address sleeve = blueBackstop;
             if (sleeve == address(0) || !ISleeve(sleeve).isToken(t)) revert BadConfig();
         } else if (kind == SET_CAP) {

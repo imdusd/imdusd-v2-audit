@@ -48,7 +48,7 @@ interface IHubRows {
 /// down, so the type's recorded debt is never below the sum of its positions'.
 ///
 /// SUPPLY (invariant): at rest,
-///   token.totalSupply() == Σ ilk.debt + Σ ilk.badDebt + reserveBacked + hub.totalUsed (Σ used over its spokes)
+///   token.totalSupply() == Σ ilk.debt + Σ ilk.badDebt + reserveBacked + hub.totalUsed − hub.totalCovered (Σ used − covered)
 ///                          + bridge.received − bridge.sent   (ImdBridge's cumulative mints and burns on this chain)
 /// Every function below moves the two sides together.
 ///

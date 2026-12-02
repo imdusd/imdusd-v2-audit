@@ -288,7 +288,7 @@ contract LenderHandler is Test {
             }
             if (usd.balanceOf(treasury) < s0.treasury) _bad("L2: the Treasury lost imdUSD");
         }
-        // assets() is exact: Σ claims (all markets accrued now) + held
+        // assets() is exact: Σ claims (all markets accrued now); a balance held is never counted (panel-6 r1 item 6)
         uint256 a;
         for (uint256 i; i < mps.length; ++i) {
             a += lender.claimOf(i);

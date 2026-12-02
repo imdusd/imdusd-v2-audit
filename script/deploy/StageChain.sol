@@ -60,11 +60,12 @@ abstract contract StageChain is DeployBase {
                     bound: t[i].bound,
                     up: t[i].up,
                     down: t[i].down,
+                    soft: t[i].soft,
                     smallStep: StocksConfig.SMALL_STEP,
                     maxAnswer: StocksConfig.MAX_ANSWER
                 })
             );
-            _rec("StockOracle", g, type(StockOracle).creationCode.length + 416);
+            _rec("StockOracle", g, type(StockOracle).creationCode.length + 448);
         }
         g = gasleft();
         d.lender = new MorphoLender(

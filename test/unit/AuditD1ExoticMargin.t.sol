@@ -32,10 +32,11 @@ contract AuditD1ExoticMarginTest is HubBase {
         assertEq(params.exoticMargin(), MARGIN);
         house.mint(address(house), 50_000e18); // the exotic row's outstanding
         mod.mint(address(mod), 50_000e18); // the non-exotic row's
+        _pass(3 hours); // wave-6 hub J3: the brake divides by the STANDING supply (feeBase), so let the setup supply stand
     }
 
     function _allowed() internal view returns (uint256) {
-        return usd.circulating() * params.unbackedBrake() / 1e18;
+        return usd.feeBase() * params.unbackedBrake() / 1e18;
     }
 
     function _canBorrow() internal returns (bool ok) {
@@ -59,7 +60,7 @@ contract AuditD1ExoticMarginTest is HubBase {
         house.report(edge);
         assertGt(ledger.unbacked(), 0, "the alert figure still reads it");
         assertTrue(_canBorrow(), "at reserve + margin + allowed: not braked");
-        house.report(50e18); // the borrow above raised `allowed` by 10; one step past it
+        house.report(50e18); // one step past it (the borrow above does not raise `allowed`: it has not stood a bucket)
         assertFalse(_canBorrow(), "past reserve + margin + allowed: braked");
     }
 

@@ -148,7 +148,7 @@ contract ThreePathsTest is ThreeChains {
     function _pathDigest(uint32 eid) internal view returns (bytes32 h) {
         h = keccak256(abi.encode(br[0].peers(eid), br[0].enforcedOptions(eid), br[0].paused(eid), br[0].feeBps(eid), br[0].sendLibrary(eid), br[0].receiveLibrary(eid)));
         h = keccak256(abi.encode(h, br[0].availableOut(eid), br[0].availableIn(eid), br[0].availableInstant(eid), br[0].breakerBuckets(eid)));
-        (uint40 day, uint16 trips, bool tripped, uint64 b, uint32 d, uint40 cut, uint16 ver) = br[0].breakers(eid);
+        (uint40 day, uint32 trips, bool tripped, uint64 b, uint32 d, uint40 cut, uint32 ver) = br[0].breakers(eid);
         h = keccak256(abi.encode(h, day, trips, tripped, b, d, cut, ver));
         // the receive grace (internal): mappings at slots 14 and 15 (forge inspect ImdBridge storageLayout)
         h = keccak256(abi.encode(h, vm.load(address(br[0]), keccak256(abi.encode(uint256(eid), uint256(14)))), vm.load(address(br[0]), keccak256(abi.encode(uint256(eid), uint256(15))))));

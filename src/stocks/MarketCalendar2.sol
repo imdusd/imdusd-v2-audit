@@ -12,7 +12,8 @@ import {Governed} from "../Governed.sol";
 ///    2026-07-03 and 2026-09-07).
 ///  - regular session: 09:30 to 16:00 (13:00 on an early-close day), inside the window.
 /// `session(ts)` classifies an instant as REGULAR, EXTENDED (in a window, outside the regular session) or CLOSED, and gives
-/// the last regular close at or before it: the instant whose standing feed answer the oracle bounds every price against.
+/// the last regular close at or before it: the instant whose MEDIAN CLOSE (the answers held over its last 30 min) the oracle
+/// bounds every price against.
 ///
 /// WHAT IS COMPUTED AND WHAT IS DATA (as `MarketCalendar`, whose arithmetic, table and governance this keeps):
 ///  - COMPUTED: weekdays and US daylight saving time (second Sunday of March to first Sunday of November).

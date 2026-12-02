@@ -42,16 +42,24 @@ interface IShareRate {
 ///    a few wei left by a partial take is ended by the next take of one share. The borrower may buy her own lot: she then
 ///    repays late, at the sale's price per share, and has every share back (accepted).
 ///  - P10 no function here calls `withdraw` or `redeem` on the vault.
-///  - P13 an extension is checked against the lend price then in force at most min(EXTEND_WINDOW, term / 4) before the old
-///    expiry (the term in force), so no loan ever has more than term + that window left, and the window is always shorter
-///    than the term it adds: the extensions cannot be bought together (one long put), also with a 1-day term (a review before wave 6).
+///  - P13 an extension is checked against the lend price then in force (the lower of the current and the last affirmed one)
+///    at most min(EXTEND_WINDOW, term / 4) before the old expiry (the LAST AFFIRMED term), so no loan ever has more than term
+///    + that window left, and the window is always shorter than the term it adds: the extensions cannot be bought together
+///    (one long put), also with a 1-day term (wave-6 W4) and across any apply (the affirmed term moves only at `affirm`).
+///  - P14 (the extension rule) no rule-abiding apply, by anyone at any moment, closes `extend`: an applied change
+///    closes NEW loans until the Safe affirms it (PriceStale), but an extension stays open until the last affirm + its
+///    affirmEvery, on the more conservative of the last affirmed numbers and the current ones (`extendTerms`, field by field:
+///    lend price the lower, fee the higher, maxExtensions the lower, minimum debt the higher; term, grace and the sale curve
+///    the AFFIRMED ones, taken whole). So an apply can make an extension cost more (within the caller's maxPay) or refuse it
+///    for the numbers it brings (as the affirm would), never close it or change the term, grace or sale she gets.
 ///  - P11 `forfeit`, `take`, `close` are open to anyone; no governance or hub state (a cap of 0, a freeze, a loss or mark)
 ///    blocks repay, forfeit, take or close: of the hub they use only `burn` and `reportLoss`, which no state
 ///    closes. `mint`, `room`, `reserveShare` and `payReserve` are used by `open` and `extend` alone.
 ///
 /// COMPLETE LISTS (tested one by one in FixedLoans.t.sol):
 ///  - Issues debt: `open`. Nothing else (extend, repay, forfeit, take, close and every Safe act mint nothing).
-///  - Reopens issuance: `affirm` (starts a new affirm period: issuedSinceAffirm = 0, nothing else), UNPAUSE, SET_LIMITS,
+///  - Reopens issuance: `affirm(configHash())` (starts a new affirm period: issuedSinceAffirm = 0, nothing else; refused
+///    unless its hash is that of the lend price, terms and limits in force: D3), UNPAUSE, SET_LIMITS,
 ///    SET_LEND_PRICE, SET_TERMS here; SET_CAP, SET_TOTAL_CAP, SET_EXOTIC_CAP, UNFREEZE, a burn or `cover` at the hub. None of
 ///    them adds to the bucket (time alone does, up to dailyLimit) and only `affirm` resets the surge count.
 ///
@@ -142,12 +150,21 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
     Terms internal _terms;
     Limits internal _limits;
 
+    /// @dev The extension rule: the numbers of the last `affirm` (written there only, never by an apply). Before the first affirm the
+    /// price is 0 and the time 0: no extension.
+    Terms internal _affirmedTerms;
+    uint128 internal _affirmedPrice;
+    uint96 internal _affirmedMinDebt;
+    uint32 internal _affirmedEvery;
+    uint40 internal _affirmedLast;
+
     /// @notice Σ debt of open loans / of lots in sale. Their sum is this spoke's `outstanding` at the hub.
     uint128 public openDebt;
     uint128 public saleDebt;
 
     error IsPaused();
     error PriceStale();
+    error ConfigChanged();
     error OverAllowance();
     error Surge();
     error OverCap();
@@ -199,6 +216,7 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
         collateral = collateral_;
         treasury = treasury_;
         (lendPrice, _terms, _limits) = (lendPrice_, terms_, limits_);
+        _affirmedTerms = terms_; // read by `extendWindow` only until the first affirm (price 0: no extension)
         _allowanceAt = uint40(block.timestamp); // the bucket starts empty
         emit LendPriceSet(lendPrice_);
         emit TermsSet(terms_);
@@ -232,7 +250,7 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
         (l.borrower, l.state) = (msg.sender, OPEN);
         (l.shares, l.debt) = (uint128(shares), uint128(debt));
         l.expiry = uint40(block.timestamp + t.term);
-        _copyTerms(l, t);
+        _copyTerms(l, t, _limits.minDebt);
         openDebt += uint128(debt);
         emit Opened(id, msg.sender, shares, debt, fee, l.expiry);
 
@@ -255,6 +273,10 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
         if (rest == 0) {
             (sharesOut, l.state) = (shares, DONE);
         } else {
+            // Wave-6 fixed J1: only the borrower repays in part (anyone may still repay in full, P1). A stranger's partial
+            // payment could take her extension away for good (the shares left lend under the minimum) or, 1 wei in front,
+            // revert her own partial repayment.
+            if (msg.sender != l.borrower) revert NotBorrower();
             if (rest < l.minDebt) revert TooSmall();
             sharesOut = Math.mulDiv(shares, amount, debt); // down: debt per share never rises (P9)
         }
@@ -266,24 +288,27 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
         if (sharesOut != 0) collateral.safeTransfer(l.borrower, sharesOut);
     }
 
-    /// @notice In the last min(`EXTEND_WINDOW`, term / 4) before its expiry, the borrower extends a loan by the term now in force for a new full fee, taking the terms now
-    /// in force. Needs lending to be live; mints nothing. Debt above what the collateral would be lent now is burned here from
-    /// the caller with no collateral released (`repay` releases in proportion, so it can never bring a loan back under a
-    /// lowered price). The caller pays that and the fee on the debt left, at most `maxPay` together.
+    /// @notice In the last min(`EXTEND_WINDOW`, term / 4) before its expiry, the borrower extends a loan by the term of the
+    /// numbers `extendTerms` gives (the extension rule: the more conservative of the last affirmed and the current ones) for a new
+    /// full fee, taking those terms. Open while not paused, the price is not 0 and the last affirm is at most its affirmEvery
+    /// old, whatever was applied since; mints nothing. Debt above what the collateral would be lent at that price is burned
+    /// here from the caller with no collateral released (`repay` releases in proportion, so it can never bring a loan back
+    /// under a lowered price). The caller pays that and the fee on the debt left, at most `maxPay` together.
     function extend(uint256 id, uint256 maxPay) external nonReentrant returns (uint256 paid) {
-        _live();
+        if (paused) revert IsPaused();
+        (uint256 liveUntil, uint128 lend, Terms memory t, uint96 minDebt) = extendTerms();
+        if (lend == 0 || block.timestamp > liveUntil) revert PriceStale();
         Loan storage l = _loans[id];
         if (l.state != OPEN) revert NotOpen();
         if (msg.sender != l.borrower) revert NotBorrower();
         if (block.timestamp >= l.expiry) revert LoanExpired();
-        Terms memory t = _terms;
         // a review before wave 6: the window scales with the term in force (a quarter of it, at most EXTEND_WINDOW), so it is always shorter
         // than the term an extension adds: a loan can never be extended twice under the same terms in one window, whatever
         // the term SET_TERMS allows (a 1-3 day term used to buy every extension at open).
         if (l.expiry - block.timestamp > _window(t.term)) revert ExtendTooEarly();
         if (l.extensions >= t.maxExtensions) revert TooManyExtensions();
         uint256 debt = l.debt;
-        uint256 fits = _lendable(l.shares);
+        uint256 fits = Math.mulDiv(IShareRate(address(collateral)).convertToAssets(l.shares), lend, 1e18);
         uint256 over = debt > fits ? debt - fits : 0;
         if (over != 0) {
             debt = fits;
@@ -292,13 +317,17 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
         }
         // a review before wave 6: the minimum in force is checked on EVERY extension (paid down or not), as at `open`: a loan under a raised
         // minimum cannot extend (it repays in full or ends at expiry), and so never takes a minimum above its own debt.
-        if (debt < _limits.minDebt) revert TooSmall();
+        if (debt < minDebt) revert TooSmall();
         uint256 fee = Math.mulDiv(debt, t.feeBps, 10_000, Math.Rounding.Ceil);
         paid = over + fee;
         if (paid > maxPay) revert MaxPay();
         ++l.extensions;
+        uint256 was = uint256(l.expiry) + l.grace;
         l.expiry += t.term;
-        _copyTerms(l, t);
+        _copyTerms(l, t, minDebt);
+        // Wave-6 fixed J0 (C5, P2): an extension never brings the forfeit date (expiry + grace) earlier. The grace in force is
+        // taken, but never so short that expiry + grace falls under the date the loan had (the kept grace is at most the old).
+        if (uint256(l.expiry) + l.grace < was) l.grace = uint32(was - l.expiry);
         emit Extended(id, over, fee, l.expiry);
         token.transferFrom(msg.sender, address(this), paid);
         if (over != 0) hub.burn(over);
@@ -324,6 +353,8 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
     /// The payment burns the lot's debt and never exceeds it (P8): a take whose price reaches the debt left pays exactly that
     /// debt for the shares it buys, and every other share goes back to the borrower here. Otherwise a partial take leaves at
     /// least 10% of the lot, and a lot sold out below its debt reports the rest lost here. `quoteTake` says what a call would do.
+    /// KNOWN (wave-6 swarm J5): `shares` is absolute, so a partial take sized to leave exactly the 10% minimum reverts TooSmall
+    /// after anyone takes one raw share in front (1 wei, each block). Take-all (`type(uint256).max`) is clamped and always runs.
     function take(uint256 id, uint256 shares, uint256 maxPay) external nonReentrant returns (uint256 taken, uint256 paid) {
         Loan storage l = _loans[id];
         if (l.state != SALE) revert NotInSale();
@@ -374,9 +405,23 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
         return _loans[id];
     }
 
-    /// @notice How long before its expiry a loan may extend now: a quarter of the term in force, at most EXTEND_WINDOW (W4).
+    /// @notice How long before its expiry a loan may extend now: a quarter of the last affirmed term, at most EXTEND_WINDOW
+    /// (W4; the extension rule: the term an extension adds).
     function extendWindow() external view returns (uint256) {
-        return _window(_terms.term);
+        return _window(_affirmedTerms.term);
+    }
+
+    /// @notice The extension rule: the numbers an extension uses now, the more conservative of the last affirmed ones and the current
+    /// ones: `lend` the lower lend price (0 = no extension), `t` the affirmed terms with the higher feeBps and the lower
+    /// maxExtensions, `minDebt` the higher minimum. `liveUntil` = the last affirm + its affirmEvery (an apply moves neither).
+    /// While nothing was applied since the last affirm, these are the numbers in force (an instant lower included).
+    function extendTerms() public view returns (uint256 liveUntil, uint128 lend, Terms memory t, uint96 minDebt) {
+        liveUntil = uint256(_affirmedLast) + _affirmedEvery;
+        lend = lendPrice < _affirmedPrice ? lendPrice : _affirmedPrice;
+        t = _affirmedTerms;
+        if (_terms.feeBps > t.feeBps) t.feeBps = _terms.feeBps;
+        if (_terms.maxExtensions < t.maxExtensions) t.maxExtensions = _terms.maxExtensions;
+        minDebt = _limits.minDebt > _affirmedMinDebt ? _limits.minDebt : _affirmedMinDebt;
     }
 
     function terms() external view returns (Terms memory) {
@@ -478,11 +523,25 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
         }
     }
 
-    /// @notice The Safe looked at the lend price: new loans stay open for another `affirmEvery`, with a new surge period.
+    /// @notice The Safe looked at the lending numbers: new loans stay open for another `affirmEvery`, with a new surge period.
     /// Changes no price, no limit and nothing in the bucket.
-    function affirm() external onlyGovernor {
+    /// A review before wave 7: `h` must be `configHash()` as the Safe read it (the lend price, terms and limits in force): an affirm
+    /// signed for other numbers reverts ConfigChanged, so a matured change a stranger applies in front of it is never
+    /// affirmed unread. The Safe never batches `applyPending` with it: apply is anyone's (a signer's EOA, the keeper), and
+    /// an affirm built for the numbers AFTER the apply passes whoever applied first, so no stranger's apply can revert it.
+    function affirm(bytes32 h) external onlyGovernor {
+        if (h != configHash()) revert ConfigChanged();
         (affirmedAt, issuedSinceAffirm) = (uint40(block.timestamp), 0);
+        // the extension rule: what extensions keep using through applies until the next affirm
+        (_affirmedPrice, _affirmedMinDebt, _affirmedEvery) = (lendPrice, _limits.minDebt, _limits.affirmEvery);
+        _affirmedLast = uint40(block.timestamp);
+        _affirmedTerms = _terms;
         emit Affirmed();
+    }
+
+    /// @notice What `affirm` binds: keccak256(abi.encode(lendPrice, terms, limits)) in force now.
+    function configHash() public view returns (bytes32) {
+        return keccak256(abi.encode(lendPrice, _terms, _limits));
     }
 
     // ---------------------------------------------------------------- the Safe: 48 h
@@ -507,7 +566,15 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
         }
     }
 
+    /// Wave-6 fixed J2/J3/J4: every applied change (anyone may apply it once matured) closes NEW lending until the Safe affirms
+    /// again (a review before wave 7: `affirm(configHash())`, which binds the numbers in force, so the affirm is of the numbers the
+    /// Safe read): a raised price, new terms or new limits lend only once the Safe has looked at them, and a stranger's apply in
+    /// front of an `open` makes it revert PriceStale instead of binding the caller to terms she was not quoted. The extension rule:
+    /// `extend` does not read `affirmedAt`; it keeps the last affirmed numbers where they are more conservative and their term
+    /// (P13, P14), so an apply never closes it and two extensions can never be bought in one transaction across a SET_TERMS
+    /// apply. Exits (repay, forfeit, take, close) never read `affirmedAt` or the affirmed numbers.
     function _apply(bytes memory payload) internal override {
+        affirmedAt = 0;
         uint8 kind = abi.decode(payload, (uint8));
         if (kind == SET_LEND_PRICE) {
             (, lendPrice) = abi.decode(payload, (uint8, uint128));
@@ -527,7 +594,7 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
 
     // ---------------------------------------------------------------- internals
 
-    /// @dev `open` and `extend` only.
+    /// @dev `open` only (`extend`: `extendTerms`, the extension rule).
     function _live() internal view {
         if (paused) revert IsPaused();
         if (lendPrice == 0 || block.timestamp > uint256(affirmedAt) + _limits.affirmEvery) revert PriceStale();
@@ -543,10 +610,10 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
         if (w > EXTEND_WINDOW) w = EXTEND_WINDOW;
     }
 
-    function _copyTerms(Loan storage l, Terms memory t) internal {
+    function _copyTerms(Loan storage l, Terms memory t, uint96 minDebt) internal {
         l.grace = t.grace;
         (l.startMultipleBps, l.halfLife, l.saleLength, l.floorBps) = (t.startMultipleBps, t.halfLife, t.saleLength, t.floorBps);
-        l.minDebt = _limits.minDebt;
+        l.minDebt = minDebt;
     }
 
     /// @dev Hub obligation (e): the hub's reserve share of the fee, the rest to the Treasury. `open` and `extend` only.
@@ -586,7 +653,8 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
     uint256 private constant LN2_UP = 693147180559945309417232122; // ln 2 x 1e27, rounded up
 
     /// @dev imdUSD for the WHOLE lot now (P6): lotDebt x startMultiple x 2^-(dt / halfLife), at least floorBps x lotDebt,
-    /// rounded up (within 1e-25 of the formula). 2^-(dt/h) = 2^-(n + 1) x e^(ln2 x (h - r) / h) with n, r = dt divmod h; the
+    /// rounded up: the multiplier within 3.3e-26 of the formula, the price within that plus 1 wei (the final round-up; so a
+    /// relative 1e-18 needs a floor price of at least 1e18 wei, wave-6 swarm J7). 2^-(dt/h) = 2^-(n + 1) x e^(ln2 x (h - r) / h) with n, r = dt divmod h; the
     /// exponential by its series (every term positive and rounded down, so it is monotone; + 32 units = more than was lost).
     function _lotPrice(Loan storage l) internal view returns (uint256 p) {
         uint256 debt = l.lotDebt;
@@ -609,7 +677,7 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
 
     function _checkTerms(Terms memory t) internal pure {
         if (
-            t.term < 1 days || t.term > 90 days || t.grace < 12 hours || t.grace > 14 days || t.feeBps > 1_000
+            t.term < 1 days || t.term > 90 days || t.grace < 12 hours || t.grace > 14 days || t.feeBps == 0 || t.feeBps > 1_000
                 || t.maxExtensions > 12 || t.startMultipleBps < 10_000 || t.startMultipleBps > 500_000
                 || t.halfLife < 1 hours || t.halfLife > 7 days || t.saleLength < 1 days || t.saleLength > 30 days
                 || t.floorBps < 2_500 || t.floorBps > 10_000

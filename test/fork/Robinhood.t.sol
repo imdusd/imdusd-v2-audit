@@ -276,19 +276,22 @@ contract RobinhoodForkTest is RobinhoodFork {
 
     // ------------------------------------------------------------ caps and limits
 
+    /// Since the 4663 chain line was raised to 50,000 the launch types' own lines (ETH 20,000 +
+    /// SUSDG 20,000) sum under it: a type's ceiling binds first and the chain line cannot be reached with the launch types.
+    /// Pinned so a later change to either side is seen; the chain line itself is proven in the unit suite.
     function test_chainLineAcrossTypes() public {
         _adjust(ETH, 50e18, int256(_net(20_000e18)), false); // ETH up to its line, upfront fee (F1) included
-        // What the 30k chain line has left, net of the borrow's own fee.
         uint256 used;
         bytes32[2] memory ks = [ETH, SUSDG];
         for (uint256 i; i < 2; ++i) {
             (uint128 dt,,,, uint128 bad) = d.ledger.ilkState(ks[i]);
             used += uint256(dt) + bad;
         }
-        uint256 b = _net(RobinhoodConfig.CHAIN_LINE - used);
-        vm.expectRevert(LedgerBase.ChainLineExceeded.selector);
-        _adjust(SUSDG, 50_000e6, int256(b + 1e18), true);
-        _adjust(SUSDG, 50_000e6, int256(b), true);
+        assertGe(RobinhoodConfig.CHAIN_LINE, 40_000e18, "the launch types' lines sum under the chain line");
+        assertGt(RobinhoodConfig.CHAIN_LINE, used, "room left under the chain line");
+        vm.expectRevert(LedgerBase.CeilingExceeded.selector);
+        _adjust(SUSDG, 50_000e6, int256(_net(20_000e18) + 1e18), true); // past SUSDG's own line: its ceiling binds first
+        _adjust(SUSDG, 50_000e6, int256(_net(19_000e18)), true);
         _supplyHolds();
     }
 

@@ -25,7 +25,7 @@ for name,f,a,b in M:
     assert s.count(a)==1,(name,s.count(a))
     open(p,'w').write(s.replace(a,b))
     try:
-        out=subprocess.run(['forge','test','--use','solar','--match-path','test/house/{unit/HouseProperties,invariant/HouseInvariants,unit/Seats}.t.sol','--out','/tmp/solar-d1house-mut','--cache-path','/tmp/solar-d1house-mut-cache','--fuzz-runs','256'],cwd=R,capture_output=True,text=True,timeout=900).stdout
+        out=subprocess.run(['forge','test','--use','solar','--no-dynamic-test-linking','--match-path','test/house/{unit/HouseProperties,invariant/HouseInvariants,unit/Seats}.t.sol','--out','/tmp/solar-d1house-mut','--cache-path','/tmp/solar-d1house-mut-cache','--fuzz-runs','256'],cwd=R,capture_output=True,text=True,timeout=900).stdout
     finally:
         open(p,'w').write(s)
     fails=sorted(set(re.findall(r'^\[FAIL.*\] ((?:test|invariant)\w*)', out, re.M)))

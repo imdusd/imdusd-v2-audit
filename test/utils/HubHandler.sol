@@ -427,14 +427,19 @@ contract HubHandler is Test {
         uint256 ub = _used(b, i);
         uint256 head = b.cap[i] > ub ? b.cap[i] - ub : 0;
         amt = toSel % 5 == 0 ? head : bound(amt, 0, head + head / 8 + 1e18);
-        address to = toSel % 3 == 0 ? _user(toSel) : sp;
+        // Wave-6 hub J1: every seventh mint names the hub itself, which must be refused (P9).
+        address to = toSel % 7 == 1 ? address(hub) : toSel % 3 == 0 ? _user(toSel) : sp;
         bool ok;
         try TestSpoke(sp).mint(to, amt) returns (bool) {
             ok = true;
             ++okMint;
         } catch {}
-        // P4: inside its own cap, unfrozen, and the Safe has not lowered a total under the caps: the mint must go through.
-        if (!ok && ub + amt <= b.cap[i] && !b.frozen[i] && _premise(b)) _fail("P4: an in-cap mint was refused");
+        if (to == address(hub)) {
+            if (ok) _fail("P9: a spoke minted into the hub's reserve");
+        } else if (!ok && ub + amt <= b.cap[i] && !b.frozen[i] && _premise(b)) {
+            // P4: inside its own cap, unfrozen, and the Safe has not lowered a total under the caps: the mint must go through.
+            _fail("P4: an in-cap mint was refused");
+        }
         _end(b, NONE, false);
     }
 

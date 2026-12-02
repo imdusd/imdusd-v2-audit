@@ -14,7 +14,8 @@ interface IMorphoLender {
     function pull(uint256 index) external returns (uint256 burned);
     /// @notice Anyone: accrue market `index`; report a shortfall to the hub; harvest the liquid surplus (interest).
     function settle(uint256 index) external;
-    /// @notice Σ the lender's claims in Morpho with interest accrued to now, plus imdUSD held (0 at rest). Keeper only.
+    /// @notice Σ the lender's claims in Morpho with interest accrued to now (a balance held, e.g. a donation, is not counted:
+    /// it backs nothing the hub can reach). Keeper only.
     function assets() external view returns (uint256);
     /// @notice The lender's claim in market `index` with interest accrued to now.
     function claimOf(uint256 index) external view returns (uint256);

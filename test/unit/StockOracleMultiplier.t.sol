@@ -63,7 +63,10 @@ contract StockOracleMultiplierTest is StockOracleBase {
         oReg.sync();
         assertFalse(oReg.pendingRelease());
         uint256 truth = uint256(P) * (1e18 + step) / 1e18; // the token is now worth the old price x the new multiplier
-        if (feedCaughtUp) _print(monOpen + 11 minutes, int256(truth));
+        if (feedCaughtUp) {
+            _print(monOpen + 11 minutes, int256(truth));
+            _at(monOpen + 16 minutes); // the open rule: the first in-session round holds every sample instant
+        }
         uint256 v = _priced(oReg);
         assertLe((truth > v ? truth - v : v - truth) * 1e18, step * v + 1e18, "within the step of the true value");
     }
@@ -140,7 +143,11 @@ contract StockOracleMultiplierTest is StockOracleBase {
         vm.prank(stranger);
         o24.release();
         assertFalse(o24.pendingRelease());
-        assertEq(_priced(o24), 103e8);
+        // the open rule: no price until in-session rounds hold every sample instant (the first one + 300 s); the rise rule: the
+        // stale-leg $1,000 round held at one instant never prices
+        _unpriced(o24, StockOracle.OpenGrace.selector);
+        _at(monOpen + 1 minutes + 300);
+        assertEq(_priced(o24), 103e8, "the median of 1000, 10, 103, 103, 103");
         assertEq(o24.baseMultiplier(), 10e18);
         vm.expectRevert(StockOracle.NotPending.selector);
         o24.release();
@@ -243,7 +250,9 @@ contract StockOracleMultiplierTest is StockOracleBase {
         _print(monOpen + 3 minutes, 103e8);
         o24.release();
         assertEq(o24.forceEta(), 0, "a release clears the pending force");
-        assertEq(_priced(o24), 103e8);
+        _unpriced(o24, StockOracle.OpenGrace.selector); // the open rule: the first in-session round was at monOpen + 1 min
+        _at(monOpen + 1 minutes + 300);
+        assertEq(_priced(o24), 103e8, "the median of 106, 94, 103, 103, 103");
     }
 
     /// The feed re-prices BEFORE the multiplier moves (new share price x old multiplier): no freeze yet, and the session

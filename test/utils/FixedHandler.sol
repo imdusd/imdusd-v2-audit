@@ -7,6 +7,7 @@ import {MinterHub} from "../../src/hub/MinterHub.sol";
 import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
 import {MockERC20} from "./Mocks.sol";
 import {MockStakedImd} from "./MockStakedImd.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /// @notice Every actor of the threat model, one action per call, with I1-I7 checked after each. A broken property is
 /// RECORDED (violations, lastViolation), never reverted, so `fail_on_revert = false` cannot hide it.
@@ -33,6 +34,13 @@ contract FixedHandler is Test {
     uint256 public maxDaily;
     uint256 public maxSurge;
     uint256 public ghostSinceAffirm;
+    // the extension rule: the numbers of the last affirm, kept here independently of the contract
+    uint256 public ghostAffirmAt;
+    uint256 public ghostAffirmEvery;
+    uint128 public ghostAffirmPrice;
+    uint96 public ghostAffirmMinDebt;
+    FixedLoans.Terms internal _ghostTerms;
+    uint256 public extendsAcrossApply; // extensions that landed while an affirm was pending (affirmedAt 0)
 
     struct Ghost {
         uint256 shares0; // at open
@@ -70,6 +78,18 @@ contract FixedHandler is Test {
         (usd, hub, fl, imd, simd, governor, treasury) = (usd_, hub_, fl_, imd_, simd_, governor_, treasury_);
         borrowers = borrowers_;
         (maxDaily, maxSurge) = (fl_.limits().dailyLimit, fl_.limits().surgeLimit);
+        _seeAffirm(); // built after the base's affirm
+    }
+
+    function _seeAffirm() internal {
+        (ghostAffirmAt, ghostAffirmEvery, ghostAffirmPrice) = (vm.getBlockTimestamp(), fl.limits().affirmEvery, fl.lendPrice());
+        (ghostAffirmMinDebt, _ghostTerms) = (fl.limits().minDebt, fl.terms());
+    }
+
+    /// The extension rule, from the ghosts: is `extend` open now (not paused, a price, the last affirm fresh), whatever was applied.
+    function _extendLive() internal view returns (bool) {
+        uint128 p = fl.lendPrice() < ghostAffirmPrice ? fl.lendPrice() : ghostAffirmPrice;
+        return !fl.paused() && p != 0 && vm.getBlockTimestamp() <= ghostAffirmAt + ghostAffirmEvery;
     }
 
     function _bad(string memory what) internal {
@@ -198,9 +218,19 @@ contract FixedHandler is Test {
         uint256 id = _pick(r, 1);
         if (id == 0) return;
         FixedLoans.Loan memory l = fl.loan(id);
-        uint256 amt = uint256(l.debt) > l.minDebt ? (r >> 16) % (uint256(l.debt) - l.minDebt) : 0;
+        // Wave-6 swarm J1: another payer repays in FULL only; a partial payment by anyone but the borrower is refused.
+        if ((r >> 8) % 2 == 0) {
+            uint256 part = uint256(l.debt) > l.minDebt ? (r >> 16) % (uint256(l.debt) - l.minDebt) : 0;
+            if (part != 0) {
+                vm.prank(payer);
+                try fl.repay(id, part) {
+                    _bad("J1: a stranger repaid a loan in part");
+                } catch {}
+            }
+            return;
+        }
         Snap memory s0 = _snap();
-        _doRepay(id, l, payer, amt, 25);
+        _doRepay(id, l, payer, type(uint256).max, 25);
         _others(s0, id);
     }
 
@@ -231,17 +261,30 @@ contract FixedHandler is Test {
         }
         if (id == 0) return 0;
         FixedLoans.Loan memory l = fl.loan(id);
+        bool live = _extendLive();
+        bool pending = fl.affirmedAt() == 0;
         vm.prank(l.borrower);
         try fl.extend(id, type(uint256).max) {
             ++ok[5];
+            if (!live) _bad("D14: extended while paused, at price 0 or past the last affirm + affirmEvery");
+            if (pending) ++extendsAcrossApply;
             if (l.expiry > vm.getBlockTimestamp() + fl.extendWindow()) _bad("P13: extended early");
             FixedLoans.Loan memory m = fl.loan(id);
             ghost[id].burned += l.debt - m.debt;
-            if (m.expiry != l.expiry + fl.terms().term || m.extensions != l.extensions + 1) _bad("I3: extend");
+            if (m.expiry != l.expiry + _ghostTerms.term || m.extensions != l.extensions + 1) _bad("I3/D14: extend added another term than the affirmed one");
+            if (m.grace != _ghostTerms.grace && uint256(m.expiry) + m.grace != uint256(l.expiry) + l.grace) _bad("D14: grace not the affirmed one");
+            uint256 minD = fl.limits().minDebt > ghostAffirmMinDebt ? fl.limits().minDebt : ghostAffirmMinDebt;
+            if (m.minDebt != minD) _bad("D14: minimum not the higher of the affirmed and current ones");
             if (m.debt > l.debt || m.shares != l.shares || m.borrower != l.borrower) _bad("I3: extend moved more than its terms");
             (uint256 fits,,) = fl.quote(m.shares);
             if (m.debt > fits) _bad("extend over the lend price");
-        } catch {}
+            uint256 fitsA = Math.mulDiv(simd.convertToAssets(m.shares), ghostAffirmPrice, 1e18);
+            if (m.debt > fitsA) _bad("D14: extend over the last affirmed lend price");
+        } catch (bytes memory e) {
+            if (live && (bytes4(e) == FixedLoans.PriceStale.selector || bytes4(e) == FixedLoans.IsPaused.selector)) {
+                _bad("D14: an apply closed extend");
+            }
+        }
     }
 
     function _forfeit(uint256 r) internal returns (uint256 id) {
@@ -351,9 +394,13 @@ contract FixedHandler is Test {
     }
 
     function _safeAffirm() internal {
-        vm.prank(governor);
-        fl.affirm();
+        {
+            bytes32 h_ = fl.configHash();
+            vm.prank(governor);
+            fl.affirm(h_);
+        }
         ghostSinceAffirm = 0;
+        _seeAffirm();
         ++ok[17];
     }
 
@@ -424,7 +471,7 @@ contract FixedHandler is Test {
             (x.dailyLimit, x.surgeLimit, x.minDebt) = (x.dailyLimit + 500e18, x.surgeLimit + 1_500e18, 50e18);
             try fl.propose(abi.encode(uint8(3), x)) {} catch {}
         }
-        (,, bool frozen,, uint128 cap,, uint128 bad, uint128 mark,) = hub.rows(1);
+        (,, bool frozen,, uint128 cap,, uint128 bad, uint128 mark, uint128 cov) = hub.rows(1);
         if (mark != 0) try hub.propose(abi.encode(uint8(0x51), uint128(0))) {} catch {}
         if (frozen) try hub.propose(abi.encode(uint8(0x31))) {} catch {}
         if (cap < 10_000e18) try hub.propose(abi.encode(uint8(0x21), uint128(10_000e18))) {} catch {}
@@ -432,6 +479,13 @@ contract FixedHandler is Test {
         if (bad != 0) {
             vm.prank(stranger);
             hub.cover(1, bad);
+        }
+        if (cov != 0) {
+            // Wave-6 hub J2: a reserve-paid loss (covered) holds the freeze too; a stranger pays it back into the reserve.
+            vm.startPrank(stranger);
+            usd.approve(address(hub), cov);
+            try hub.repayReserve(1, cov) {} catch {}
+            vm.stopPrank();
         }
         _safeAffirm();
     }

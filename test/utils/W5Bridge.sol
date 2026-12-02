@@ -28,7 +28,7 @@ abstract contract W5Bridge is W4Bridge {
     function _brk()
         internal
         view
-        returns (uint256 breaker, uint256 delay, uint40 cut, uint16 version, bool tripped, uint16 trips)
+        returns (uint256 breaker, uint256 delay, uint40 cut, uint32 version, bool tripped, uint32 trips)
     {
         uint64 bSD;
         uint32 d;
@@ -36,7 +36,7 @@ abstract contract W5Bridge is W4Bridge {
         (breaker, delay) = (uint256(bSD) * 1e12, d);
     }
 
-    function _version() internal view returns (uint16 v) {
+    function _version() internal view returns (uint32 v) {
         (,,, v,,) = _brk();
     }
 

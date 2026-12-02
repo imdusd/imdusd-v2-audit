@@ -76,10 +76,18 @@ abstract contract PegHookTest is PegSystem {
     }
 
     function test_constructorNeedsItsAddresses() public {
-        vm.expectRevert(PegHook.ZeroAddress.selector);
-        new PegHook(pm, address(usd), address(usdc), address(0));
-        vm.expectRevert(PegHook.HookAddressMismatch.selector);
-        new PegHook(pm, address(usd), address(usdc), address(mod));
+        // try/catch, not vm.expectRevert + `new`: under dynamic test linking (Solar, forge 1.9's default) a reverting `new`
+        // ended the test there as a pass, so the later cases never ran (a review before wave 7).
+        try new PegHook(pm, address(usd), address(usdc), address(0)) returns (PegHook) {
+            revert("built without a module");
+        } catch (bytes memory e) {
+            assertEq(bytes4(e), PegHook.ZeroAddress.selector);
+        }
+        try new PegHook(pm, address(usd), address(usdc), address(mod)) returns (PegHook) {
+            revert("built at an address without its hook bits");
+        } catch (bytes memory e) {
+            assertEq(bytes4(e), PegHook.HookAddressMismatch.selector);
+        }
     }
 
     // ------------------------------------------------------------ P11

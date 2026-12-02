@@ -43,7 +43,9 @@ contract AuditW5BridgeReopenRoutesTest is W5Bridge {
         _governRh(_path(HOME, _b32(address(home)), LIM, LIM));
         _runAll(s);
         assertEq(rhTok.balanceOf(attacker), 0, "a stockpile minted at once at an inbound-limit reopening");
-        assertEq(rh.queued(), 40_000e18);
+        // wave-6 swarm J0: a reopened inbound limit restarts FULL, so nothing passes at the reopening at all (the stockpile
+        // waits at the endpoint and runs only as the limit refills at its rate)
+        assertEq(rh.queued(), 0);
     }
 
     /// Peer swapped away (open path), a stockpile under the real peer verified meanwhile, the peer put back a day later.

@@ -512,7 +512,9 @@ contract BridgeReviewTest is TwoChains {
         assertEq(limit, 1_000e18);
     }
 
-    function test_reviewF7_raisingKeepsTheAbsoluteAmount() public {
+    /// Wave-6 swarm J0 (was: a raise keeps the absolute amount): a raise on a set path restarts the inbound window FULL and
+    /// refills at the new rate, so a rule-abiding raise can never let in-limit traffic trip the breaker.
+    function test_reviewF7_raisingRestartsTheInboundWindowFull() public {
         _open();
         vm.prank(safe);
         rh.bridge.propose(_path(HOME_EID, _peer(home.bridge), OUT_LIMIT, 100_000e18));
@@ -522,8 +524,8 @@ contract BridgeReviewTest is TwoChains {
         assertTrue(homeEp.deliver(homeEp.packetCount() - 1));
         rh.bridge.applyPending();
         (, uint256 inFlight) = _inbound(rh.bridge, HOME_EID);
-        assertEq(inFlight, 10_000e18, "a raise is not scaled");
-        assertEq(rh.bridge.availableIn(HOME_EID), 90_000e18);
+        assertEq(inFlight, 100_000e18, "a raise restarts the window full");
+        assertEq(rh.bridge.availableIn(HOME_EID), 0);
     }
 
     function test_reviewF7_zeroAmountMessageDoesNotSnapTheWindow() public {

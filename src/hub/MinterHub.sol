@@ -54,6 +54,7 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     uint8 public constant SET_RESERVE_SHARE = 0x40; //  | index: (uint8, uint16 bps)
     uint8 public constant LOWER_MARK = 0x50; //         | index: (uint8, uint128 mark)
     uint8 public constant RELEASE_COVERED = 0x60; //    | index: (uint8, uint128 amount), clamped to covered_s at apply
+    uint256 private constant RESERVE_KINDS = 1 << SET_EXOTIC_CAP | 1 << RELEASE_RESERVE;
 
     struct Spoke {
         address spoke;
@@ -99,6 +100,11 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     uint32 public reserveMultiple;
     /// @notice Rows with a non-zero mark.
     uint8 public marks;
+    /// @notice The lowest reserve since the pending SET_EXOTIC_CAP / RELEASE_RESERVE was proposed (wave-6 hub J0). Their
+    /// apply judges the reserve legs against min(this, the reserve now), so imdUSD that sits in the reserve only around the
+    /// apply (a spoke minting from its own room and taking it back out as a covered loss in one transaction) backs nothing.
+    /// Written at the first of the two to be proposed and lowered on every reserve outflow (a cover, RELEASE_RESERVE).
+    uint256 public reserveLow;
 
     error NotSpoke();
     error Frozen();
@@ -152,7 +158,10 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
 
     /// @inheritdoc IMinterHub
     /// @dev P1, P3: the three checks are on the hub's own counters, with no exemption for interest or anything else.
+    /// P9 (wave-6 hub J1): never into the hub itself. The reserve grows only by payReserve, repayReserve, restore's
+    /// mint-back or a transfer in; a mint to the hub would raise it with imdUSD nobody paid and no `paidIn` record.
     function mint(address to, uint256 amount) external nonReentrant returns (bool) {
+        if (to == address(this)) revert BadConfig();
         (uint256 i, Spoke storage s) = _spoke();
         if (s.frozen) revert Frozen();
         if (_used(s) + amount > s.cap) revert OverCap();
@@ -252,7 +261,8 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     }
 
     /// @inheritdoc IMinterHub
-    /// @dev Σ max(bad_s, min(mark_s, used_s)) less the reserve. One read while no mark stands.
+    /// @dev Σ max(bad_s, min(mark_s, outstanding_s + bad_s)) less the reserve (covered_s excluded: the reserve paid it). One
+    /// read while no mark stands.
     function unbacked() external view returns (uint256) {
         uint256 u = totalBad;
         if (marks != 0) {
@@ -270,8 +280,8 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
         return u > r ? u - r : 0;
     }
 
-    /// @notice The part of the hub's loss on EXOTIC rows, before the reserve: Σ over them of max(bad_s, min(mark_s, used_s)).
-    /// At most `exoticUsed`, so bounded by the exotic cap the rows minted under. The core's brake ignores up to its exotic
+    /// @notice The part of the hub's loss on EXOTIC rows, before the reserve: Σ over them of max(bad_s, min(mark_s,
+    /// outstanding_s + bad_s)) (covered_s excluded). At most `exoticUsed`, so bounded by the exotic cap the rows minted under. The core's brake ignores up to its exotic
     /// margin of it (Parameters.exoticMargin); `unbacked()` is unchanged.
     function exoticUnbacked() external view returns (uint256 u) {
         if (exoticUsed == 0) return 0; // bad stays in used until covered
@@ -393,6 +403,26 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     /// The cap rule (P4): Σ max(cap_s, used_s) <= totalCap and, over the exotic rows, <= exoticCap. A row whose cap was
     /// lowered under its use counts at its use, so a raise elsewhere can never be starved by that overhang.
     function _validate(bytes memory payload) internal view override {
+        _check(payload, reserve());
+    }
+
+    /// @dev At apply the reserve legs (SET_EXOTIC_CAP, RELEASE_RESERVE) read the lowest reserve since the proposal
+    /// (`reserveLow`), not the balance of this instant (wave-6 hub J0, P5).
+    function _validateAtApply(bytes memory payload) internal view override {
+        uint256 r = reserve();
+        uint256 low = reserveLow;
+        _check(payload, low < r ? low : r);
+    }
+
+    /// @dev A SET_EXOTIC_CAP or RELEASE_RESERVE that is the only one of the two pending starts the low-water mark; the
+    /// second keeps the mark the first started (lower or equal), so neither is ever judged on a higher figure.
+    function _proposed(uint8 kind) internal override {
+        if ((kind == SET_EXOTIC_CAP || kind == RELEASE_RESERVE) && pendingKinds & RESERVE_KINDS == 1 << kind) {
+            reserveLow = reserve();
+        }
+    }
+
+    function _check(bytes memory payload, uint256 reserve_) private view {
         uint8 kind = abi.decode(payload, (uint8));
         uint256 class = kind >> 4;
         (uint256 sum, uint256 exoticSum) = _capSums();
@@ -401,12 +431,12 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
             if (sum > cap || exoticCap > cap) revert BadConfig();
         } else if (kind == SET_EXOTIC_CAP) {
             (, uint128 cap) = abi.decode(payload, (uint8, uint128));
-            if (exoticSum > cap || cap > totalCap || cap > _exoticCeiling(reserve())) revert BadConfig();
+            if (exoticSum > cap || cap > totalCap || cap > _exoticCeiling(reserve_)) revert BadConfig();
         } else if (kind == SET_RESERVE_RULE) {
             abi.decode(payload, (uint8, uint128, uint32));
         } else if (kind == RELEASE_RESERVE) {
             (, uint256 amount) = abi.decode(payload, (uint8, uint256));
-            uint256 r = reserve();
+            uint256 r = reserve_;
             // P11: never while a loss or a mark stands. And never so far that the exotic cap in force loses its backing rule.
             if (totalBad != 0 || marks != 0 || amount > r || exoticCap > _exoticCeiling(r - amount)) revert BadConfig();
         } else if (kind == ADD_SPOKE) {
@@ -440,7 +470,9 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
                 uint256 was = s.cap > used ? s.cap : used;
                 if (sum - was + cap > totalCap || (s.exotic && exoticSum - was + cap > exoticCap)) revert BadConfig();
             } else if (class == 3) {
-                if (s.bad != 0 || s.mark != 0) revert BadConfig();
+                // Wave-6 hub J2: a loss the reserve paid (covered_s) is still owed (lossOf) and holds the freeze as bad_s
+                // does, until repayReserve, restore or RELEASE_COVERED clears it.
+                if (s.bad != 0 || s.covered != 0 || s.mark != 0) revert BadConfig();
             } else if (class == 4) {
                 (, uint16 bps) = abi.decode(payload, (uint8, uint16));
                 if (bps > MAX_RESERVE_SHARE) revert BadConfig();
@@ -474,6 +506,7 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
             (, uint256 amount) = abi.decode(payload, (uint8, uint256));
             emit ReserveReleased(amount);
             token.transfer(treasury, amount);
+            _fell();
         } else if (kind == ADD_SPOKE) {
             (, NewSpoke[] memory list) = abi.decode(payload, (uint8, NewSpoke[]));
             for (uint256 i; i < list.length; ++i) {
@@ -563,9 +596,14 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     /// reserve burns against, a stranger chose whether the core brake reads on or off. Covering an exotic row therefore
     /// first covers every non-exotic row's bad, and leaves alone what a non-exotic mark still claims; only the reserve
     /// beyond that reaches the exotic row. With this order `max(0, unbacked() - min(margin, exoticUnbacked()))` reads the
-    /// same before and after any reserve cover, and a non-exotic loss brakes whenever it alone would.
-    /// KNOWN: while a Safe mark stands above a row's bad, covering that bad spends reserve without lowering what the mark
-    /// claims (a mark falls only by LOWER_MARK, 48 h), so the braked amount rises by the reserve burned: never a loosening.
+    /// same before and after any reserve cover by a stranger.
+    /// KNOWN (a review before wave 7; inside the spoke trust model): an EXOTIC spoke that pays its own fresh mint into
+    /// the reserve and then reports it as its own loss turns a non-exotic row's bad into covered and leaves an exotic bad the
+    /// margin forgives, so the core brake reads up to min(exoticMargin, that spoke's room) less, for good. Our spokes never do
+    /// it (FramingR1HubBrake.t.sol pins it).
+    /// KNOWN: while a Safe mark stands on a row (above its bad or not), covering that bad spends reserve while the mark still
+    /// claims up to outstanding + bad (a mark falls only by LOWER_MARK, 48 h), so the braked amount can rise, by at most the
+    /// reserve burned: never a loosening.
     function _coverFromReserve(uint256 index, Spoke storage s) private returns (uint256 paid) {
         uint256 r = token.balanceOf(address(this));
         if (r == 0) return 0;
@@ -590,7 +628,16 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
         }
         paid = r > s.bad ? s.bad : r;
         if (paid != 0) _toCovered(index, s, paid);
-        if (burned + paid != 0) token.burn(address(this), burned + paid);
+        if (burned + paid != 0) {
+            token.burn(address(this), burned + paid);
+            _fell();
+        }
+    }
+
+    /// @dev The reserve fell: carry the low-water mark down with it (J0).
+    function _fell() private {
+        uint256 r = token.balanceOf(address(this));
+        if (r < reserveLow) reserveLow = r;
     }
 
     /// @dev Σ max(cap_s, used_s) over every row, and over the exotic rows.

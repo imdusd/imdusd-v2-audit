@@ -8,7 +8,7 @@ import {IERC4626} from "@openzeppelin/contracts/interfaces/IERC4626.sol";
 import {System} from "./System.sol";
 import {MockERC20, MockFeed, MockLiveAggregator} from "./Mocks.sol";
 import {StableModule} from "../../src/peg/StableModule.sol";
-import {IStableModule} from "../../src/peg/IStableModule.sol";
+import {IStableModule, IYieldAdapter} from "../../src/peg/IStableModule.sol";
 import {ERC4626Adapter} from "../../src/peg/ERC4626Adapter.sol";
 import {IMinterHub} from "../../src/hub/IMinterHub.sol";
 import {MinterHub} from "../../src/hub/MinterHub.sol";
@@ -232,25 +232,63 @@ abstract contract StableBase is System {
     }
 }
 
-/// @notice Views StableModule dropped to fit under EIP-170 after the fixes before wave 6 (mintedOf, owned, exitFeeNow), recomputed from
-/// its remaining views for the tests: `using StableViews for StableModule;` keeps `mod.mintedOf(s)` reading as before.
+/// @notice Views StableModule dropped to fit under EIP-170 after the wave-6 fixes (mintedOf, owned, exitFeeNow; then, after the
+/// wave-6 swarm audit's fixes, reserve, liquid and settleLoss), recomputed from its remaining views for the tests:
+/// `using StableViews for StableModule;` keeps `mod.mintedOf(s)`, `mod.reserve(s)`, `mod.liquid(s)` reading as before.
+/// `reserve` / `liquid` mirror `_snap` (idle; the vault at min(booked, assets()); liquid min(liquid(), vault); a frozen idle
+/// balance is not liquid); `settleLoss` pokes the first leg (poke settles the row with held imdUSD, then that leg's owned value).
 library StableViews {
+    function _snapV(StableModule m, address stable) private view returns (uint256 idle, uint256 vault, uint256 vl) {
+        StableModule.Leg memory l = m.leg(m.legIndex(stable) - 1);
+        idle = IERC20(stable).balanceOf(address(m));
+        if (l.booked != 0) {
+            try IYieldAdapter(l.adapter).assets() returns (uint256 v) {
+                vault = v < l.booked ? v : l.booked;
+                if (vault != 0) {
+                    try IYieldAdapter(l.adapter).liquid() returns (uint256 q) {
+                        vl = q < vault ? q : vault;
+                    } catch {}
+                }
+            } catch {}
+        }
+    }
+
+    function reserve(StableModule m, address stable) internal view returns (uint256) {
+        (uint256 idle, uint256 vault,) = _snapV(m, stable);
+        return idle + vault;
+    }
+
+    function liquid(StableModule m, address stable) internal view returns (uint256) {
+        (uint256 idle,, uint256 vl) = _snapV(m, stable);
+        bytes4 sel = m.leg(m.legIndex(stable) - 1).freezeSelector;
+        if (sel != bytes4(0)) {
+            (bool ok, bytes memory d) = stable.staticcall(abi.encodeWithSelector(sel, address(m)));
+            if (ok && d.length >= 32 && abi.decode(d, (uint256)) == 1) idle = 0;
+        }
+        return idle + vl;
+    }
+
+    function settleLoss(StableModule m) internal returns (uint256 owed) {
+        m.poke(m.leg(0).stable);
+        (owed,) = m.hub().lossOf(address(m));
+    }
+
     function mintedOf(StableModule m, address stable) internal view returns (uint256) {
         return m.leg(m.legIndex(stable) - 1).minted;
     }
 
     function owned(StableModule m, address stable) internal view returns (uint256) {
         StableModule.Leg memory l = m.leg(m.legIndex(stable) - 1);
-        uint256 backed = m.reserve(stable) * 10 ** l.exp;
+        uint256 backed = reserve(m, stable) * 10 ** l.exp;
         return backed > l.minted ? backed - l.minted : 0;
     }
 
     function exitFeeNow(StableModule m, address stable) internal view returns (uint256) {
         StableModule.Leg memory l = m.leg(m.legIndex(stable) - 1);
         uint256 scale = 10 ** l.exp;
-        uint256 liquidWad = m.liquid(stable) * scale;
+        uint256 liquidWad = liquid(m, stable) * scale;
         uint256 f1 = l.feeMax;
-        uint256 f0 = m.reserve(stable) * scale < l.minted ? f1 : l.feeMin;
+        uint256 f0 = reserve(m, stable) * scale < l.minted ? f1 : l.feeMin;
         uint256 t = l.target;
         return liquidWad >= t ? f0 : f1 - (f1 - f0) * liquidWad / t;
     }

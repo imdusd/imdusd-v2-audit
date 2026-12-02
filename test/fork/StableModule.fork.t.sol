@@ -173,7 +173,7 @@ contract StableModuleMainnetForkTest is StableForkBase {
         vm.prank(alice);
         mod.mint(Mainnet.USDC, 1_000e6, 0, alice);
         assertEq(mod.liquid(Mainnet.USDC), 0);
-        vm.expectRevert(StableModule.Empty.selector);
+        vm.expectRevert(abi.encodeWithSelector(StableModule.ExceedsLiquid.selector, uint256(0)));
         vm.prank(alice);
         mod.redeem(Mainnet.USDC, 1_000e18, 0, alice);
         mod.poke(Mainnet.USDC);

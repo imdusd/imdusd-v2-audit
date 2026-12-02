@@ -56,8 +56,11 @@ contract FixedLoansForkTest is Test {
         hub.propose(abi.encode(uint8(0x10), list));
         _pass(48 hours);
         hub.applyPending(0x10);
-        vm.prank(governor);
-        fl.affirm();
+        {
+            bytes32 h_ = fl.configHash();
+            vm.prank(governor);
+            fl.affirm(h_);
+        }
         address[3] memory who = [alice, bob, duster];
         for (uint256 i; i < 3; ++i) {
             deal(address(imd), who[i], 10_000e18);
@@ -125,7 +128,7 @@ contract FixedLoansForkTest is Test {
         // partial and full repayment, the spoke stamped in the same block; the borrower's unwrap waits one block, no more
         _pass(12);
         _stamp();
-        vm.prank(bob);
+        vm.prank(alice); // wave-6 swarm J1: a partial repayment is the borrower's
         g0 = gasleft();
         fl.repay(id, 100e18);
         emit log_named_uint("gas repay (part)", g0 - gasleft());
@@ -134,8 +137,11 @@ contract FixedLoansForkTest is Test {
         vm.expectRevert(FixedLoans.ExtendTooEarly.selector);
         fl.extend(id, MAX);
         _pass(fl.loan(id).expiry - fl.extendWindow() - vm.getBlockTimestamp());
-        vm.prank(governor);
-        fl.affirm();
+        {
+            bytes32 h_ = fl.configHash();
+            vm.prank(governor);
+            fl.affirm(h_);
+        }
         vm.prank(alice);
         g0 = gasleft();
         fl.extend(id, MAX);

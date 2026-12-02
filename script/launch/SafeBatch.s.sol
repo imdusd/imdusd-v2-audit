@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {FlGate} from "./FlGate.sol";
 import {console2} from "forge-std/console2.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ParametersBase} from "../../src/ParametersBase.sol";
 import {Parameters} from "../../src/Parameters.sol";
 import {MinterHub} from "../../src/hub/MinterHub.sol";
 import {StableModule} from "../../src/peg/StableModule.sol";
+import {IYieldAdapter} from "../../src/peg/IStableModule.sol";
 import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
 import {MorphoLender} from "../../src/morpho/MorphoLender.sol";
 import {StockOracle} from "../../src/stocks/StockOracle.sol";
@@ -62,7 +64,7 @@ interface IFeedRead {
 ///                                                                            the dead deposit and borrow (lender's own check)
 ///   h4()   E     hub ADD_SPOKE [Migrator], small                              refused until C1 and HL applied and
 ///                                                                            LAUNCH_WEEK_OF_BORROWING=yes
-///   fl()   E     FixedLoans lowerLendPrice + affirm (both instant), on the    refused until H2 applied, without LAUNCH_LEND_PRICE
+///   fl()   E     FixedLoans lowerLendPrice + affirm(configHash) (both instant), on the    refused until H2 applied, without LAUNCH_LEND_PRICE
 ///                day H2 applies and then every week (min(current,        (0.4 x the trailing 30-day low, 18 decimals), or with
 ///                0.4 x the 30-day low))                                         a lend price over the one in force
 abstract contract SafeBatch is LaunchBase {
@@ -231,15 +233,25 @@ abstract contract SafeBatch is LaunchBase {
         uint256 p = vm.envOr("LAUNCH_LEND_PRICE", uint256(0));
         require(p != 0 && p <= type(uint128).max, "FL: LAUNCH_LEND_PRICE=<0.4 x the trailing 30-day low of IMD, imdUSD per IMD, 18 decimals>");
         require(p <= f.lendPrice(), "FL: over the lend price in force (a raise is SET_LEND_PRICE, 48 h); pass min(current, 0.4 x low)");
+        // A review before wave 7: a SET_TERMS / SET_LIMITS that anyone applies in front would revert the whole file, the lower included.
+        require(FlGate.blocking(f.pendingKinds()) == 0, string.concat(
+            "FL: a SET_TERMS or SET_LIMITS is pending (anyone may apply it once matured, in front of this file, and revert it whole, ",
+            "the lower included). Apply it once matured (anyone) or cancel it (the Safe), then rebuild FL; a lower that cannot wait ",
+            "goes alone: lowerLendPrice(p) as its own Safe transaction"));
         Tx[] memory t = new Tx[](2);
         t[0] = Tx(address(f), abi.encodeCall(f.lowerLendPrice, (uint128(p))));
-        t[1] = Tx(address(f), abi.encodeCall(f.affirm, ()));
+        // A review before wave 7: the affirm binds the numbers in force after the lower (lend price, terms, limits as read now). FlGate
+        // refuses to build while a change that would move them is pending, so no apply in front can revert this
+        // file. Never batch `applyPending` with an affirm (anyone applies; a stranger's apply in front would revert the batch).
+        t[1] = Tx(address(f), abi.encodeCall(f.affirm, (keccak256(abi.encode(uint128(p), f.terms(), f.limits())))));
         uint256 at = vm.getBlockTimestamp();
         _exec(t);
         require(f.lendPrice() == p && f.affirmedAt() == at && f.issuedSinceAffirm() == 0 && f.pendingKinds() & 2 == 0, "simulated: FL");
         require(f.paused() || f.openRoom() != 0, "simulated: nothing could be borrowed after FL (bucket, surge or hub room)");
         _write(dir, "FL", at, "Fixed loans: lend price and affirm", string.concat(
-            "FixedLoans.lowerLendPrice(", vm.toString(p), " = imdUSD per IMD, 18 decimals; drops a pending raise) then affirm(). Instant. New loans stay open ",
+            "FixedLoans.lowerLendPrice(", vm.toString(p), " = imdUSD per IMD, 18 decimals; drops a pending raise) then affirm(configHash ",
+            vm.toString(keccak256(abi.encode(uint128(p), f.terms(), f.limits()))),
+            " = these numbers; reverts ConfigChanged if any applied change lands first: rebuild). Instant. New loans stay open ",
             vm.toString(uint256(f.limits().affirmEvery) / 1 days), " days; issuable now ", vm.toString(f.openRoom() / 1e18), " imdUSD."
         ), t);
     }
@@ -253,12 +265,27 @@ abstract contract SafeBatch is LaunchBase {
         require(liquidReserve() >= config().launch.seedMin, "gate: the stable module holds less than the seed minimum (seed it first)");
     }
 
-    /// @notice The module's liquid reserve over every leg, in imdUSD units (1e18): Σ liquid(stable) x 10^(18 - decimals).
+    /// @notice The module's liquid reserve over every leg, in imdUSD units (1e18): Σ liquid x 10^(18 - decimals), where liquid =
+    /// the idle balance (none while the issuer's freeze flag reads 1) + what the vault releases, capped at min(booked, assets())
+    /// (the module's own `_snap`; its `liquid(stable)` view was removed for size in the wave-6 fixes).
     function liquidReserve() public view returns (uint256 sum) {
         StableModule m = _module();
         for (uint256 i; i < m.legCount(); ++i) {
             StableModule.Leg memory l = m.leg(i);
-            sum += m.liquid(l.stable) * 10 ** l.exp;
+            if (m.legIndex(l.stable) != i + 1) continue; // a leg replaced by a relisting
+            uint256 idle = IERC20(l.stable).balanceOf(address(m));
+            if (l.freezeSelector != bytes4(0)) {
+                (bool ok, bytes memory d) = l.stable.staticcall(abi.encodeWithSelector(l.freezeSelector, address(m)));
+                if (ok && d.length >= 32 && abi.decode(d, (uint256)) == 1) idle = 0;
+            }
+            uint256 vl;
+            if (l.booked != 0) {
+                uint256 v = IYieldAdapter(l.adapter).assets();
+                if (v > l.booked) v = l.booked;
+                vl = IYieldAdapter(l.adapter).liquid();
+                if (vl > v) vl = v;
+            }
+            sum += (idle + vl) * 10 ** l.exp;
         }
     }
 

@@ -416,6 +416,28 @@ library BetaConfig {
     }
 }
 
+/// @notice THE LAUNCH PEG RULE (no money for a stable-module seed): borrowed imdUSD (every core type's
+/// debt + bad debt and every EXOTIC hub row's use: house, fixed loans, Morpho lender, Migrator; all chains) stays within RATIO_BPS /
+/// 10,000 x the stable module's stables + BOOTSTRAP (peg-stress replay: with seed 0 the price never fell below ~$0.99; a 30% bank
+/// run holds when module stables are >= 30% of supply). NO CONTRACT ENFORCES IT: the launch's borrowed caps total BOOTSTRAP over the
+/// three chains (`borrowedCaps`, pinned by test/unit/LaunchConfigs.t.sol), the Safe raises a borrowed cap only within the rule
+/// (the operator runbook (not public), 48 h timelock) and the keeper warns past it.
+library LaunchPegRule {
+    uint256 internal constant RATIO_BPS = 23_000; // 2.3 (decided)
+    uint256 internal constant BOOTSTRAP = 50_000e18; // decided
+
+    /// @notice The most borrowed imdUSD the rule allows with `moduleStables` in the stable modules (all chains).
+    function maxBorrowed(uint256 moduleStables) internal pure returns (uint256) {
+        return moduleStables * RATIO_BPS / 10_000 + BOOTSTRAP;
+    }
+
+    /// @notice What a launch config lets be borrowed: its first core lines (file C1) + its exotic hub rows (H2, H3, H4).
+    function borrowedCaps(DeployTypes.Config memory c) internal pure returns (uint256 sum) {
+        for (uint256 i; i < c.launch.lines.length; ++i) sum += c.launch.lines[i];
+        sum += uint256(c.launch.houseCap) + c.launch.fixedCap + c.launch.migratorCap + c.launch.lenderCap;
+    }
+}
+
 /// @notice ETHEREUM LAUNCH CONFIG (BetaConfig and MainnetConfig collapse into this for the launch; the two older
 /// libraries stay for the one-run fork suites). The full mainnet config with: every core line 0 at genesis (file C1
 /// raises them once the stable module is seeded), fixed loans (stage 6), the ImdBridge deployed (stage 7: not a minter, no path), the blue
@@ -437,22 +459,24 @@ library EthConfig {
         c.chain.exoticMargin = 15_000e18; // PLACEHOLDER(eth: exotic margin 15k = 10% of the 150k exotic cap, Parameters genesis)
         c.launch.lines = new uint128[](c.ilks.length);
         for (uint256 i; i < c.ilks.length; ++i) {
-            c.launch.lines[i] = beta.ilks[i].risk.line; // C1's first lines: the beta's. PLACEHOLDER(eth: core first lines in file C1, the beta's)
+            c.launch.lines[i] = _launchLine(c.ilks[i].ilk); // C1's first lines: the launch split (below)
             c.ilks[i].risk.redeemDivisor = beta.ilks[i].risk.redeemDivisor;
             c.ilks[i].risk.line = 0; // nothing borrowable at genesis
         }
         // PLACEHOLDERS: 30k seed minimum (a replay of one v1-size depeg; 25k -> 30k so the
         // bridge's within-delay sum into Ethereum, 2 x 15,000, stays under it); hub rows inside the hub's numbers
         // (total 300k, exotic 150k): module = Σ its leg caps (150k, not exotic), house 50k, Migrator 25k (small, O4).
-        c.launch.seedMin = 30_000e18; // PLACEHOLDER(eth: stable module seed minimum 30k, files C1/H2)
+        c.launch.seedMin = 0; // seed 0: everything opens at launch. PLACEHOLDER(eth: stable module seed minimum, files C1/H2)
         c.launch.moduleCap = 150_000e18; // PLACEHOLDER(eth: module hub row 150k, file H1)
-        (c.launch.houseCap, c.launch.houseReserveBps) = (50_000e18, 2_000); // PLACEHOLDER(eth: house hub row 50k / reserve 20%, file H2)
-        c.launch.migratorCap = 25_000e18; // PLACEHOLDER(eth: Migrator hub row 25k, file H4)
-        // Fixed loans (the starting set; SETTINGS FOR GOVERNANCE): cap 10,000, half the fee to the hub's reserve;
+        // THE LAUNCH PEG RULE: the borrowed caps of all three chains total LaunchPegRule.BOOTSTRAP (50,000): Ethereum 36,000 =
+        // core lines 26,000 + house 5,000 + fixed loans 3,000 + Migrator 2,000; 4663 9,000; Base 5,000. The split is a PLACEHOLDER.
+        (c.launch.houseCap, c.launch.houseReserveBps) = (5_000e18, 2_000); // PLACEHOLDER(eth: house hub row 5k, the launch split / reserve 20%, file H2)
+        c.launch.migratorCap = 2_000e18; // PLACEHOLDER(eth: Migrator hub row 2k, the launch split, file H4)
+        // Fixed loans (the starting set; SETTINGS FOR GOVERNANCE): cap 3,000 (the launch split; was 10,000), half the fee to the hub's reserve;
         // $0.70 per IMD (0.4 x the 30-day low of 2026-11-21: the Safe lowers it to the day's figure in file FL before it
         // affirms, so a stale number here only means "lower"); 14 days, 24 h grace, 1.0% up front, 3 extensions; sale from
         // 8x halving every 6 h to 0.5x, 72 h; 1,000 a day, 3,000 per affirm, 50 the least, affirm every 7 days.
-        (c.launch.fixedCap, c.launch.fixedReserveBps) = (10_000e18, 5_000); // PLACEHOLDER(eth: fixed loans hub row 10k / reserve 50%, file H2)
+        (c.launch.fixedCap, c.launch.fixedReserveBps) = (3_000e18, 5_000); // PLACEHOLDER(eth: fixed loans hub row 3k, the launch split / reserve 50%, file H2)
         // PLACEHOLDER(eth: fixed loans starting numbers below: lend price in the constructor, terms, limits)
         c.fixedLoans = DeployTypes.FixedSpec({
             collateral: SIMD,
@@ -469,6 +493,17 @@ library EthConfig {
             }),
             limits: FixedLoans.Limits({dailyLimit: 1_000e18, surgeLimit: 3_000e18, minDebt: 50e18, affirmEvery: 7 days})
         });
+    }
+
+    /// @dev C1's first core lines on Ethereum (the launch split: 26,000 of the 50,000 bootstrap; was the beta's 175,000).
+    function _launchLine(bytes32 ilk) private pure returns (uint128) {
+        if (ilk == "ETH") return 8_000e18; // PLACEHOLDER(eth: ETH first line 8k, the launch split, file C1)
+        if (ilk == "WSTETH") return 8_000e18; // PLACEHOLDER(eth: WSTETH first line 8k, the launch split, file C1)
+        if (ilk == "CBBTC") return 3_000e18; // PLACEHOLDER(eth: CBBTC first line 3k, the launch split, file C1)
+        if (ilk == "WBTC") return 3_000e18; // PLACEHOLDER(eth: WBTC first line 3k, the launch split, file C1)
+        if (ilk == "S-USDS") return 2_000e18; // PLACEHOLDER(eth: S-USDS first line 2k, the launch split, file C1)
+        if (ilk == "S-USDC-STEAKHOUSE") return 2_000e18; // PLACEHOLDER(eth: S-USDC-STEAKHOUSE first line 2k, the launch split, file C1)
+        revert("EthConfig: no first line for a type");
     }
 }
 
@@ -609,19 +644,28 @@ library RobinhoodConfig {
 
     /// @notice THE 4663 LAUNCH CONFIG: `get()` with every core line 0 at genesis (file C1 raises them after the
     /// USDG seed), the hub numbers sized for the module row + the Morpho lender row, and the launch files' numbers.
-    /// PLACEHOLDERS throughout: hub total 100k (module 50k + lender 30k), exotic 30k (= the stock caps' top of range).
+    /// PLACEHOLDERS throughout: hub total 100k (module 50k + lender row, 5k at launch: the launch split), exotic 30k (= the stock
+    /// caps' top of range).
     function launch() internal pure returns (DeployTypes.Config memory c) {
         c = get();
         c.hub = DeployTypes.Hub({totalCap: 100_000e18, exoticCap: 30_000e18, exoticFloor: 30_000e18, reserveMultiple: 3}); // PLACEHOLDER(robinhood: hub totalCap 100k / exoticCap 30k / exoticFloor 30k, constructor)
         c.chain.exoticMargin = 3_000e18; // PLACEHOLDER(robinhood: exotic margin 3k = 10% of the 30k exotic cap, Parameters genesis)
-        c.launch.lines = new uint128[](c.ilks.length); // PLACEHOLDER(robinhood: core first lines in file C1, the lines of get)
+        // THE LAUNCH PEG RULE: 4663's share of the 50,000 borrowed bootstrap is 9,000 = lines 4,000 + lender row 5,000.
+        c.launch.lines = new uint128[](c.ilks.length);
         for (uint256 i; i < c.ilks.length; ++i) {
-            c.launch.lines[i] = c.ilks[i].risk.line;
+            c.launch.lines[i] = _launchLine(c.ilks[i].ilk);
             c.ilks[i].risk.line = 0;
         }
-        c.launch.seedMin = 25_000e18; // 4663 not modelled by the depeg replay. PLACEHOLDER(robinhood: seed minimum 25k)
+        c.launch.seedMin = 0; // seed 0. PLACEHOLDER(robinhood: seed minimum)
         c.launch.moduleCap = 50_000e18; // PLACEHOLDER(robinhood: module hub row 50k, file H1)
-        (c.launch.lenderCap, c.launch.lenderReserveBps) = (30_000e18, 2_000); // 2,000 (the lender applies 50% itself). PLACEHOLDER(robinhood: lender hub row 30k, file H3)
+        (c.launch.lenderCap, c.launch.lenderReserveBps) = (5_000e18, 2_000); // 2,000 (the lender applies 50% itself). PLACEHOLDER(robinhood: lender hub row 5k, the launch split, was 30k, file H3)
+    }
+
+    /// @dev C1's first core lines on 4663 (the launch split; were get()'s 20,000 each).
+    function _launchLine(bytes32 ilk) private pure returns (uint128) {
+        if (ilk == "ETH") return 2_000e18; // PLACEHOLDER(robinhood: ETH first line 2k, the launch split, file C1)
+        if (ilk == "S-USDG") return 2_000e18; // PLACEHOLDER(robinhood: S-USDG first line 2k, the launch split, file C1)
+        revert("RobinhoodConfig: no first line for a type");
     }
 
     function _cl(address agg, uint8 dec) private pure returns (DeployTypes.FeedNode memory n) {
@@ -769,21 +813,30 @@ library BaseConfig {
     /// @notice THE BASE LAUNCH CONFIG: `get()` with every core line 0 at genesis and the launch files' numbers.
     function launch() internal pure returns (DeployTypes.Config memory c) {
         c = get();
+        // THE LAUNCH PEG RULE: Base's share of the 50,000 borrowed bootstrap is 5,000, all core lines (no exotic row on day 1).
         c.launch.lines = new uint128[](c.ilks.length);
         for (uint256 i; i < c.ilks.length; ++i) {
-            c.launch.lines[i] = c.ilks[i].risk.line;
+            c.launch.lines[i] = _launchLine(c.ilks[i].ilk);
             c.ilks[i].risk.line = 0;
         }
-        c.launch.seedMin = 25_000e18; // PLACEHOLDER(base: seed minimum 25k)
+        c.launch.seedMin = 0; // seed 0. PLACEHOLDER(base: seed minimum)
         c.launch.moduleCap = 50_000e18; // PLACEHOLDER(base: module hub row 50k, file H1)
         // lenderCap stays 0: the blue-chip lender gets no hub row on day 1 (file H3 is refused).
+    }
+
+    /// @dev C1's first core lines on Base (the launch split; were get()'s 20,000 / 10,000 / 10,000).
+    function _launchLine(bytes32 ilk) private pure returns (uint128) {
+        if (ilk == "ETH") return 2_000e18; // PLACEHOLDER(base: ETH first line 2k, the launch split, file C1)
+        if (ilk == "WSTETH") return 1_500e18; // PLACEHOLDER(base: WSTETH first line 1.5k, the launch split, file C1)
+        if (ilk == "CBBTC") return 1_500e18; // PLACEHOLDER(base: CBBTC first line 1.5k, the launch split, file C1)
+        revert("BaseConfig: no first line for a type");
     }
 
     function _risk(DeployTypes.Config memory m, bytes32 ilk, uint128 line) private pure returns (ParametersBase.Risk memory r) {
         for (uint256 i; i < m.ilks.length; ++i) {
             if (m.ilks[i].ilk == ilk) {
                 r = m.ilks[i].risk;
-                r.line = line; // PLACEHOLDER(base: core first lines in file C1)
+                r.line = line; // PLACEHOLDER(base: the type lines of get, set 0 by launch; file C1 takes BaseConfig._launchLine)
                 return r;
             }
         }
@@ -810,9 +863,12 @@ library StocksConfig {
     uint256 internal constant MAX_ANSWER = 1e13;
     /// @dev OPEN: the lender's allocator at deploy. 0 = the Safe alone supplies (SET_ALLOCATOR later, 48 h).
     address internal constant ALLOCATOR = address(0); // PLACEHOLDER(robinhood: lender allocator at deploy, 0 = the Safe)
-    /// @dev OPEN: the StockLiquidator's operator is IMMUTABLE. PLACEHOLDER = the 4663 Safe until the stocks keeper's
-    /// key exists; deploying with the Safe means only the Safe can run our liquidations from the float.
-    address internal constant OPERATOR = RobinhoodConfig.GOVERNANCE_SAFE; // PLACEHOLDER(robinhood: StockLiquidator operator, IMMUTABLE)
+    /// @dev The StockLiquidator's operator is IMMUTABLE (the operator rule): the stocks keeper's LIQUIDATION KEY (the key the
+    /// keeper sends `StockLiquidator.liquidate` from), not the Safe, so our backstop never waits on a 2-of-3 signing. It gates
+    /// only the protocol's float: Morpho Blue's own `liquidate` stays permissionless on every stock market, and
+    /// `lender.settle` is anyone's. Until the key exists this is an address nobody holds (no liquidation from the float
+    /// could run), and the marker makes launch.sh refuse a real-chain launch.
+    address internal constant OPERATOR = address(uint160(uint256(keccak256("imdusd.placeholder.robinhood.stocks-keeper-liquidation-key")))); // PLACEHOLDER(robinhood: StockLiquidator operator = the stocks keeper's liquidation key, IMMUTABLE)
     /// @dev The seeder's dead supply and dead borrow per market (the collateral, 10 imdUSD of stock).
     uint256 internal constant DEAD_SUPPLY = 1e18;
     uint256 internal constant DEAD_BORROW = 1e18;
@@ -825,22 +881,32 @@ library StocksConfig {
         uint256 hold;
         uint256 bound;
         uint256 up;
-        uint256 down;
+        uint256 down; // > the fall the LLTV absorbs, 1 - LLTV x LIF (StocksConfigRules.t.sol)
+        uint256 soft; // <= down: below it a drop prices only once held (the held median); == down: no held region
         uint256 lltv; // OPEN: the researched candidate
         uint128 cap; // OPEN: placeholder
     }
 
     function tickers() internal pure returns (Ticker[] memory t) {
         // PLACEHOLDER(robinhood: per-ticker LLTV and cap below, files ML; a market's LLTV is immutable)
+        // PLACEHOLDER(robinhood: per-ticker DOWN band, immutable in each StockOracle; wider than 1 - LLTV x LIF)
+        // PLACEHOLDER(robinhood: per-ticker SOFT line, immutable in each StockOracle; the old DOWN where DOWN widened)
+        // SOFT per market: the old line where DOWN was widened (CRCL, MSTR 35% under DOWN 60%; SGOV 3% under
+        // 12%): a drop past it prices only once it is held at most of 5 instants 75 s apart over HOLD_DROP (the held median: the
+        // median of the held answers), so one glitch round cannot liquidate. Where DOWN
+        // did not move, SOFT = DOWN (no held region; behaviour as before).
+        // DOWN per market: a real crash the LLTV can absorb must still price, so Morpho can liquidate
+        // it cleanly: 1 - LLTV x LIF (Morpho's incentive, min(1.15, 1 / (1 - 0.3 (1 - LLTV)))) lies strictly inside DOWN.
+        // 77%: 17.3% < 20%; 62.5%: 29.6% < 35%; 38.5% (CRCL, MSTR): 55.7% < 60% (was 35%); 86% (SGOV): 10.2% < 12% (was 3%).
         t = new Ticker[](9);
-        t[0] = Ticker("SPY", RobinhoodConfig.SPY, RobinhoodConfig.CL_SPY, true, 3600, 800, 1000, 2000, 0.77e18, 5_000e18);
-        t[1] = Ticker("AAPL", RobinhoodConfig.AAPL, RobinhoodConfig.CL_AAPL, true, 3600, 1000, 2000, 3500, 0.625e18, 3_000e18);
-        t[2] = Ticker("NVDA", RobinhoodConfig.NVDA, RobinhoodConfig.CL_NVDA, true, 3600, 1000, 2000, 3500, 0.625e18, 5_000e18);
-        t[3] = Ticker("TSLA", RobinhoodConfig.TSLA, RobinhoodConfig.CL_TSLA, true, 3600, 1000, 2000, 3500, 0.625e18, 3_000e18);
-        t[4] = Ticker("USO", RobinhoodConfig.USO, RobinhoodConfig.CL_USO, true, 7200, 1000, 2000, 3500, 0.625e18, 2_000e18);
-        t[5] = Ticker("SPCX", RobinhoodConfig.SPCX, RobinhoodConfig.CL_SPCX, true, 7200, 1000, 2000, 3500, 0.625e18, 2_000e18);
-        t[6] = Ticker("CRCL", RobinhoodConfig.CRCL, RobinhoodConfig.CL_CRCL, false, 0, 1000, 2000, 3500, 0.385e18, 1_500e18);
-        t[7] = Ticker("MSTR", RobinhoodConfig.MSTR, RobinhoodConfig.CL_MSTR, false, 0, 1000, 2000, 3500, 0.385e18, 1_500e18);
-        t[8] = Ticker("SGOV", RobinhoodConfig.SGOV, RobinhoodConfig.CL_SGOV, false, 0, 300, 100, 300, 0.86e18, 7_000e18);
+        t[0] = Ticker("SPY", RobinhoodConfig.SPY, RobinhoodConfig.CL_SPY, true, 3600, 800, 1000, 2000, 2000, 0.77e18, 5_000e18);
+        t[1] = Ticker("AAPL", RobinhoodConfig.AAPL, RobinhoodConfig.CL_AAPL, true, 3600, 1000, 2000, 3500, 3500, 0.625e18, 3_000e18);
+        t[2] = Ticker("NVDA", RobinhoodConfig.NVDA, RobinhoodConfig.CL_NVDA, true, 3600, 1000, 2000, 3500, 3500, 0.625e18, 5_000e18);
+        t[3] = Ticker("TSLA", RobinhoodConfig.TSLA, RobinhoodConfig.CL_TSLA, true, 3600, 1000, 2000, 3500, 3500, 0.625e18, 3_000e18);
+        t[4] = Ticker("USO", RobinhoodConfig.USO, RobinhoodConfig.CL_USO, true, 7200, 1000, 2000, 3500, 3500, 0.625e18, 2_000e18);
+        t[5] = Ticker("SPCX", RobinhoodConfig.SPCX, RobinhoodConfig.CL_SPCX, true, 7200, 1000, 2000, 3500, 3500, 0.625e18, 2_000e18);
+        t[6] = Ticker("CRCL", RobinhoodConfig.CRCL, RobinhoodConfig.CL_CRCL, false, 0, 1000, 2000, 6000, 3500, 0.385e18, 1_500e18);
+        t[7] = Ticker("MSTR", RobinhoodConfig.MSTR, RobinhoodConfig.CL_MSTR, false, 0, 1000, 2000, 6000, 3500, 0.385e18, 1_500e18);
+        t[8] = Ticker("SGOV", RobinhoodConfig.SGOV, RobinhoodConfig.CL_SGOV, false, 0, 300, 100, 1200, 300, 0.86e18, 7_000e18);
     }
 }

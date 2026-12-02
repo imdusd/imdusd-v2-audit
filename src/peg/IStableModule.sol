@@ -44,8 +44,13 @@ interface IStableModule {
     /// @notice Pay `amountIn` of `stable`, receive imdUSD at min($1, the feed) less the mint fee. Needs the leg open.
     function mint(address stable, uint256 amountIn, uint256 minOut, address to) external returns (uint256 out);
     /// @notice Pay `amountIn` imdUSD, receive `stable` 1:1 less the exit fee. Never paused; needs liquid reserve only.
+    /// RETURNS 0 WITH NOTHING MOVED (no imdUSD taken, no stable sent) when the leg's vault refused the pull this exit needed
+    /// and idle alone cannot serve it as asked (size or `minOut`): the refusal's halt of the leg's minting stands (wave-6
+    /// stable J0). Integrators must read `out == 0` as "nothing happened", not as a fill. A pull that fails while the call
+    /// had less than the module's PULL_GAS (5,000,000) left reverts `PullGas` instead (a review before wave 7): resend with more gas.
     function redeem(address stable, uint256 amountIn, uint256 minOut, address to) external returns (uint256 out);
-    /// @notice Re-read the leg's feed and freeze flag (closes minting, or runs the reopen clock) and report a shortfall.
+    /// @notice Re-read the leg's feed and freeze flag (closes minting, or runs the reopen clock), report a shortfall, and pay
+    /// the module's hub row loss with held imdUSD and this leg's owned value (what `settleLoss()` did; removed for size).
     function poke(address stable) external;
     /// @notice Move idle <-> vault toward the buffer rule. Returns the new amount in the vault.
     function rebalance(address stable) external returns (uint256 inVault);
@@ -54,10 +59,9 @@ interface IStableModule {
 
     function quoteMint(address stable, uint256 amountIn) external view returns (uint256 out, uint256 fee);
     function quoteRedeem(address stable, uint256 amountIn) external view returns (uint256 out, uint256 fee);
-    /// @notice Stable units an exit can be paid from now: idle plus what the vault releases.
-    function liquid(address stable) external view returns (uint256);
-    /// @notice Stable units the leg holds: idle plus the vault at its recognised value (never above what it redeems for).
-    function reserve(address stable) external view returns (uint256);
+    // `liquid(stable)` and `reserve(stable)` were removed for size (wave-6 fixes): read them off chain as `_snap` does:
+    // idle = stable.balanceOf(module); vault = min(leg.booked, adapter.assets()); vaultLiquid = min(adapter.liquid(), vault);
+    // reserve = idle + vault; liquid = (frozen ? 0 : idle) + vaultLiquid (test/utils/StableKit.sol StableViews).
     /// @notice The most imdUSD `redeem` takes for this stable now (the cost of the whole liquid reserve).
     function maxRedeem(address stable) external view returns (uint256);
     /// @notice The most imdUSD `mint` gives for this stable now (0 while the leg is closed).

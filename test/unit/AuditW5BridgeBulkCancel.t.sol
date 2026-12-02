@@ -31,7 +31,7 @@ contract AuditW5BridgeBulkCancelTest is W4Bridge {
         rh.tighten(HOME, 0, D, B, 0); // cap 0: every message queues
     }
 
-    function _cut() internal view returns (uint40 cut, uint16 version) {
+    function _cut() internal view returns (uint40 cut, uint32 version) {
         (,,,,, cut, version) = rh.breakers(HOME);
     }
 
@@ -43,7 +43,7 @@ contract AuditW5BridgeBulkCancelTest is W4Bridge {
 
     /// @dev The timelocked restore: SET_DELAY with the same settings and cutoff `cutoff` (0 = none), naming the version.
     function _restore(uint256 cutoff) internal view returns (bytes memory) {
-        (, uint16 version) = _cut();
+        (, uint32 version) = _cut();
         return abi.encode(uint8(15), HOME, uint256(0), D, B, cutoff, uint256(version));
     }
 

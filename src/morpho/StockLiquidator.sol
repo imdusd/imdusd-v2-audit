@@ -14,6 +14,14 @@ interface ICheckpoint {
 /// `liquidate`, paid from an imdUSD FLOAT this contract holds (never a hub or module mint), with the oracle's close
 /// `checkpoint` bundled first and the lender's `settle` after, so a loss our liquidation realises is reported in the same
 /// transaction (hub obligation (c)). Seized collateral stays here until the operator takes it to sell.
+/// LIQUIDATIONS STAY OPEN TO ANYONE (the operator rule): Morpho Blue's own `liquidate` is permissionless on our stock
+/// markets and the lender's `settle` is anyone's. Only THIS backstop, which spends the protocol's imdUSD float, is gated, and
+/// its immutable `operator` is the stocks keeper's liquidation key (StocksConfig.OPERATOR), not the Safe.
+/// MAXIMUM PRICE (a review before wave 7, the held median): with `seizedAssets` exact, Morpho pulls `repaid = seized x price / LIF` through
+/// this contract's EXACT allowance of `maxRepaid`, so `maxRepaid / seizedAssets` is the operator's maximum price: a price that
+/// rose above it before inclusion reverts the liquidation and spends nothing. The keeper passes at most the seized stock's value
+/// at the feed's latest answer, and skips while the oracle's price is over that answer x LIF (a held price lagging a fall), so
+/// the float never pays above market. No further on-chain guard: the bound is already the allowance.
 /// @dev Neither the checkpoint nor the settle can block a liquidation: both are tried. Outputs: the operator (float and
 /// seized stock, to refill and sell) and the Treasury (the Safe's `recover`). Allowance to Morpho is exact and reset.
 contract StockLiquidator {
@@ -42,7 +50,8 @@ contract StockLiquidator {
     }
 
     /// @notice Liquidate `borrower` in market `p` (Morpho's `seizedAssets` / `repaidShares`: exactly one non-zero), paying
-    /// at most `maxRepaid` imdUSD from the float. `checkpointRound` != 0: store the oracle's close first (tried).
+    /// at most `maxRepaid` imdUSD from the float. `checkpointRound` != 0: store the oracle's median close first (tried; the
+    /// round held at the close's first sample instant, close - 30 min, as `StockOracle.checkpoint` takes it).
     function liquidate(
         MarketParams calldata p,
         address borrower,

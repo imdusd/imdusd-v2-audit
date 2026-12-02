@@ -18,7 +18,8 @@ abstract contract TransientReentrancyGuard {
         _nonReentrantAfter();
     }
 
-    function _nonReentrantBefore() private {
+    /// @dev Internal (wave-6 stable J4): StableModule takes the lock around an external call made by a permissionless apply.
+    function _nonReentrantBefore() internal {
         bool entered;
         assembly ("memory-safe") {
             entered := tload(ENTERED_SLOT)
@@ -36,7 +37,7 @@ abstract contract TransientReentrancyGuard {
         }
     }
 
-    function _nonReentrantAfter() private {
+    function _nonReentrantAfter() internal {
         assembly ("memory-safe") {
             tstore(ENTERED_SLOT, 0)
         }

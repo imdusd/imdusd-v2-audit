@@ -762,7 +762,7 @@ contract BridgeAttackHandler is Test {
             if (voidedAll.length == 0) return;
             p = abi.encode(uint8(11), voidedAll[voidedAll.length - 1]);
         } else if (what == 9 || what == 10) {
-            (, uint16 trips,,,,,) = rh.breakers(HOME);
+            (, uint32 trips,,,,,) = rh.breakers(HOME);
             if (what == 10 && trips < 2) return;
             // audit wave 5: a reset only on a paused path: the Safe pauses, then resets and reopens in one BATCH; a review of
             // the wave-5 fixes: pause only for a reset that is proposable (the current trip), so a refused one leaves the path as it was
@@ -773,7 +773,7 @@ contract BridgeAttackHandler is Test {
             }
             p = _two(abi.encode(uint8(14), HOME, uint256(what == 9 ? trips : trips - 1)), abi.encode(uint8(5), HOME));
         } else if (what == 11) {
-            (,,,, uint32 d,, uint16 v) = rh.breakers(HOME);
+            (,,,, uint32 d,, uint32 v) = rh.breakers(HOME);
             (,,, uint64 bSD,,,) = rh.breakers(HOME);
             p = abi.encode(uint8(15), HOME, LzPaths.INSTANT_CAP, uint256(d), uint256(bSD) * 1e12, uint40(0), uint256(v));
         } else if (what == 12) {
@@ -1069,7 +1069,7 @@ contract BridgeAttackInvariantsTest is W4Bridge {
         handler.passTime(1 days);
         handler.forge(2, 40_000e18, 0); // packet 2: queued (claim 2), 120,000 > QUEUE_BREAKER: tripped
         handler.deliver(2);
-        (, uint16 trips, bool tripped,,,,) = rh.breakers(HOME);
+        (, uint32 trips, bool tripped,,,,) = rh.breakers(HOME);
         assertTrue(tripped);
         assertEq(trips, 1);
         handler.passTime(LzPaths.CLAIM_DELAY);
@@ -1136,6 +1136,7 @@ contract BridgeAttackInvariantsTest is W4Bridge {
         handler.govern(4); // UNPAUSE (still inbound 0)
         handler.passTime(1 days);
         handler.govern(14); // window change with limit 50,000: inbound reopened
+        handler.passTime(1 days); // wave-6 swarm J0: a reopened inbound limit restarts FULL and refills at its rate
         handler.deliver(3);
         assertGt(handler.unblocks(), 3);
         assertGt(handler.unblockedRuns(), 3);

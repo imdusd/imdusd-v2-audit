@@ -103,9 +103,12 @@ contract Treasury is Governed {
     }
 
     /// @notice Name the fee-notes contract. Once; the wirer's only other power here.
+    /// Wave-6 house J1: refused once the Ledger is wired. The house has no fee notes, and an open slot would leave the deploying
+    /// EOA an untimelocked `payNote` drain of this balance for the Treasury's whole life; the house plan wires the Ledger at
+    /// genesis, which closes it for good.
     function wireNotes(address notes_) external {
         if (msg.sender != wirer) revert Unauthorized();
-        if (notes != address(0)) revert AlreadyWired();
+        if (notes != address(0) || address(ledger) != address(0)) revert AlreadyWired();
         if (notes_.code.length == 0) revert Unauthorized();
         notes = notes_;
     }

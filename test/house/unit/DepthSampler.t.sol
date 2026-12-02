@@ -182,14 +182,21 @@ abstract contract DepthSamplerTest is Test {
     }
 
     function test_constructorChecks() public {
-        vm.expectRevert(DepthSampler.InvalidConfig.selector);
-        new DepthSampler(pm, key, IFeed(address(0)), IFeed(address(0)), 0, 100, 10, true);
-        vm.expectRevert(DepthSampler.InvalidConfig.selector);
-        new DepthSampler(pm, key, IFeed(address(0)), IFeed(address(0)), 10_000, 100, 10, true);
+        // try/catch, not vm.expectRevert + `new`: under dynamic test linking (Solar, forge 1.9's default) a reverting `new`
+        // ended the test there as a pass, so the later cases never ran (a review before wave 7).
+        _refused(key, 0); // share 0
+        _refused(key, 10_000); // share 100%
         PoolKey memory k2 = key;
         k2.tickSpacing = 60; // a pool that does not exist
-        vm.expectRevert(DepthSampler.InvalidConfig.selector);
-        new DepthSampler(pm, k2, IFeed(address(0)), IFeed(address(0)), 100, 100, 10, true);
+        _refused(k2, 100);
+    }
+
+    function _refused(PoolKey memory k, uint256 share) internal {
+        try new DepthSampler(pm, k, IFeed(address(0)), IFeed(address(0)), share, 100, 10, true) returns (DepthSampler) {
+            revert("constructed");
+        } catch (bytes memory e) {
+            assertEq(bytes4(e), DepthSampler.InvalidConfig.selector);
+        }
     }
 
     // ---------------------------------------------------------------- buckets, window, rise cap

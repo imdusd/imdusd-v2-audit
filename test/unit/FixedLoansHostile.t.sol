@@ -34,8 +34,11 @@ contract FixedLoansHostileTest is Test {
         coll.approve(address(fl), MAX);
         usd.approve(address(fl), MAX);
         vm.warp(block.timestamp + 1 days);
-        vm.prank(governor);
-        fl.affirm();
+        {
+            bytes32 h_ = fl.configHash();
+            vm.prank(governor);
+            fl.affirm(h_);
+        }
     }
 
     function _outer(uint256 k) internal {
@@ -56,18 +59,24 @@ contract FixedLoansHostileTest is Test {
         fl.open(100e24, 0); // 2
         fl.open(100e24, 0); // 3
         vm.startPrank(governor);
-        fl.affirm();
+        fl.affirm(fl.configHash());
         vm.stopPrank();
         vm.warp(vm.getBlockTimestamp() + 11 days);
-        vm.prank(governor);
-        fl.affirm();
+        {
+            bytes32 h_ = fl.configHash();
+            vm.prank(governor);
+            fl.affirm(h_);
+        }
         fl.extend(1, MAX);
         vm.warp(vm.getBlockTimestamp() + 4 days + 1);
         fl.forfeit(3);
         vm.warp(vm.getBlockTimestamp() + 72 hours);
         fl.forfeit(2);
-        vm.prank(governor);
-        fl.affirm();
+        {
+            bytes32 h_ = fl.configHash();
+            vm.prank(governor);
+            fl.affirm(h_);
+        }
         bytes[8] memory inner = [
             abi.encodeCall(fl.open, (1e24, 0)),
             abi.encodeCall(fl.repay, (1, MAX)),
@@ -90,8 +99,11 @@ contract FixedLoansHostileTest is Test {
         for (uint256 i; i < 8; ++i) {
             fl.open(100e24, 0); // 4
             vm.warp(fl.loan(4).expiry - fl.extendWindow());
-            vm.prank(governor);
-            fl.affirm();
+            {
+                bytes32 h_ = fl.configHash();
+                vm.prank(governor);
+                fl.affirm(h_);
+            }
             usd.arm(address(fl), inner[i]);
             fl.extend(4, MAX);
             assertEq(usd.entered(), 0, "re-entered");
@@ -124,8 +136,11 @@ contract FixedLoansHostileTest is Test {
         vm.expectRevert();
         fl.open(100e24, 0);
         vm.warp(fl.loan(1).expiry - fl.extendWindow());
-        vm.prank(governor);
-        fl.affirm();
+        {
+            bytes32 h_ = fl.configHash();
+            vm.prank(governor);
+            fl.affirm(h_);
+        }
         vm.expectRevert();
         fl.extend(1, MAX);
         fl.repay(1, 100e18);
@@ -191,8 +206,11 @@ contract FixedLoansHostileTest is Test {
         usd.mint(address(this), 1_000e18);
         usd.approve(address(g), MAX);
         vm.warp(block.timestamp + 1 days);
-        vm.prank(governor);
-        g.affirm();
+        {
+            bytes32 h_ = g.configHash();
+            vm.prank(governor);
+            g.affirm(h_);
+        }
         vm.startPrank(borrower);
         c.approve(address(g), MAX);
         uint256 id = g.open(100, 0); // 70 imdUSD against 100 whole shares

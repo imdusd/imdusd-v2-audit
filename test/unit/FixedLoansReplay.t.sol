@@ -77,7 +77,7 @@ contract FixedLoansReplayTest is Test {
         coll.approve(address(fl), MAX);
         usd.approve(address(fl), MAX);
         vm.warp(t0 + i * H);
-        fl.affirm();
+        fl.affirm(fl.configHash());
         uint256 shares = 1_000e24;
         uint256 id = fl.open(shares, 0);
         uint256 debt = fl.loan(id).debt;

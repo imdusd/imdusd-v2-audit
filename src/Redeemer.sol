@@ -21,9 +21,10 @@ import {Pulse} from "./Pulse.sol";
 /// position, a borrower who is the type's first position could redeem their own debt for free and pin the type's fee
 /// at the cap. The borrower stays whole on the principal (debt and $1 of collateral per imdUSD leave together).
 /// FEE BASE: the ramp and the base-rate rise divide by `ImdUSD.feeBase()`: min(the supply before the transaction's first
-/// mint or burn, the lowest supply of the last 1-2 hours), not `totalSupply()`, so neither a flash mint, nor debt borrowed
-/// and repaid in the same transaction (review T1; audit wave 2), nor in the same block or consecutive blocks (audit wave
-/// 3) dilutes them.
+/// mint or burn, the lowest supply standing at the start of a minting or burning transaction in the current and previous
+/// hour), not `totalSupply()`, so neither a flash mint, nor debt borrowed and repaid in the same transaction (review T1;
+/// audit wave 2), nor in the same block or consecutive blocks (audit wave 3), nor debt that refills a fall inside the hour
+/// (a review before wave 7) dilutes them.
 /// Payout is at the quote's `payout`.
 /// SEQUENCER GRACE: on a chain with a Pulse (Robinhood, 4663) redemption is refused exactly when
 /// the Liquidator holds a seizure: while `Pulse.inGrace()` reads true, i.e. inside the grace after a silence longer than the

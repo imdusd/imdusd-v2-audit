@@ -152,9 +152,17 @@ contract ProvenPoolPriceTest is Test {
     }
 
     function test_constructorRefusesNoCodeOrZeroAge() public {
-        vm.expectRevert(ProvenPoolPrice.InvalidConfig.selector);
-        new ProvenPoolPrice(makeAddr("nocode"), POOL, false, MAX_AGE);
-        vm.expectRevert(ProvenPoolPrice.InvalidConfig.selector);
-        new ProvenPoolPrice(MANAGER, POOL, false, 0);
+        // try/catch, not vm.expectRevert + `new`: under dynamic test linking (Solar, forge 1.9's default) a reverting `new`
+        // ended the test there as a pass, so the later cases never ran (a review before wave 7).
+        _refused(makeAddr("nocode"), MAX_AGE);
+        _refused(MANAGER, 0);
+    }
+
+    function _refused(address manager, uint256 maxAge) internal {
+        try new ProvenPoolPrice(manager, POOL, false, maxAge) returns (ProvenPoolPrice) {
+            revert("constructed");
+        } catch (bytes memory e) {
+            assertEq(bytes4(e), ProvenPoolPrice.InvalidConfig.selector);
+        }
     }
 }

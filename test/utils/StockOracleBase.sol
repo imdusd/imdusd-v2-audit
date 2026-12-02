@@ -80,6 +80,7 @@ abstract contract StockOracleBase is Test {
             bound: BOUND,
             up: UP,
             down: DOWN,
+            soft: DOWN, // no held region (the soft line cases: StockOracleSoftLine.t.sol)
             smallStep: 0.01e18,
             maxAnswer: MAX_ANSWER
         });

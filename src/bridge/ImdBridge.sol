@@ -172,7 +172,7 @@ interface IMintableBurnable {
 ///
 /// SUPPLY. `received` (minted here, at receipt or at claim) and `sent` (burned here, net of the fee re-minted to the
 /// Treasury) are cumulative, so on each chain (a queued claim is not supply until claimed: `queued` counts what waits)
-///   token.totalSupply() == Σ debt + Σ bad debt + reserveBacked + hub.totalUsed + received − sent.
+///   token.totalSupply() == Σ debt + Σ bad debt + reserveBacked + hub.totalUsed − hub.totalCovered + received − sent.
 contract ImdBridge is Governed, TransientReentrancyGuard {
     using OFTMsgCodec for bytes;
     using OFTMsgCodec for bytes32;
@@ -209,12 +209,12 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// after it. The day buckets live in `breakerBuckets`.
     struct Breaker {
         uint40 day;
-        uint16 trips;
+        uint32 trips; // wave-6 swarm J3: 32 bits (was 16), so no count of instant acts can make tighten / a trip revert
         bool tripped;
         uint64 breakerSD;
         uint32 delay;
         uint40 cancelledFrom;
-        uint16 version;
+        uint32 version;
     }
 
     struct Limit {
@@ -649,7 +649,8 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// version) is refused when applied: it cannot undo the tightening. Refused (NotTighter) only on a path whose settings
     /// were never set (audit wave 5): an instant act never writes settings a timelocked one could not. The clamp is SILENT
     /// (a review of the wave-5 fixes): an argument looser than what stands (a wrong one too) is replaced without a revert, so read the
-    /// values that landed back from the `DelaySet` event (or `instantIn` / `breakers`).
+    /// values that landed back from `instantIn` / `breakers` (x 1e12). The `DelaySet` event carries the clamped arguments
+    /// BEFORE the 1e12 floor the state applies (wave-6 swarm J5: a reader floors its cap and breaker to 1e12).
     function tighten(uint32 srcEid, uint256 instantCap, uint256 delay, uint256 queueBreaker, uint40 cancelFrom)
         external
         onlyGovernor
@@ -718,7 +719,10 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// nonce has the honest message's hash, so voiding it refuses the honest one too. For a replay use the nonce-scoped
     /// DROP instead (a review before wave 5b): `hold(srcEid, forgedNonce)`, then RELEASE that nonce with hash 0: the held payload never
     /// runs at that nonce, the honest twin at its own nonce is untouched (it runs, at once if it fits), and the honest
-    /// peer's next message at that nonce runs (as a claim) with no further act. TIMING (a review of the wave-5 fixes): the RELEASE must be
+    /// peer's next message at that nonce runs (as a claim) with no further act. A SECOND replay verified over a nonce already
+    /// dropped: RELEASE that nonce with hash 0 again (wave-6 swarm J2): a DROP over a DROP closes the nonce to every payload
+    /// until a RELEASE names the honest one. The proposal is accepted on a nonce never held (wave-6 swarm J1: a stranger
+    /// executing the replay first cannot revert the Safe's batch [hold, pause, propose(DROP)]). TIMING (round 2 P3): the RELEASE must be
     /// PROPOSED within 24 h of the hold (72 h hold - 48 h timelock) with the slot free; if the hold ends first, the replay
     /// runs as a CLAIM (a review before wave 5b), to be cancelled within D.
     function voidPayload(bytes32 payloadHash) external onlyGovernor {
@@ -734,8 +738,9 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// `key`: pause(eid) drops UNPAUSE(eid), voidPayload(h) UNVOID(h), cancelClaim(eid, ..) any UNCANCEL on that path. Never
     /// reverts. The other instant acts need none: `tighten` bumps the path's settings version, so a SET_DELAY proposed
     /// before is refused at apply; `tripBreaker` bumps the trip number, so a RESET_BREAKER proposed before it names a stale
-    /// trip and is refused at apply (a review before wave 6); `hold` is once per nonce ever, so no RELEASE can be pending for a hold placed
-    /// later. The payload was validated at propose, so it decodes; a review before wave 6: `abi.decode` also accepts offsets that are not
+    /// trip and is refused at apply (wave-6 D2); `hold` is once per nonce ever, so no RELEASE naming a payload can be pending
+    /// for a hold placed later (a DROP, hash 0, may be: wave-6 swarm J1 accepts it on a nonce never held, and it then drops
+    /// whatever the Safe holds there by the time it applies: the Safe's own intent for that nonce). The payload was validated at propose, so it decodes; wave-6 D3: `abi.decode` also accepts offsets that are not
     /// whole words, which this word-by-word reader cannot follow, so a BATCH laid out that way is read as naming the undo
     /// (dropped: the conservative side; the Safe's tooling encodes canonically).
     function _drop(uint256 kind, uint256 key) private {
@@ -866,7 +871,7 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     }
 
     function _trip(Breaker storage b, uint32 srcEid, address by) private {
-        uint16 trip = b.trips + 1;
+        uint32 trip = b.trips + 1;
         (b.tripped, b.trips) = (true, trip);
         emit BreakerTripped(srcEid, trip, by);
     }
@@ -997,8 +1002,10 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
         } else if (kind == RELEASE) {
             (, uint32 eid, bytes32 sender, uint64 nonce, bytes32 h) =
                 abi.decode(payload, (uint8, uint32, bytes32, uint64, bytes32));
-            // only a nonce that was held; the released payload is a real one (never NIL), or 0 = DROP (a review before wave 5b)
-            if (holds[eid][sender][nonce].until == 0 || h == NIL_PAYLOAD_HASH) revert BadPayload();
+            // a release names a nonce that was held and a real payload (never NIL); 0 = DROP (round 4). Wave-6 swarm J1: a DROP
+            // is accepted on a nonce never held too (a stranger may execute the replay before the Safe's batch [hold, pause,
+            // propose(DROP)] lands: hold then places nothing and the batch must not revert); it then refuses nothing.
+            if (h == NIL_PAYLOAD_HASH || (h != 0 && holds[eid][sender][nonce].until == 0)) revert BadPayload();
         } else if (kind == UNCANCEL) {
             (, uint32 eid, bytes32 guid) = abi.decode(payload, (uint8, uint32, bytes32));
             if (claims[eid][guid].state != CLAIM_CANCELLED) revert BadPayload();
@@ -1171,8 +1178,10 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
                 abi.decode(payload, (uint8, uint32, bytes32, uint64, bytes32));
             // ended (1, never 0: the nonce stays "held once") and bound to the released payload; h == 0 DROPS the held one
             // (a review before wave 5b: 2 = only the payload that was held is refused at that nonce, for good; any other runs, as a claim)
+            // Wave-6 swarm J2: a DROP over a DROP (a second replay verified over a nonce already dropped) CLOSES the nonce:
+            // bound to hash 1, which no payload has, so nothing runs there until a RELEASE names the honest payload.
             HoldRecord storage r = holds[eid][sender][nonce];
-            (r.payloadHash, r.until) = h == bytes32(0) ? (r.payloadHash, uint64(2)) : (h, uint64(1));
+            (r.payloadHash, r.until) = h != bytes32(0) ? (h, uint64(1)) : r.until == 2 ? (bytes32(uint256(1)), uint64(1)) : (r.payloadHash, uint64(2));
             emit HoldReleased(eid, sender, nonce, h);
         } else if (kind == UNCANCEL) {
             (, uint32 eid, bytes32 guid) = abi.decode(payload, (uint8, uint32, bytes32));
@@ -1210,12 +1219,12 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// was used decays to now at the cap that held until now, so the time before a change never decays at the new cap. A
     /// lowered cap then takes effect at once; a RAISED one frees nothing at once (audit wave 5): the allowance restarts EMPTY
     /// and refills at the new cap's rate over INSTANT_WINDOW, like a reopened path (a C restored after the Safe's C = 0,
-    /// and a forged stockpile run at that moment, queues instead of minting). Not at a path's first settings (the launch
-    /// values): nothing was ever open there.
+    /// and a forged stockpile run at that moment, queues instead of minting). At a path's first settings too (wave-6 swarm
+    /// J4: a meter an UNPAUSE of the unset path started would otherwise open the path with the whole cap at once).
     function _setDelay(uint32 eid, uint256 cap, uint256 delay, uint256 breaker, uint40 cancelFrom) private {
         uint256 capSD = cap / CONVERSION;
         Breaker storage b = breakers[eid];
-        _meter(eid, capSD, capSD > instantIn[eid].capSD && b.delay != 0);
+        _meter(eid, capSD, capSD > instantIn[eid].capSD);
         (b.breakerSD, b.delay, b.cancelledFrom) = (uint64(breaker / CONVERSION), uint32(delay), cancelFrom);
         // audit wave 5: a breaker lowered below what the window already holds trips the path now (the queued claims wait for
         // RESET_BREAKER), as if the queue had grown past it
@@ -1244,14 +1253,18 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
 
     /// @dev A new limit keeps what is in flight (decayed to now), so changing a limit cannot reset the window. LOWERING it
     /// scales what is in flight by new/old: the FRACTION of the window used is kept, so a full window stays full
-    /// for one window at the new rate instead of old/new windows (a 50x cut used to shut the path for 50 days). Raising keeps
-    /// the absolute amount (the extra room is the point of a raise). CLOSING (limit 0) keeps it unscaled and, at rate 0, it
+    /// for one window at the new rate instead of old/new windows (a 50x cut used to shut the path for 50 days). RAISING it on
+    /// a path set before (a reopening from 0 too) restarts the window FULL, refilling at the new rate (wave-6 swarm J0, P2 /
+    /// C8): what one breaker window admits across the change is then at most L_old + max(L_old / W_old, L_new / W_new) x
+    /// 4 days, under B whenever both pairs keep L x (1 + 4 days / W) <= B (kept absolute, a raise that lengthened the window
+    /// let in-limit traffic trip the path). The same limit with a new window keeps the amount: L + max(rates) x 4 days is
+    /// then one of the two rules. A path's first limit starts empty in flight. CLOSING (limit 0) keeps it unscaled and, at rate 0, it
     /// does not decay, so a reopening starts where the path closed (audit wave 4); with one SET_PATH per eid in a BATCH, a
     /// proposal frees at most what its own raise openly adds.
     function _setLimit(Limit storage l, uint256 limit, uint256 window) private {
         uint256 decayed = l.window == 0 ? 0 : uint256(l.limit) * (block.timestamp - l.lastUpdated) / l.window;
         uint256 inFlight = l.inFlight > decayed ? l.inFlight - decayed : 0;
-        if (limit < l.limit && limit != 0) inFlight = inFlight * limit / l.limit;
+        if (limit != 0 && limit != l.limit && l.window != 0) inFlight = limit < l.limit ? inFlight * limit / l.limit : limit;
         l.inFlight = uint128(inFlight);
         l.lastUpdated = uint64(block.timestamp);
         l.limit = uint128(limit);

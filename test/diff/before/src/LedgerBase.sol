@@ -357,10 +357,14 @@ abstract contract LedgerBase is TransientReentrancyGuard {
 
     /// @dev F3's brake: new debt stops on every type while `unbacked()` exceeds the governed fraction of the circulating
     /// supply. Cover (Treasury or anyone burning imdUSD against the hole) releases it.
+    /// A REVIEW BEFORE WAVE 7, applied to this frozen copy: the denominator is the shared token's `feeBase()`, as in
+    /// src/LedgerBase.sol since wave-6 J3. The brake's denominator is a post-strip hub fix to a rule both sides have, not
+    /// part of the strip; left at `circulating()` the proof compared two brake rules (seed arg 6837 failed before the fix:
+    /// same Braked, different `allowed`).
     function _checkBrake() internal view {
         uint256 u = unbacked();
         if (u == 0) return;
-        uint256 allowed = Math.mulDiv(token.circulating(), params.unbackedBrake(), 1e18);
+        uint256 allowed = Math.mulDiv(token.feeBase(), params.unbackedBrake(), 1e18);
         if (u > allowed) revert Braked(u, allowed);
     }
 

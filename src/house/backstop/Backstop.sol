@@ -198,6 +198,9 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
     error Exists();
     error Expired();
     error StillPriced();
+    /// @notice The sleeve's first loss is owed in kind but a held, still-priced token is refused by the oracle (one leg above
+    /// the other: a pushed proof, or a genuine rally past `skew` while the median lags): the loss report waits (wave-6 house
+    /// J0; a review before wave 7: possibly hours to days, see `coverBadDebt`). Also: a withdrawal while first loss is owed.
     error FirstLossOwed();
 
     constructor(IERC20 imdUSD_, ILedgerCover ledger_, IBackstopOracle oracle_, bool edge_, string memory name_, string memory symbol_)
@@ -624,8 +627,21 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
         for (uint256 i; i < tokens.length && rest != 0; ++i) {
             address t = tokens[i];
             uint256 c = coll[t];
+            if (c == 0) continue;
             (uint256 low,, bool ok) = oracle.priceOf(t);
-            if (c == 0 || !ok || low == 0) continue;
+            // Wave-6 house J0: a HELD token whose type is still priced but which the oracle refuses (the one-leg-above shape
+            // a pushed-up proof makes, no key needed) is not skipped: the report waits (Treasury.coverBadDebt reverts
+            // EdgeCoverFailed, Ledger.reportLoss reverts, the liquidation still settles with its bad debt booked) until a newer
+            // proof brings the legs together. Skipping would pass the sleeve's first loss to the Treasury and the hub for good.
+            // A token with no price at all (dead feed, unmapped: low 0) is still skipped, as before.
+            // A review before wave 7 (CLAIM, a design choice): the same one-leg-above shape also comes from a GENUINE rally past `skew`
+            // while the median lags (it moves one TWIN_STEP per epoch), not only from a pushed proof. The report then waits
+            // for hours to days: edge-sleeve withdrawals stay locked (`owedBadDebt`), the house brake stays on the booked bad
+            // debt, and one such held token blocks the in-kind payment from EVERY other held token, even ones that would cover
+            // the loss. A stranger can re-push a proof to prolong the wait, at the pool-manipulation cost each time. The
+            // liquidation itself is never blocked (Liquidator `try ledger.reportLoss`).
+            if (!ok && low != 0) revert FirstLossOwed();
+            if (!ok || low == 0) continue;
             uint256 give = Math.mulDiv(rest, 1e18, low, Math.Rounding.Ceil);
             if (give > c) give = c;
             if (!_trySend(t, to, give)) continue;

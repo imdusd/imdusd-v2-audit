@@ -21,6 +21,7 @@ import {HasCode} from "../utils/LenderBase.sol";
 
 interface IFeedF {
     function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);
+    function getRoundData(uint80) external view returns (uint80, int256, uint256, uint256, uint80);
 }
 
 /// @notice The lender on a fork of Robinhood Chain (4663) against LIVE Morpho Blue, the live AdaptiveCurveIRM, the real
@@ -94,6 +95,7 @@ contract MorphoLenderForkTest is Test {
                 bound: 1_000,
                 up: 2_000,
                 down: 3_500,
+                soft: 3_500,
                 smallStep: 0.01e18,
                 maxAnswer: 1e13
             })
@@ -126,20 +128,33 @@ contract MorphoLenderForkTest is Test {
 
     // ------------------------------------------------------------------ helpers
 
-    /// @dev To 6 minutes after the next regular open; store the close (the real latest round); then a fresh print.
+    /// @dev To 6 minutes after the next regular open; store the median close (from the real round held at its first sample
+    /// instant, close - 30 min); then a fresh print.
     function _session(uint256 answerBps) internal returns (uint256 a) {
         vm.clearMockedCalls();
         vm.warp(uint256(cal.nextOpen(vm.getBlockTimestamp())) + 6 minutes);
         vm.roll(block.number + 1);
         (uint80 id, int256 ans,,,) = IFeedF(CL).latestRoundData();
         lastId = id;
-        oracle.checkpoint(id);
+        uint256 first = cal.lastClose(vm.getBlockTimestamp()) - 30 minutes;
+        uint80 held = id;
+        for (;;) {
+            (,,, uint256 at,) = IFeedF(CL).getRoundData(held);
+            if (at <= first) break;
+            --held;
+        }
+        oracle.checkpoint(held);
         a = uint256(ans) * answerBps / 10_000;
         _print(id, a);
     }
 
+    /// @dev A fresh in-session print after the standing answer held in session for the last 300 s (the open rule: once an
+    /// in-session round prints, the price waits until in-session rounds hold all 5 sample instants; the mocked round `id` at
+    /// t - 300 is that history).
     function _print(uint80 id, uint256 answer) internal {
         uint256 t = vm.getBlockTimestamp();
+        (, int256 prev,,,) = IFeedF(CL).latestRoundData();
+        vm.mockCall(CL, abi.encodeWithSignature("getRoundData(uint80)", id), abi.encode(id, prev, t - 300, t - 300, id));
         vm.mockCall(CL, abi.encodeWithSignature("latestRoundData()"), abi.encode(id + 1, int256(answer), t, t, id + 1));
     }
 

@@ -34,7 +34,7 @@ contract AuditW5BridgeGovernableDelayTest is W4Bridge {
 
     /// @dev SET_DELAY names the settings version it is proposed against (bumped by every instant tightening).
     function _setDelay(uint256 cap, uint256 delay, uint256 breaker) internal view returns (bytes memory) {
-        (,,,,,, uint16 version) = rh.breakers(HOME);
+        (,,,,,, uint32 version) = rh.breakers(HOME);
         return abi.encode(uint8(15), HOME, cap, delay, breaker, uint256(0), uint256(version));
     }
 

@@ -88,8 +88,11 @@ abstract contract FixedBase is Test {
     }
 
     function _affirm() internal {
-        vm.prank(governor);
-        fl.affirm();
+        {
+            bytes32 h_ = fl.configHash();
+            vm.prank(governor);
+            fl.affirm(h_);
+        }
     }
 
     /// @dev Shares that borrow at least `debt` at the price in force.
@@ -109,11 +112,14 @@ abstract contract FixedBase is Test {
         fl.propose(payload);
     }
 
+    /// @dev Propose, wait, a stranger applies, the Safe affirms (wave-6 swarm J2/J3/J4: an applied change lends only after an
+    /// affirm).
     function _govApply(bytes memory payload) internal {
         _gov(payload);
         _pass(48 hours);
         vm.prank(stranger);
         fl.applyPending(abi.decode(payload, (uint8)));
+        _affirm();
     }
 
     function _hubGov(bytes memory payload) internal {

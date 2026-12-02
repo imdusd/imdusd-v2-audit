@@ -328,7 +328,7 @@ contract BridgeInboundDelayTest is W4Bridge {
         }
         vm.warp(vm.getBlockTimestamp() + D);
         // B2: past QUEUE_BREAKER the path tripped; the timelocked reset of that trip resumes every claim
-        (, uint16 trips, bool tripped,,,,) = rh.breakers(HOME);
+        (, uint32 trips, bool tripped,,,,) = rh.breakers(HOME);
         if (tripped) {
             // audit wave 5: the reset is accepted on a paused path; UNPAUSE in the same BATCH
             vm.prank(safe);

@@ -18,14 +18,14 @@ contract AuditW6BridgeReopenTest is ThreeChains {
         _openAll();
     }
 
-    function _trips() internal view returns (bool t, uint16 trips) {
+    function _trips() internal view returns (bool t, uint32 trips) {
         (, trips, t,,,,) = br[0].breakers(BS);
     }
 
     function test_D2_aSecondTripBreakerOutdatesAPendingReset() public {
         vm.startPrank(safe);
         br[0].tripBreaker(BS); // incident 1
-        (, uint16 trips) = _trips();
+        (, uint32 trips) = _trips();
         br[0].pause(BS);
         bytes[] memory items = new bytes[](2);
         items[0] = abi.encode(uint8(14), BS, uint256(trips)); // RESET_BREAKER
@@ -35,7 +35,7 @@ contract AuditW6BridgeReopenTest is ThreeChains {
         vm.warp(vm.getBlockTimestamp() + 47 hours);
         vm.prank(safe);
         br[0].tripBreaker(BS); // incident 2, on a path already tripped
-        (bool t, uint16 trips2) = _trips();
+        (bool t, uint32 trips2) = _trips();
         assertTrue(t);
         assertEq(trips2, trips + 1, "a new trip");
         vm.warp(vm.getBlockTimestamp() + 1 hours);

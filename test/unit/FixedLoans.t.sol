@@ -87,8 +87,11 @@ contract FixedLoansTest is FixedBase {
         vm.expectRevert(FixedLoans.PriceStale.selector);
         f.open(s, 0);
         vm.stopPrank();
-        vm.prank(governor);
-        f.affirm();
+        {
+            bytes32 h_ = f.configHash();
+            vm.prank(governor);
+            f.affirm(h_);
+        }
         vm.prank(alice);
         vm.expectRevert(FixedLoans.OverAllowance.selector);
         f.open(s, 0);
@@ -191,6 +194,7 @@ contract FixedLoansTest is FixedBase {
         uint256 id = _open(alice, 400e18);
         uint256 debt = fl.loan(id).debt;
         vm.prank(stranger);
+        vm.expectRevert(FixedLoans.NotBorrower.selector); // wave-6 swarm J1: only the borrower repays in part
         fl.repay(id, 1); // front-runs alice's repay(id, debt)
         vm.prank(alice);
         fl.repay(id, debt);
@@ -250,7 +254,7 @@ contract FixedLoansTest is FixedBase {
         fl.repay(id3, 20e18);
         vm.stopPrank();
         vm.startPrank(governor);
-        fl.affirm();
+        fl.affirm(fl.configHash());
         fl.lowerLendPrice(PRICE - 1);
         fl.lowerDailyLimit(DAILY - 1);
         fl.lowerSurgeLimit(SURGE - 1);
@@ -331,7 +335,8 @@ contract FixedLoansTest is FixedBase {
             } else if (what == 2) {
                 FixedLoans.Limits memory x = fl.limits();
                 x.dailyLimit = uint128(Math.min(uint256(x.dailyLimit) + (seed >> 80) % 500e18, 2_000e18));
-                _govApply(abi.encode(uint8(3), x));
+                _govApply(abi.encode(uint8(3), x)); // applies, then the Safe affirms (wave-6 swarm J2)
+                sinceAffirm = 0;
                 if (x.dailyLimit > maxDaily) maxDaily = x.dailyLimit;
             }
             uint256 want = 50e18 + (seed >> 120) % 1_000e18;
@@ -398,6 +403,7 @@ contract FixedLoansTest is FixedBase {
         fl.applyPending(3);
         assertEq(fl.available(), DAILY, "the raise adds nothing");
         assertEq(fl.issuedSinceAffirm(), si, "nor resets the surge count");
+        _affirm(); // wave-6 swarm J2: an applied change lends only after the Safe affirms
         _open(alice, 900e18);
         // 2 SET_LEND_PRICE
         _gov(abi.encode(uint8(1), uint128(0.8e18)));
@@ -518,13 +524,13 @@ contract FixedLoansTest is FixedBase {
         fl.lowerLendPrice(0.1e18);
         fl.lowerDailyLimit(1);
         fl.lowerSurgeLimit(1);
-        fl.affirm();
+        fl.affirm(fl.configHash());
         fl.pause();
         vm.stopPrank();
         assertEq(keccak256(abi.encode(fl.loan(id))), h1);
         assertEq(keccak256(abi.encode(fl.loan(lot))), h2);
         // and the OLD terms are the ones enforced: partial repayment down to 50, grace 24 h
-        vm.prank(bob);
+        vm.prank(alice);
         fl.repay(id, 340e18);
         FixedLoans.Loan memory l = fl.loan(id);
         vm.warp(uint256(l.expiry) + 13 hours);
@@ -772,7 +778,7 @@ contract FixedLoansTest is FixedBase {
         vm.startPrank(governor);
         fl.pause();
         fl.lowerLendPrice(0);
-        fl.affirm();
+        fl.affirm(fl.configHash());
         hub.freeze(1);
         vm.stopPrank();
         vm.expectRevert(FixedLoans.NotOpen.selector);
@@ -915,7 +921,7 @@ contract FixedLoansTest is FixedBase {
             FixedLoans.Loan memory l = fl.loan(id);
             if (l.debt <= 51e18) break;
             uint256 amt = k % 3 == 0 ? 1 + seed % 1e6 : 1 + seed % (l.debt - 50e18);
-            vm.prank(bob);
+            vm.prank(alice); // wave-6 swarm J1: a partial repayment is the borrower's
             fl.repay(id, amt);
             if (k % 4 == 1 && fl.loan(id).extensions < 3) {
                 _extend(alice, id);
@@ -930,7 +936,7 @@ contract FixedLoansTest is FixedBase {
     function test_P9_partialRepayLeavesTheMinimumOrNothing() public {
         uint256 id = _open(alice, 100e18);
         uint256 debt = fl.loan(id).debt;
-        vm.startPrank(bob);
+        vm.startPrank(alice); // wave-6 swarm J1: a partial repayment is the borrower's
         vm.expectRevert(FixedLoans.TooSmall.selector);
         fl.repay(id, debt - 50e18 + 1);
         vm.expectRevert(FixedLoans.ZeroAmount.selector);
@@ -1156,8 +1162,11 @@ contract FixedLoansTest is FixedBase {
         fl.lowerSurgeLimit(0);
         vm.expectRevert(e);
         fl.pause();
-        vm.expectRevert(e);
-        fl.affirm();
+        {
+            bytes32 h_ = fl.configHash();
+            vm.expectRevert(e);
+            fl.affirm(h_);
+        }
         vm.expectRevert(e);
         fl.cancel(1);
         vm.stopPrank();

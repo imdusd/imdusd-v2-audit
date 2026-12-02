@@ -36,6 +36,13 @@ contract Join {
         _;
     }
 
+    /// @dev KNOWN (wave-6 swarm audit, panel 3, J2): for sIMD the one-block hold travels on TRANSFER, so a recipient of this
+    /// Join's payout takes the Join's newest stamp. In a block in which the Join received sIMD (a stranger's 1-wei `addFor`
+    /// stamps it), EVERY recipient of a payout from here (a withdrawing borrower, a liquidator or the sleeve taking seized
+    /// collateral, the Treasury's cut, the marker's chip) cannot redeem sIMD in that block, its own earlier sIMD included.
+    /// Nothing reverts here and no value is lost; a caller-path liquidator that unwinds atomically (flash imdUSD, seize, redeem,
+    /// sell, repay) reverts as a whole in such a block, so liquidate with inventory and redeem in the next block. No on-chain
+    /// fix is small (the hold is the renounced vault's); a code fix would be an intake custody swept in a later block.
     function exit(address to, uint256 amount) external onlyLedger {
         IERC20(token).safeTransfer(to, amount);
     }
@@ -51,7 +58,8 @@ contract Join {
     /// caller can choose shares instead. KNOWN (a review before wave 6): sIMD's one-block hold travels with the shares
     /// and every sIMD deposit stamps THIS Join, so in any block in which the Join received sIMD (a stranger's 1-wei `addFor`
     /// does it) an IMD-out (`viaAsset`) withdrawal reverts; the same withdrawal in shares always works, and the IMD-out one
-    /// works in the next block. Accepted: no loss, one block of delay; the site retries or offers shares.
+    /// works in the next block. Accepted: no loss, one block of delay; the site retries or offers shares. Wider than this
+    /// function: see `exit` (every recipient of the stamped block inherits the hold, wave-6 swarm J2).
     function unwrap(address to, uint256 shares) external onlyLedger returns (uint256 assets) {
         assets = IERC4626Min(token).redeem(shares, to, address(this));
     }

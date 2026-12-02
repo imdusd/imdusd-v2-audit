@@ -72,10 +72,10 @@ contract AuditW5BridgeTightenRaceTest is W5Bridge {
         b0 = bound(b0, 0, 1e9) * 1e18;
         d0 = bound(d0, uint256(1 hours), uint256(7 days));
         _governRh(_setDelayP(cap0, d0, b0, cut0));
-        uint16 v0 = _version();
+        uint32 v0 = _version();
         vm.prank(safe);
         rh.tighten(HOME, capA, dA, bA, cutA);
-        (uint256 breaker, uint256 delay, uint40 cut, uint16 v,,) = _brk();
+        (uint256 breaker, uint256 delay, uint40 cut, uint32 v,,) = _brk();
         assertEq(v, v0 + 1, "version bumped");
         assertEq(_cap(), _min(capA / 1e12, cap0 / 1e12) * 1e12, "cap = the lower");
         assertEq(breaker, _min(bA / 1e12, b0 / 1e12) * 1e12, "breaker = the lower");

@@ -22,7 +22,7 @@ library LzChains {
     /// test_fork_lzReceiveGasRealImdUsd): a path's first message on a token's first mint 192,299 (198,721 once the first
     /// message after SET_BRIDGE also starts the meter and queues); first message to a new holder after an expired hold
     /// 166,812; a steady path to a new holder 124,083, 132,827 after an expired hold with the fee-base bucket rolled. On Base's
-    /// real EndpointV2: test/fork/BaseBridge.fork.t.sol (the same EVM execution gas). 250,000 covers all today.
+    /// real EndpointV2: test/fork/BasePaths.fork.t.sol (the same EVM execution gas; wave-6 swarm J6: the file was misnamed here). 250,000 covers all today.
     /// GLAMSTERDAM (EIP-8037/8038 as published, not final: a new slot 22,100 -> 110,020, an update 5,000 -> 12,100) would
     /// make them ~653,175 / 466,072 / 261,703 / 270,447 (estimate from the slots written): 250,000 would NOT cover a path's
     /// first messages nor a steady-path worst case. Raise it (SET_PATH, 48 h) before the fork reaches a chain; a short

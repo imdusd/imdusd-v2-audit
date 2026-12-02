@@ -20,6 +20,7 @@ contract ReplayRunner is Test {
         uint256 bound;
         uint256 up;
         uint256 down;
+        uint256 soft;
         uint256 smallStep;
     }
 
@@ -89,6 +90,7 @@ contract ReplayRunner is Test {
                 bound: c.bound,
                 up: c.up,
                 down: c.down,
+                soft: c.soft,
                 smallStep: c.smallStep,
                 maxAnswer: MAX_ANSWER
             })
@@ -113,10 +115,32 @@ contract ReplayRunner is Test {
         return (_u(o, 4), _u(o + 4, 4), _u(o + 8, 16));
     }
 
-    /// @dev (close, next open, round held at the close (1-based, 0 none), official close, official next open)
+    /// @dev (close, next open, round held at the close's FIRST sample instant, close - 30 min (1-based, 0 none), official
+    /// close, official next open)
     function nightAt(uint256 i) public view returns (uint256, uint256, uint256, uint256, uint256) {
         uint256 o = HEAD + nRounds * ROUND + nEvents * EVENT + i * NIGHT;
         return (_u(o, 4), _u(o + 4, 4), _u(o + 8, 4), _u(o + 12, 8), _u(o + 20, 8));
+    }
+
+    /// @dev The round held at `t` (1-based, 0 none), by bisection over the recorded rounds.
+    function heldAt(uint256 t) public view returns (uint256 lo) {
+        uint256 hi = nRounds;
+        while (lo < hi) {
+            uint256 mid = (lo + hi) / 2;
+            if (roundAt(mid) <= t) lo = mid + 1;
+            else hi = mid;
+        }
+    }
+
+    /// @dev The median close of `close` from the recorded rounds (independent of the contract): the median of the answers
+    /// held at the 7 instants 5 min apart ending at the close.
+    function medianClose(uint256 close) public view returns (uint256) {
+        uint256[7] memory v;
+        for (uint256 j; j < 7; ++j) v[j] = roundAnswer(heldAt(close - (6 - j) * 5 minutes) - 1);
+        for (uint256 i = 1; i < 7; ++i) {
+            for (uint256 k = i; k > 0 && v[k - 1] > v[k]; --k) (v[k - 1], v[k]) = (v[k], v[k - 1]);
+        }
+        return v[3];
     }
 
     function digestOf(uint256 day) public view returns (uint256) {
@@ -136,6 +160,7 @@ contract ReplayRunner is Test {
         uint256 offO;
         uint256 day;
         uint256 h;
+        uint256 med; // the median close of `close`
     }
 
     /// @notice Replay every instant: each round's timestamp and each multiple of 300 s, from the first round to the last,
@@ -175,6 +200,7 @@ contract ReplayRunner is Test {
                 (uint256 c, uint256 o, uint256 cr, uint256 offC, uint256 offO) = nightAt(k.night);
                 if (c > x) break;
                 (k.close, k.nextOpen, k.closeRound, k.offC, k.offO) = (c, o, cr, offC, offO);
+                k.med = cr == 0 ? 0 : medianClose(c);
                 ++k.night;
             }
             if (k.night != 0 && k.stored != k.close && k.closeRound != 0) {
@@ -192,9 +218,9 @@ contract ReplayRunner is Test {
                 if (r.firstPriced == 0) r.firstPriced = x;
                 require(v <= MAX_ANSWER, "O1: garbage");
                 if (k.night != 0 && x >= k.close && x < k.nextOpen) {
-                    // off-session: O3 against the answer the feed held at the close, and the harm against Yahoo's bars
+                    // off-session: O3 against the median close of the answers the feed held, and the harm against Yahoo's bars
                     ++r.offPriced;
-                    require(v <= roundAnswer(k.closeRound - 1), "O3: above the close answer");
+                    require(v <= k.med, "O3: above the median close");
                     if (k.offC != 0) {
                         uint256 lo = k.offC < k.offO ? k.offC : k.offO;
                         uint256 hi = k.offC < k.offO ? k.offO : k.offC;
@@ -264,7 +290,16 @@ contract StockOracleReplayTest is Test {
         pure
         returns (ReplayRunner.Cfg memory)
     {
-        return ReplayRunner.Cfg(h24, hold, bound, up, down, 0.01e18);
+        return ReplayRunner.Cfg(h24, hold, bound, up, down, down, 0.01e18);
+    }
+
+    /// @dev With a SOFT line under DOWN (the soft line: CRCL, MSTR 35% under 60%; SGOV 3% under 12%).
+    function _cfgS(bool h24, uint256 hold, uint256 bound, uint256 up, uint256 down, uint256 soft)
+        internal
+        pure
+        returns (ReplayRunner.Cfg memory)
+    {
+        return ReplayRunner.Cfg(h24, hold, bound, up, down, soft, 0.01e18);
     }
 
     /// @param maxBelow "worst wrong value below", ppm, rounded up to the table's digit; maxAbove likewise.
@@ -286,7 +321,7 @@ contract StockOracleReplayTest is Test {
         assertEq(r.worstAbovePpm, run.expected(4), "worst above both");
         assertLe(r.worstBelowPpm, maxBelow, "a false liquidation beyond the spec's table");
         assertLe(r.worstAbovePpm, maxAbove, "over-lending beyond the spec's table");
-        assertLe(r.worstAbovePpm, 8_100, "none above both by more than 0.8%");
+        assertLe(r.worstAbovePpm, 18_000, "none above both by more than 1.8% (0.8% before the median close)");
         // the wrong-scale rounds at the head of each feed are never priced
         uint256 wrong;
         while (run.roundAnswer(wrong) > 1e13) ++wrong;
@@ -295,48 +330,51 @@ contract StockOracleReplayTest is Test {
         if (wrong != 0) assertGe(r.firstPriced, run.roundAt(wrong), "priced while the feed held a wrong-scale answer");
     }
 
-    // worst below / above, percent: SPY 1.0 / 0.4, AAPL 1.3 / 0.5, NVDA 1.5 / 0.5, TSLA 1.8 / 0.6,
-    // USO 1.8 / 0.8, SPCX 1.4 / 0.4 (the table is rounded to 0.1; the bound here is the next 0.05 above the measured value)
+    // the earlier rule (close = the answer held at 16:00): worst below / above, percent: SPY 1.0 / 0.4, AAPL 1.3 / 0.5, NVDA 1.5 / 0.5,
+    // TSLA 1.8 / 0.6, USO 1.8 / 0.8, SPCX 1.4 / 0.4. With the MEDIAN CLOSE a move in the last 15 min
+    // before the close no longer sets C: a late fall is lent against at the pre-fall level until HOLD passes (above), a
+    // late rally is priced at the pre-rally level until the next open (below): SPY 1.0 / 0.6, AAPL 1.4 / 0.9, NVDA 1.5 / 0.9,
+    // TSLA 1.8 / 1.0, USO 1.8 / 1.3, SPCX 3.3 / 1.8 (the bound here is the next 0.05 above the measured value).
     function test_replay_SPY() public {
-        _replay("SPY", _cfg(true, 60 minutes, 800, 1_000, 2_000), 10_500, 4_000);
+        _replay("SPY", _cfg(true, 60 minutes, 800, 1_000, 2_000), 10_500, 6_500);
     }
 
     function test_replay_AAPL() public {
-        _replay("AAPL", _cfg(true, 60 minutes, 1_000, 2_000, 3_500), 13_000, 5_000);
+        _replay("AAPL", _cfg(true, 60 minutes, 1_000, 2_000, 3_500), 14_500, 9_500);
     }
 
     function test_replay_NVDA() public {
-        _replay("NVDA", _cfg(true, 60 minutes, 1_000, 2_000, 3_500), 15_000, 5_000);
+        _replay("NVDA", _cfg(true, 60 minutes, 1_000, 2_000, 3_500), 15_000, 9_500);
     }
 
     function test_replay_TSLA() public {
-        _replay("TSLA", _cfg(true, 60 minutes, 1_000, 2_000, 3_500), 18_500, 6_500);
+        _replay("TSLA", _cfg(true, 60 minutes, 1_000, 2_000, 3_500), 18_500, 10_500);
     }
 
     function test_replay_USO() public {
-        _replay("USO", _cfg(true, 120 minutes, 1_000, 2_000, 3_500), 18_500, 8_100);
+        _replay("USO", _cfg(true, 120 minutes, 1_000, 2_000, 3_500), 18_500, 13_000);
     }
 
     function test_replay_SPCX() public {
-        _replay("SPCX", _cfg(true, 120 minutes, 1_000, 2_000, 3_500), 14_000, 4_500);
+        _replay("SPCX", _cfg(true, 120 minutes, 1_000, 2_000, 3_500), 33_500, 18_000);
     }
 
     function test_replay_CRCL() public {
-        _replay("CRCL", _cfg(false, 0, 1_000, 2_000, 3_500), 0, 0);
+        _replay("CRCL", _cfgS(false, 0, 1_000, 2_000, 6_000, 3_500), 0, 0);
     }
 
     function test_replay_MSTR() public {
-        _replay("MSTR", _cfg(false, 0, 1_000, 2_000, 3_500), 0, 0);
+        _replay("MSTR", _cfgS(false, 0, 1_000, 2_000, 6_000, 3_500), 0, 0);
     }
 
     function test_replay_SGOV() public {
-        _replay("SGOV", _cfg(false, 0, 300, 100, 300), 0, 0);
+        _replay("SGOV", _cfgS(false, 0, 300, 100, 1_200, 300), 0, 0);
     }
 
     /// CRCL and MSTR "if they were 24-hour": the spec's 3.4% (why they are regular-hours markets).
     function test_replay_CRCL_MSTR_asIf24Hour() public {
-        _replay("CRCL24", _cfg(true, 120 minutes, 1_000, 2_000, 3_500), 34_000, 8_100);
-        _replay("MSTR24", _cfg(true, 120 minutes, 1_000, 2_000, 3_500), 34_000, 8_100);
+        _replay("CRCL24", _cfgS(true, 120 minutes, 1_000, 2_000, 6_000, 3_500), 34_000, 11_000);
+        _replay("MSTR24", _cfgS(true, 120 minutes, 1_000, 2_000, 6_000, 3_500), 34_000, 11_000);
     }
 
     // ------------------------------------------------------------------ the night of 2026-10-20
@@ -347,18 +385,12 @@ contract StockOracleReplayTest is Test {
     function _night1020(string memory name, ReplayRunner.Cfg memory c) internal {
         ReplayRunner run = new ReplayRunner(name, c);
         // the keeper's checkpoint of that day's close
-        uint256 held20;
-        uint256 heldClose;
-        uint256 closeRound;
+        uint256 held20 = run.roundAnswer(run.heldAt(OCT20_2000) - 1);
+        uint256 heldClose = run.medianClose(OCT20_CLOSE);
         uint256 n = run.nRounds();
-        for (uint256 i; i < n; ++i) {
-            uint256 at = run.roundAt(i);
-            if (at <= OCT20_CLOSE) (heldClose, closeRound) = (run.roundAnswer(i), i + 1);
-            if (at <= OCT20_2000) held20 = run.roundAnswer(i);
-            else break;
-        }
         run.priceAt(OCT20_CLOSE + 1);
-        run.oracle().checkpoint(uint80(1 << 64 | closeRound));
+        run.oracle().checkpoint(uint80(1 << 64 | run.heldAt(OCT20_CLOSE - 30 minutes)));
+        assertEq(run.oracle().closeAnswer(), heldClose, "the stored close is the median close");
         uint256 floor = held20 < heldClose ? held20 : heldClose;
         uint256 priced;
         uint256 lowestPrint = type(uint256).max;
@@ -384,8 +416,8 @@ contract StockOracleReplayTest is Test {
     function test_replay_night20261020_falsePrintsIgnored() public {
         _night1020("TSLA", _cfg(true, 60 minutes, 1_000, 2_000, 3_500));
         _night1020("SPCX", _cfg(true, 120 minutes, 1_000, 2_000, 3_500));
-        _night1020("CRCL24", _cfg(true, 120 minutes, 1_000, 2_000, 3_500));
-        _night1020("MSTR24", _cfg(true, 120 minutes, 1_000, 2_000, 3_500));
+        _night1020("CRCL24", _cfgS(true, 120 minutes, 1_000, 2_000, 6_000, 3_500));
+        _night1020("MSTR24", _cfgS(true, 120 minutes, 1_000, 2_000, 6_000, 3_500));
     }
 
     // ------------------------------------------------------------------ SGOV's November dividend step
@@ -397,7 +429,7 @@ contract StockOracleReplayTest is Test {
     /// cum-dividend close and the new multiplier (+0.30%), never releases; the Tue 11-03 04:01 answer (continuous with the
     /// stored close, printed after Monday's open) does.
     function test_replay_SGOV_strictRule_notReleasedByTheFirstAnswerAfterTheStep() public {
-        ReplayRunner.Cfg memory c = _cfg(false, 0, 300, 100, 300);
+        ReplayRunner.Cfg memory c = _cfgS(false, 0, 300, 100, 1_200, 300);
         c.smallStep = 0;
         ReplayRunner run = new ReplayRunner("SGOV", c);
         StockOracle o = run.oracle();

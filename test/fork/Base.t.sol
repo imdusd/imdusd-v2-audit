@@ -210,14 +210,18 @@ contract BaseForkTest is BaseFork {
         assertEq(IERC20(BaseConfig.CBBTC).balanceOf(alice), 2e8);
     }
 
+    /// Since the Base chain line was raised to 50,000 the launch types' own lines (ETH 20,000 +
+    /// WSTETH 10,000 + CBBTC 10,000) sum under it: a type's ceiling binds first. Pinned so a later change to either side is
+    /// seen; the chain line itself is proven in the unit suite.
     function test_chainLineAcrossTypes() public {
         _open("ETH", BaseConfig.WETH, 50e18, 19_900e18);
         _open("WSTETH", BaseConfig.WSTETH, 50e18, 5_000e18);
+        assertGe(BaseConfig.CHAIN_LINE, 40_000e18, "the launch types' lines sum under the chain line");
         vm.startPrank(alice);
         IERC20(BaseConfig.CBBTC).approve(address(d.ledger), type(uint256).max);
-        vm.expectRevert(LedgerBase.ChainLineExceeded.selector);
-        d.ledger.open("CBBTC", 0, Adjust(2e8, 6_000e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));
-        d.ledger.open("CBBTC", 0, Adjust(2e8, 4_500e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));
+        vm.expectRevert(LedgerBase.CeilingExceeded.selector);
+        d.ledger.open("CBBTC", 0, Adjust(2e8, 10_500e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));
+        d.ledger.open("CBBTC", 0, Adjust(2e8, 9_000e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));
         vm.stopPrank();
         _supplyHolds();
     }

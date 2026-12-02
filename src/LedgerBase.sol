@@ -64,7 +64,7 @@ interface IRevenueMeter {
 /// down, so the type's recorded debt is never below the sum of its positions'.
 ///
 /// SUPPLY (invariant): at rest,
-///   token.totalSupply() == Σ ilk.debt + Σ ilk.badDebt + reserveBacked + hub.totalUsed (Σ used over its spokes)
+///   token.totalSupply() == Σ ilk.debt + Σ ilk.badDebt + reserveBacked + hub.totalUsed − hub.totalCovered (Σ used − covered)
 ///                          + bridge.received − bridge.sent   (ImdBridge's cumulative mints and burns on this chain)
 /// Every function below moves the two sides together.
 ///
@@ -152,7 +152,7 @@ abstract contract LedgerBase is TransientReentrancyGuard {
     uint256 public totalBadDebt;
 
     error Unauthorized();
-    /// @notice Unbacked supply (`unbacked()`) is past `Parameters.unbackedBrake` of the circulating supply: no new debt on
+    /// @notice Unbacked supply (`unbacked()`) is past `Parameters.unbackedBrake` of the standing supply (`feeBase`): no new debt on
     /// any type until cover (`Treasury.coverBadDebt`, anyone's `cover`) brings it back under.
     error Braked(uint256 unbacked, uint256 allowed);
     error AlreadyWired();
@@ -270,8 +270,9 @@ abstract contract LedgerBase is TransientReentrancyGuard {
             // of the coin they hold, so a small vault does not take most of the interest. Both figures are flash-proof:
             // `saved` is the vault's assets less this block's deposits (a flash mint parked in the
             // vault for the call counts for nothing, and an empty vault stays empty), `supply` is THIS chain's
-            // circulating supply (totalSupply less flash loans in flight; bridged-in imdUSD included, other chains'
-            // excluded): each chain's vault splits only its own chain's interest.
+            // `circulating()`: the supply at this transaction's start, NOT `feeBase()` (a burn one transaction earlier
+            // raises the uptake, capped by `share`); bridged-in imdUSD included, other chains' excluded: each chain's vault
+            // splits only its own chain's interest.
             uint256 saved = ISavingsAssets(savings).settledAssets();
             uint256 supply = token.circulating();
             uint256 uptake = supply == 0 ? 0 : Math.mulDiv(saved, 1e18, supply);
@@ -306,8 +307,8 @@ abstract contract LedgerBase is TransientReentrancyGuard {
         return Math.mulDiv(amount, rate * RATE_COOLDOWN, YEAR * 1e18, Math.Rounding.Ceil);
     }
 
-    /// @dev F3's brake: new debt stops on every type while `unbacked()` exceeds the governed fraction of the circulating
-    /// supply. Cover (Treasury or anyone burning imdUSD against the hole) releases it.
+    /// @dev F3's brake: new debt stops on every type while `unbacked()` exceeds the governed fraction of the standing
+    /// supply (`ImdUSD.feeBase`). Cover (Treasury or anyone burning imdUSD against the hole) releases it.
     /// EXOTIC MARGIN: the hub's part is read less min(exoticMargin, the hub's exotic-row loss,
     /// the hub's part): exotic losses (bounded by the hub's exotic cap) brake the core only past the hub reserve plus the
     /// margin; this Ledger's own bad debt and the non-exotic rows' losses brake as before.
@@ -327,7 +328,15 @@ abstract contract LedgerBase is TransientReentrancyGuard {
             u += h;
         }
         if (u == 0) return;
-        uint256 allowed = Math.mulDiv(token.circulating(), params.unbackedBrake(), 1e18);
+        // Wave-6 hub J3: the supply the brake divides by is `feeBase()` (min of `circulating()` and the lowest supply standing
+        // at the start of a minting or burning transaction in the current and previous hour bucket), not `circulating()`: a
+        // hub mint (Migrator, stable module) one transaction earlier would otherwise lift the brake for the next transaction
+        // and be burned right after, also when it refills a fall inside the bucket (a review before wave 7). Supply counts once it
+        // has stood across a bucket boundary (1-2 h); supply that fell counts from the next transaction (braked sooner). A
+        // round trip inside ONE transaction (burn + re-mint, repay + re-borrow) leaves no trace; one split over two
+        // transactions is a fall that stood and brakes sooner for 1-2 h (claim, the fee-base rule: costs the griefer one upfront fee
+        // or the module's exit + mint fees, and the capital).
+        uint256 allowed = Math.mulDiv(token.feeBase(), params.unbackedBrake(), 1e18);
         if (u > allowed) revert Braked(u, allowed);
     }
 

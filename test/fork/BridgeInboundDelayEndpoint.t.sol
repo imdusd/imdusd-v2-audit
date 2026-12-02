@@ -227,7 +227,7 @@ contract BridgeInboundDelayEndpointForkTest is Test {
         g -= gasleft();
         console2.log("endpoint.lzReceive gas, queued and tripping:", g);
         assertLt(g, ENFORCED_GAS);
-        (, uint16 trips, bool tripped,,,,) = bridge.breakers(RH);
+        (, uint32 trips, bool tripped,,,,) = bridge.breakers(RH);
         assertTrue(tripped);
         assertEq(trips, 1);
         vm.warp(vm.getBlockTimestamp() + 30 days);

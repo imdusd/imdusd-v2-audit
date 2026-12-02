@@ -7,7 +7,13 @@ Yahoo's daily bars, and writes, per ticker, `<T>.bin` (rounds, events, nights, c
 
     python3 -I gen.py /path/to/recorded-rounds [--dump TICKER UTCDAY]
 
-THE MODEL here is an independent implementation of StockOracle.price() and of the keeper's duties
+THE MODEL here is an independent implementation of StockOracle.price() (C = the MEDIAN CLOSE, the
+median of the answers held at the 7 instants 5 min apart ending at the close; in session M = the median
+of the answers held at 5 instants 75 s apart ending now: under the soft line max(M, answer) once held (the soft line / the held median),
+above it min(answer, M, cap): a rise counts once held (the rise rule), unpriced while M is still under the line (the recovery rule:
+a recovery across it not yet held; the open rule: once a round printed at or after the open, unpriced while a round printed
+before the open holds any of the 5 instants); the step base moves at a checkpoint only past the last
+recorded change, wave-7 r1 D1) and of the keeper's duties
 (checkpoint at each close, sync after a multiplier change), with the calendar from the tz database (zoneinfo) and Yahoo's
 trading days, NOT from the contract's arithmetic. The Solidity test replays the same instants against the real contracts
 and must reproduce every value: the checksum of (instant, price or 0) per UTC day, and the summary figures.
@@ -29,24 +35,27 @@ EV = json.load(open(os.path.join(SRC, 'mult_events.json')))['events']
 MAX_ANSWER = 10**13
 MAX_AGE = 49 * 3600
 MAX_ROUNDS = 128
+SAMPLES, STEP = 7, 300  # the median close: 7 instants, 5 min apart, the last at the close
 OPEN_GRACE = 300
 EXT_GRACE = 900
 M = (1 << 256) - 1
 MULT = 1000003
-# (hours24, hold s, bound bps, up bps, down bps)
+DROP_SAMPLES, DROP_STEP = 5, 75  # the soft line / the held median: in session, below the SOFT line the median of the answers held at 5 instants 75 s apart
+HOLD_DROP = (DROP_SAMPLES - 1) * DROP_STEP
+# (hours24, hold s, bound bps, up bps, down bps, soft bps); soft == down: no held region (the soft line)
 CFG = {
-    'SPY': (True, 3600, 800, 1000, 2000),
-    'AAPL': (True, 3600, 1000, 2000, 3500),
-    'NVDA': (True, 3600, 1000, 2000, 3500),
-    'TSLA': (True, 3600, 1000, 2000, 3500),
-    'USO': (True, 7200, 1000, 2000, 3500),
-    'SPCX': (True, 7200, 1000, 2000, 3500),
-    'CRCL': (False, 0, 1000, 2000, 3500),
-    'MSTR': (False, 0, 1000, 2000, 3500),
-    'SGOV': (False, 0, 300, 100, 300),
+    'SPY': (True, 3600, 800, 1000, 2000, 2000),
+    'AAPL': (True, 3600, 1000, 2000, 3500, 3500),
+    'NVDA': (True, 3600, 1000, 2000, 3500, 3500),
+    'TSLA': (True, 3600, 1000, 2000, 3500, 3500),
+    'USO': (True, 7200, 1000, 2000, 3500, 3500),
+    'SPCX': (True, 7200, 1000, 2000, 3500, 3500),
+    'CRCL': (False, 0, 1000, 2000, 6000, 3500),  # DOWN per market, SOFT = the old line
+    'MSTR': (False, 0, 1000, 2000, 6000, 3500),
+    'SGOV': (False, 0, 300, 100, 1200, 300),
     # CRCL and MSTR "if run as 24-hour" (the 2026-10-20 night)
-    'CRCL24': (True, 7200, 1000, 2000, 3500),
-    'MSTR24': (True, 7200, 1000, 2000, 3500),
+    'CRCL24': (True, 7200, 1000, 2000, 6000, 3500),
+    'MSTR24': (True, 7200, 1000, 2000, 6000, 3500),
 }
 
 
@@ -99,13 +108,21 @@ def mult_at(t, ts):
 
 def run(name):
     t = name[:4] if name.endswith('24') else name
-    h24, HOLD, BOUND, UP, DOWN = CFG[name]
+    h24, HOLD, BOUND, UP, DOWN, SOFT = CFG[name]
     rows = sorted(R[t])  # by round id
     assert [r[0] & 0xFFFFFFFFFFFFFFFF for r in rows] == list(range(1, len(rows) + 1)), 'round ids'
     ts = [r[2] for r in rows]
     vs = [r[1] for r in rows]
     assert all(ts[i] <= ts[i + 1] for i in range(len(ts) - 1)), 'monotonic'
     valid = lambda a: 0 < a <= MAX_ANSWER
+
+    def median_close(lc):
+        """checkpoint(): the median of the answers held at the 7 sample instants, or None (no round / an invalid one / more
+        than MAX_ROUNDS steps forward from the first sample's round)."""
+        held = [bisect.bisect_right(ts, lc - (SAMPLES - 1 - j) * STEP) for j in range(SAMPLES)]
+        if held[0] == 0 or held[-1] - held[0] > MAX_ROUNDS or not all(valid(vs[i - 1]) for i in held):
+            return None
+        return sorted(vs[i - 1] for i in held)[SAMPLES // 2]
     events = sorted((e for e in EV if e['t'] == t), key=lambda e: e['ts'])
     # nights: every regular close in range, the next regular open, Yahoo's close and next open as token prices (1e8)
     ds = [d for d in daily(t)]
@@ -115,7 +132,7 @@ def run(name):
         c, o = WCLOSE[k], WOPEN[k + 1]
         if c < ts[0] - 4 * 86400 or c > ts[-1]:
             continue
-        cr = bisect.bisect_right(ts, c)  # the round held at the close (1-based; 0 = none)
+        cr = bisect.bisect_right(ts, c - (SAMPLES - 1) * STEP)  # the round held at the FIRST sample instant (1-based; 0 none)
         d1 = TRADE[k + 1]
         if d in yahoo and d1 in yahoo:
             C = round(yahoo[d][2] * mult_at(t, c) / 1e18 * 1e8)
@@ -134,6 +151,7 @@ def run(name):
 
     # ---- replay
     seen = base = 10**18
+    synced_at = 0  # when the last change was recorded (wave-7 r1 D1: the step base moves only past it)
     sched = None  # the event scheduled and not yet recorded
     ei = 0
     storedT = storedA = 0
@@ -143,7 +161,8 @@ def run(name):
     day = None
     h = 0
     out = dict(evals=0, priced=0, closed=0, frozen=0, off_priced=0, worst_below_ppm=0, worst_above_ppm=0, max_reads=0,
-               checkpoints=0, syncs=0, first_priced=0, worst_below_at=None, worst_above_at=None, max_over_close_ppm=0)
+               checkpoints=0, syncs=0, first_priced=0, worst_below_at=None, worst_above_at=None, max_over_close_ppm=0,
+               rise_held_instants=0, rise_lag_max_ppm=0, rise_lag_at=None)
     points = sorted(set(ts) | set(range((first + 299) // 300 * 300, last + 1, 300)))
     for x in points:
         while n < len(ts) and ts[n] <= x:
@@ -156,6 +175,7 @@ def run(name):
         if sched is not None:
             if x >= sched['eff']:
                 seen = sched['new']
+                synced_at = x
                 step = (abs(seen - base) * 10**18 + base - 1) // base
                 assert step <= 10**16, 'every recorded step is small'
                 sched = None
@@ -167,10 +187,11 @@ def run(name):
         while ni + 1 < len(nights) and nights[ni + 1][0] <= x:
             ni += 1
         if ni >= 0 and storedT != nights[ni][0] and not frozen and valid(a):
-            cr = nights[ni][2]
-            if cr > 0 and valid(vs[cr - 1]):
-                storedT, storedA = nights[ni][0], vs[cr - 1]
-                base = seen
+            mc = median_close(nights[ni][0]) if nights[ni][2] > 0 else None
+            if mc is not None:
+                storedT, storedA = nights[ni][0], mc
+                if synced_at <= nights[ni][0] - (SAMPLES - 1) * STEP:  # the window began after the last recorded change
+                    base = seen
                 out['checkpoints'] += 1
         # price()
         p = 0
@@ -197,11 +218,15 @@ def run(name):
                 wstart = x if kind == 1 else x - HOLD
                 hi = a
                 inw = at > wstart
-                if c == 0 and at <= lc:
-                    c = a
+                need = SAMPLES if c == 0 else 0  # samples still to fill, newest first
+                samp = []
+                st = lambda j: lc - (SAMPLES - j) * STEP  # the instant of sample j - 1
+                while need and at <= st(need):
+                    samp.append(a)
+                    need -= 1
                 i = n - 1
                 cur = at
-                while (inw or c == 0) and why is None:
+                while (inw or need) and why is None:
                     if i == 0:
                         why = 'phase'
                         break
@@ -212,8 +237,8 @@ def run(name):
                     i -= 1
                     assert ts[i] <= cur
                     cur = ts[i]
-                    isclose = c == 0 and cur <= lc
-                    if inw or isclose:
+                    issample = need and cur <= st(need)
+                    if inw or issample:
                         if not valid(vs[i]):
                             why = 'answer'
                             break
@@ -221,14 +246,64 @@ def run(name):
                             hi = max(hi, vs[i])
                             if cur <= wstart:
                                 inw = False
-                        if isclose:
-                            c = vs[i]
+                        while need and cur <= st(need):
+                            samp.append(vs[i])
+                            need -= 1
+                if why is None and c == 0:
+                    c = sorted(samp)[SAMPLES // 2]
                 if why is None:
                     if kind == 1:
                         if a * 10000 < c * (10000 - DOWN):
                             why = 'below'
                         else:
-                            p = min(a, c * (10000 + UP) // 10000)
+                            # the soft line / the held median / the rise rule: M = the median of the answers held at x - i x DROP_STEP (i = 0..4;
+                            # the answer held at an instant = the last round printed at or before it), read at every
+                            # in-session price. Under the soft line: priced only when M is under it and not past DOWN, at
+                            # max(M, latest answer); above it: unpriced while M is under it (the recovery rule), else min(latest
+                            # answer, M, cap) (a rise counts once held).
+                            j = n - 1
+                            r2 = 0
+                            cur_a, cur_t = a, at
+                            smp = []
+                            for i_ in range(DROP_SAMPLES):
+                                s_ = x - i_ * DROP_STEP
+                                while cur_t > s_ and why is None:
+                                    if j == 0:
+                                        why = 'phase'
+                                        break
+                                    r2 += 1
+                                    if r2 > MAX_ROUNDS:
+                                        why = 'rounds'
+                                        break
+                                    j -= 1
+                                    if not valid(vs[j]):
+                                        why = 'answer'
+                                        break
+                                    cur_a, cur_t = vs[j], ts[j]
+                                if why is not None:
+                                    break
+                                smp.append(cur_a)
+                            if why is None and at >= opn and cur_t < opn:
+                                why = 'opengrace'  # the open rule: an in-session round printed, a pre-open one still holds a sample
+                            if why is None:
+                                m_ = sorted(smp)[DROP_SAMPLES // 2]
+                                if m_ * 10000 < c * (10000 - DOWN):
+                                    why = 'below'
+                                elif a * 10000 < c * (10000 - SOFT):
+                                    if m_ * 10000 >= c * (10000 - SOFT):
+                                        why = 'notheld'
+                                    else:
+                                        p = max(m_, a)
+                                elif m_ * 10000 < c * (10000 - SOFT):
+                                    why = 'risenotheld'  # the recovery rule: a recovery across the soft line not yet held: unpriced
+                                else:
+                                    p = min(a, m_, c * (10000 + UP) // 10000)
+                                    cap_ = c * (10000 + UP) // 10000
+                                    if p < min(a, cap_):  # the rise rule: the rise not yet held (the latest answer, capped, is higher)
+                                        lag = min(a, cap_) * 10**6 // p - 10**6
+                                        out['rise_held_instants'] += 1
+                                        if lag > out['rise_lag_max_ppm']:
+                                            out['rise_lag_max_ppm'], out['rise_lag_at'] = lag, x
                     elif abs(a - c) * 10000 > c * BOUND:
                         why = 'bound'
                     else:
@@ -245,8 +320,7 @@ def run(name):
                 out['first_priced'] = x
             if ni >= 0 and nights[ni][0] <= x < nights[ni][1]:  # off-session
                 out['off_priced'] += 1
-                cr = nights[ni][2]
-                assert p <= vs[cr - 1]
+                assert p <= median_close(nights[ni][0])
                 C, O = nights[ni][3], nights[ni][4]
                 if C:
                     dn = max(0, min(C, O) * 10**6 // p - 10**6)
@@ -270,6 +344,7 @@ def run(name):
     f = lambda x: dt.datetime.fromtimestamp(x, NY).strftime('%Y-%m-%d %a %H:%M') if x else None
     out['worst_below_at'] = f(out['worst_below_at'])
     out['worst_above_at'] = f(out['worst_above_at'])
+    out['rise_lag_at'] = f(out['rise_lag_at'])
     out['first_priced'] = f(out['first_priced'])
     out['rounds'] = len(ts)
     out['wrong_scale_rounds'] = sum(1 for v in vs if v > MAX_ANSWER)
@@ -300,4 +375,5 @@ if DUMP is None:
     for n, r in SUMMARY.items():
         print(f"{n:7}{r['evals']:6} {r['priced']:6} {r['off_priced']:6} {r['closed']:6} {r['frozen']:4} | "
               f"{r['worst_below_ppm']:6} ({r['worst_below_at']}) / {r['worst_above_ppm']:5} ({r['worst_above_at']}) | "
-              f"{r['max_reads']:3} | {r['first_priced']} | ckpt {r['checkpoints']} sync {r['syncs']}")
+              f"{r['max_reads']:3} | {r['first_priced']} | ckpt {r['checkpoints']} sync {r['syncs']} | "
+              f"rise held {r['rise_held_instants']} instants, lag max {r['rise_lag_max_ppm']} ppm ({r['rise_lag_at']})")

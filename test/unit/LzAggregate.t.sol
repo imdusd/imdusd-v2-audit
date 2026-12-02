@@ -50,7 +50,10 @@ contract LzAggregateTest is Test {
         for (uint256 i; i < c.length; ++i) {
             (uint256 w,,) = _into(c[i].chainId);
             (uint256 seed, uint256 line) = _seed(c[i].chainId);
-            assertLe(w, seed, "what a forged stream mints before the Safe acts exceeds the chain's module seed");
+            // the launch rule: seed 0 and everything opens at launch, so rule A is judged against the chain line
+            // only. ACCEPTED: a forged stream caught within D can mint w into a chain with no module stables behind it (the toll
+            // wall and redemption hold ~$0.99, peg-stress replay); `seed` is reported, not enforced.
+            seed;
             assertLe(w, line, "... exceeds the chain line");
         }
         (uint256 e,,) = _into(LzChains.ETHEREUM);

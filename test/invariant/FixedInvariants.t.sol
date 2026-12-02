@@ -65,6 +65,7 @@ contract FixedInvariantsTest is FixedBase {
         emit log_named_uint("propose", h.ok(19));
         emit log_named_uint("apply", h.ok(20));
         emit log_named_uint("hub apply", h.ok(22));
+        emit log_named_uint("extends while an affirm was pending (the extension rule)", h.extendsAcrossApply());
         assertGt(h.ok(0), 25, "opens");
         assertGt(h.ok(3), 5, "partial repays");
         assertGt(h.ok(4), 5, "full repays");

@@ -220,6 +220,16 @@ contract AuditD1StableVaultTest is StableBase {
         assertEq(mod.legIndex(USDC), 3, "the stable now points at its new leg");
         assertEq(mod.reserve(USDC), 20_000e6, "the old idle balance is the new leg's reserve");
         assertEq(mod.assets(), assetsBefore, "and is not counted twice");
+        // Wave-6 stable J5: the relisted leg starts halted while the row owes the old leg's loss; poke restores that loss from
+        // the reserve the new leg inherited, then REOPEN (which needs the row to owe nothing) opens it.
+        assertTrue(mod.leg(2).halted, "a relisting starts halted");
+        vm.prank(bob);
+        vm.expectRevert(StableModule.MintClosed.selector);
+        mod.mint(USDC, 1_000e6, 0, bob);
+        mod.poke(USDC);
+        (uint256 owed,) = hub.lossOf(address(mod));
+        assertEq(owed, 0, "the old loss is restored from the inherited reserve");
+        _govern(abi.encode(REOPEN | 2));
         assertGt(_mint(bob, USDC, 1_000e6), 0, "the stable mints again");
     }
 }
@@ -268,10 +278,8 @@ contract AuditD1StableRecoveredLossTest is StableBase {
         assertEq(usd.balanceOf(address(mod)), 19_000e18);
         uint256 supply = usd.totalSupply();
         uint256 minted0 = mod.mintedOf(USDC);
-        vm.prank(stranger);
-        uint256 left = mod.settleLoss();
-        assertEq(left, bad - 19_000e18, "the kept imdUSD burns against the module's own loss");
-        // a review before wave 6: anyone's poke of the leg turns the rest back into outstanding from the value the leg owns.
+        // `settleLoss()` was removed for size (wave-6 swarm fixes): anyone's poke of the leg burns the kept imdUSD against the
+        // module's own loss and (wave-6 D2/D3) turns the rest back into outstanding from the value the leg owns.
         vm.prank(stranger);
         mod.poke(USDC);
         assertEq(usd.balanceOf(address(mod)), 0);

@@ -70,7 +70,23 @@ contract StockOracleTest is StockOracleBase {
             _unpriced(oReg, StockOracle.BadAnswer.selector);
             _unpriced(o24, StockOracle.BadAnswer.selector);
         }
-        _print(monOpen + 20 minutes, int256(MAX_ANSWER));
+        // each garbage round alone (the rise rule: the in-session window walk also refuses a bad round it reads, so the latest
+        // round's own check is tested where no other round is in the window)
+        for (uint256 i; i < 4; ++i) {
+            uint256 t = monOpen + 30 minutes + i * 10 minutes;
+            _print(t, bad[i]);
+            vm.warp(t + 6 minutes);
+            _unpriced(oReg, StockOracle.BadAnswer.selector);
+            _unpriced(o24, StockOracle.BadAnswer.selector);
+        }
+        _print(monOpen + 80 minutes, P); // the bad rounds leave the window again
+        _print(monOpen + 81 minutes, int256(MAX_ANSWER));
+        // the rise rule: in session every price reads the answers held over the last HOLD_DROP, so a garbage round still held
+        // at one of those instants keeps the market unpriced (fail closed) until it has left the window
+        _print(monOpen + 90 minutes, bad[2]);
+        _print(monOpen + 90 minutes + 30, int256(MAX_ANSWER));
+        _unpriced(oReg, StockOracle.BadAnswer.selector);
+        _at(monOpen + 96 minutes);
         // MAX_ANSWER itself is an answer; it is far above the session clamp
         assertEq(_priced(oReg), uint256(P) * 12 / 10);
         // a broken feed reverts
@@ -78,46 +94,49 @@ contract StockOracleTest is StockOracleBase {
         _unpriced(oReg, StockOracle.BadRound.selector);
     }
 
+    /// Every case is checked (a review before wave 7): under `vm.expectRevert` + `new StockOracle(c)` this suite stopped
+    /// after the first case (a mutant removing `down >= BPS` survived); `_refused` uses try/catch.
     function test_O1_badConfigRefused() public {
         StockOracle.Config memory c = _cfg(true);
         c.bound = 0;
-        vm.expectRevert(StockOracle.BadConfig.selector);
-        new StockOracle(c);
+        _refused(c);
         c = _cfg(true);
         c.hold = 0;
-        vm.expectRevert(StockOracle.BadConfig.selector);
-        new StockOracle(c);
+        _refused(c);
         c = _cfg(false);
         c.hold = 1;
-        vm.expectRevert(StockOracle.BadConfig.selector);
-        new StockOracle(c);
+        _refused(c);
         c = _cfg(true);
         c.down = 10_000;
-        vm.expectRevert(StockOracle.BadConfig.selector);
-        new StockOracle(c);
+        _refused(c);
         c = _cfg(true);
         c.token = address(loan); // no registry, no multiplier
-        vm.expectRevert(StockOracle.BadConfig.selector);
-        new StockOracle(c);
+        _refused(c);
         c = _cfg(true);
         c.calendar = address(0xCA1);
-        vm.expectRevert(StockOracle.BadConfig.selector);
-        new StockOracle(c);
+        _refused(c);
         c = _cfg(true);
         c.maxAnswer = 0;
-        vm.expectRevert(StockOracle.BadConfig.selector);
-        new StockOracle(c);
+        _refused(c);
         c = _cfg(true);
         c.loanToken = address(new MockDecimals(2)); // 36 + 2 - 18 - 8 >= 0 is fine
         new StockOracle(c);
         c.feed = address(new MockPhasedFeed(30)); // 18 + 30 > 38
-        vm.expectRevert(StockOracle.BadConfig.selector);
-        new StockOracle(c);
+        _refused(c);
+    }
+
+    function _refused(StockOracle.Config memory c) internal {
+        try new StockOracle(c) returns (StockOracle) {
+            revert("constructed");
+        } catch (bytes memory e) {
+            assertEq(bytes4(e), StockOracle.BadConfig.selector);
+        }
     }
 
     // ================================================================== O2: the session, both directions
 
-    /// O2: in session the price is the latest answer inside [C(1-DOWN), C(1+UP)], the clamp above it, unpriced below it.
+    /// O2: in session the price is the latest answer inside [C(1-DOWN), C(1+UP)], the clamp above it, unpriced below it; a
+    /// rise above the held answer counts only once held (the rise rule: 2 x DROP_STEP = 150 s), a fall at once.
     function testFuzz_O2_sessionFollowsClampsOrRefuses(uint256 answer, uint256 when, bool hours24, bool stored) public {
         StockOracle o = hours24 ? o24 : oReg;
         _print(friOpen + 1 hours, P);
@@ -127,29 +146,40 @@ contract StockOracleTest is StockOracleBase {
             o.checkpoint(feed.latestId());
         }
         answer = bound(answer, 1, uint256(P) * 3);
-        when = bound(when, monOpen, monClose - 1);
+        _print(monOpen, P); // the open's first round (the open rule: an in-session round holds every sample from open + 300 s)
+        when = bound(when, monOpen + 5 minutes, monClose - 151);
         _print(when, int256(answer));
         (bool ok, uint256 v, bytes4 why) = _try(o);
         uint256 c = uint256(P);
         if (answer * 10_000 < c * (10_000 - DOWN)) {
             assertFalse(ok, "below the range is unpriced");
             assertEq(why, StockOracle.BelowRange.selector);
-        } else if (answer > c * (10_000 + UP) / 10_000) {
+            return;
+        }
+        assertEq(v, answer < c ? answer : c, "at the print: a fall at once, a rise not before it is held");
+        _at(when + 150);
+        v = _priced(o);
+        if (answer > c * (10_000 + UP) / 10_000) {
             assertEq(v, c * (10_000 + UP) / 10_000, "above the range is clamped");
         } else {
-            assertEq(v, answer, "inside the range the latest answer is the price");
+            assertEq(v, answer, "inside the range the latest answer, held, is the price");
         }
     }
 
     function test_O2_exactEdges() public {
         _print(friOpen + 1 hours, P);
-        _print(monOpen + 1, P * 65 / 100); // exactly C x (1 - 35%)
+        _print(monOpen, P); // the open rule: every sample instant is held in session from monOpen + 300 s
+        uint256 t0 = monOpen + 5 minutes;
+        _print(t0 + 1, P * 65 / 100); // exactly C x (1 - 35%)
         assertEq(_priced(oReg), uint256(P) * 65 / 100, "an honest fall of DOWN is followed at once");
-        _print(monOpen + 2, P * 65 / 100 - 1);
+        _print(t0 + 2, P * 65 / 100 - 1);
         _unpriced(oReg, StockOracle.BelowRange.selector);
-        _print(monOpen + 3, P * 120 / 100);
-        assertEq(_priced(oReg), uint256(P) * 120 / 100);
-        _print(monOpen + 4, P * 120 / 100 + 1);
+        _print(t0 + 3, P * 120 / 100);
+        assertEq(_priced(oReg), uint256(P), "the rise rule: a rise is not priced before it is held");
+        _at(t0 + 3 + 150);
+        assertEq(_priced(oReg), uint256(P) * 120 / 100, "held at 3 of 5 instants: priced");
+        _print(t0 + 4 + 150, P * 120 / 100 + 1);
+        _at(t0 + 4 + 300);
         assertEq(_priced(oReg), uint256(P) * 120 / 100, "no value above C x (1 + UP) is lent against");
     }
 
@@ -251,6 +281,21 @@ contract StockOracleTest is StockOracleBase {
         for (i = m; i > 0 && mT[i - 1] > at; --i) {}
     }
 
+    /// @dev The median close of `lastClose` among the first `m` rounds: the median of the answers held at the 7 instants
+    /// 5 min apart ending at the close (false: a sample has no round or an invalid one).
+    function _medianClose(uint256 lastClose, uint256 m) internal view returns (bool, uint256) {
+        uint256[7] memory v;
+        for (uint256 k; k < 7; ++k) {
+            uint256 i = _heldAt(lastClose - (6 - k) * 5 minutes, m);
+            if (i == 0 || !_valid(mA[i - 1])) return (false, 0);
+            v[k] = uint256(mA[i - 1]);
+        }
+        for (uint256 i = 1; i < 7; ++i) {
+            for (uint256 k = i; k > 0 && v[k - 1] > v[k]; --k) (v[k - 1], v[k]) = (v[k], v[k - 1]);
+        }
+        return (true, v[3]);
+    }
+
     function _model(uint256 ts, uint256 m, bool hours24) internal view returns (bool, uint256) {
         int256 a = mA[m - 1];
         uint256 at = mT[m - 1];
@@ -290,14 +335,29 @@ contract StockOracleTest is StockOracleBase {
             lastClose = tueClose;
         }
         if (!regular && !hours24) return (false, 0);
-        uint256 ci = _heldAt(lastClose, m);
+        (bool cok, uint256 c) = _medianClose(lastClose, m);
         if (regular) {
             if (at < open && ts < open + 5 minutes) return (false, 0);
-            if (ci == 0 || !_valid(mA[ci - 1])) return (false, 0);
-            uint256 c = uint256(mA[ci - 1]);
+            if (!cok) return (false, 0);
             if (uint256(a) * 10_000 < c * (10_000 - DOWN)) return (false, 0);
+            // M: the median of the answers held at ts - k x 75 s (k = 0..4); every round walked through must be valid
+            uint256 oldest = _heldAt(ts - 300, m);
+            if (oldest == 0) return (false, 0);
+            for (uint256 i = oldest; i <= m; ++i) {
+                if (!_valid(mA[i - 1])) return (false, 0);
+            }
+            // the open rule: once a round printed at or after the open, no round printed before it may hold a sample instant
+            if (at >= open && mT[oldest - 1] < open) return (false, 0);
+            uint256[5] memory s;
+            for (uint256 k; k < 5; ++k) s[k] = uint256(mA[_heldAt(ts - k * 75, m) - 1]);
+            for (uint256 i = 1; i < 5; ++i) {
+                for (uint256 k = i; k > 0 && s[k - 1] > s[k]; --k) (s[k - 1], s[k]) = (s[k], s[k - 1]);
+            }
+            if (s[2] * 10_000 < c * (10_000 - DOWN)) return (false, 0);
+            // SOFT == DOWN here (no held region): min(answer, M, cap) (the rise rule)
             uint256 cap = c * (10_000 + UP) / 10_000;
-            return (true, uint256(a) < cap ? uint256(a) : cap);
+            uint256 v = uint256(a) < s[2] ? uint256(a) : s[2];
+            return (true, v < cap ? v : cap);
         }
         if (ts < start + 15 minutes) return (false, 0);
         // the highest answer held in [ts - HOLD, ts]
@@ -308,8 +368,8 @@ contract StockOracleTest is StockOracleBase {
             if (!_valid(mA[i - 1])) return (false, 0);
             if (uint256(mA[i - 1]) > h) h = uint256(mA[i - 1]);
         }
-        if (ci == 0 || !_valid(mA[ci - 1])) return (false, 0);
-        uint256 cc = uint256(mA[ci - 1]);
+        if (!cok) return (false, 0);
+        uint256 cc = c;
         uint256 diff = uint256(a) > cc ? uint256(a) - cc : cc - uint256(a);
         if (diff * 10_000 > cc * BOUND) return (false, 0);
         return (true, h < cc ? h : cc);
@@ -337,7 +397,7 @@ contract StockOracleTest is StockOracleBase {
         vm.warp(ts);
         (bool ok, uint256 v,) = _try(o24);
         if (!ok) return;
-        uint256 c = uint256(mA[_heldAt(monClose, m) - 1]);
+        (, uint256 c) = _medianClose(monClose, m);
         uint256 high;
         for (uint256 i = _heldAt(ts - HOLD, m); i <= m; ++i) {
             if (uint256(mA[i - 1]) > high) high = uint256(mA[i - 1]);
@@ -363,11 +423,18 @@ contract StockOracleTest is StockOracleBase {
         _at(monOpen + 5 minutes);
         assertEq(_priced(oReg), uint256(P), "5 minutes in: the standing answer prices, nobody called anything");
         assertEq(oReg.closeTime(), 0, "no checkpoint was needed");
-        // an in-session print prices at once
+        // an in-session rise prices once held (the rise rule: 2 x DROP_STEP), a fall at once
         _at(tueOpen);
         _unpriced(oReg, StockOracle.OpenGrace.selector);
         _print(tueOpen + 1, 101e8);
+        // the open rule: once a round prints in session, no price until it holds every sample instant (its print + 300 s)
+        _unpriced(oReg, StockOracle.OpenGrace.selector);
+        _at(tueOpen + 1 + 300 - 1);
+        _unpriced(oReg, StockOracle.OpenGrace.selector);
+        _at(tueOpen + 1 + 300);
         assertEq(_priced(oReg), 101e8);
+        _print(tueOpen + 400, 99e8);
+        assertEq(_priced(oReg), 99e8, "a fall at once");
     }
 
     function test_O5_beyondMaxRounds_oneCheckpointByAnyone() public {
@@ -379,6 +446,9 @@ contract StockOracleTest is StockOracleBase {
         _unpriced(oReg, StockOracle.NoClose.selector); // 129 reads would be needed
         vm.prank(stranger);
         oReg.checkpoint(uint80(1 << 64 | 1));
+        // the open rule: the first in-session round (monOpen + 6 min) prices once it holds every sample instant
+        _unpriced(oReg, StockOracle.OpenGrace.selector);
+        _at(monOpen + 6 minutes + 300);
         assertEq(_priced(oReg), uint256(P) + 129, "one permissionless checkpoint restores the price");
         assertEq(oReg.closeAnswer(), uint256(P));
         assertEq(oReg.closeTime(), friClose);
@@ -440,6 +510,8 @@ contract StockOracleTest is StockOracleBase {
         _unpriced(oReg, StockOracle.Closed.selector);
         // Wednesday prices against MONDAY's close answer (a real held answer; governance supplied none)
         _print(wedStart + 13 hours + 31 minutes, 99e8);
+        _unpriced(oReg, StockOracle.OpenGrace.selector); // the open rule: from 09:36
+        _at(wedStart + 13 hours + 36 minutes);
         assertEq(_priced(oReg), 99e8);
         // Thanksgiving 2026-11-26: no window; the day after closes at 13:00
         uint256 thu = cal.daysFromCivil(2026, 11, 26) * 1 days + 5 hours; // midnight New York (EST)
@@ -479,7 +551,10 @@ contract StockOracleTest is StockOracleBase {
         feed.pushAt(P, monOpen + 10 minutes + 1);
         _unpriced(oReg, StockOracle.BadTime.selector);
         feed.pushAt(P, monOpen + 10 minutes);
-        assertEq(_priced(oReg), uint256(P));
+        // the rise rule: the undated / future-dated rounds stand inside the last HOLD_DROP: in session unpriced (fail closed)
+        _unpriced(oReg, StockOracle.BadRound.selector);
+        _at(monOpen + 15 minutes);
+        assertEq(_priced(oReg), uint256(P), "once they have left the window");
         // a feed with no round at all
         StockOracle.Config memory c = _cfg(false);
         c.feed = address(new MockPhasedFeed(8));
@@ -639,12 +714,13 @@ contract StockOracleTest is StockOracleBase {
 
     // ================================================================== the close checkpoint
 
-    /// Every wrong round id is refused; the right one is accepted from any caller at any time until the next close.
-    function testFuzz_checkpoint_onlyTheCloseRound(uint256 pick, uint256 when, address caller) public {
-        // rounds 1..12; round 6 is the one held at Monday's close
+    /// Every wrong round id is refused; the right one (held at the FIRST sample instant, close - 30 min) is accepted from
+    /// any caller at any time until the next close, and stores the median close.
+    function testFuzz_checkpoint_onlyTheFirstSampleRound(uint256 pick, uint256 when, address caller) public {
+        // rounds 1..12; round 7 is held at Monday 15:30 (the first sample instant), round 8 from 15:59:59
         for (uint256 i; i < 6; ++i) _print(friOpen + 1 hours + i * 1 hours, P + int256(i));
         _print(monOpen + 1 hours, 105e8 + 6);
-        _print(monClose - 1, 106e8); // round 8: printed one second before the close
+        _print(monClose - 1, 106e8); // round 8: printed one second before the close: one sample of seven
         for (uint256 i; i < 4; ++i) _print(monClose + 1 + i * 30 minutes, 107e8 + int256(i));
         when = bound(when, monClose + 2 hours, tueClose - 1);
         _at(when);
@@ -652,25 +728,25 @@ contract StockOracleTest is StockOracleBase {
         vm.assume(caller != address(0));
         vm.prank(caller);
         try o24.checkpoint(id) {
-            assertEq(uint64(id), 8, "only the round held at the close");
-            assertEq(o24.closeAnswer(), 106e8);
+            assertEq(uint64(id), 7, "only the round held at the first sample instant");
+            assertEq(o24.closeAnswer(), 105e8 + 6, "the median: six samples of round 7, one of round 8");
             assertEq(o24.closeTime(), monClose);
         } catch {
-            assertTrue(uint64(id) != 8, "the right round was refused");
+            assertTrue(uint64(id) != 7, "the right round was refused");
         }
     }
 
     function test_checkpoint_edges() public {
         _print(friOpen + 1 hours, P);
-        // before the next round exists, the latest round is the close round
+        // before the next round exists, the latest round holds every sample
         _at(friClose);
         o24.checkpoint(uint80(1 << 64 | 1));
         assertEq(o24.closeTime(), friClose);
-        // a round printed exactly at the close is the one held at the close
+        // a round printed exactly at the close is the one held at the close (one sample of seven)
         _print(monClose, 102e8); // round 2
         _print(monClose + 1, 103e8); // round 3
         vm.expectRevert(StockOracle.BadRound.selector);
-        o24.checkpoint(uint80(1 << 64 | 1));
+        o24.checkpoint(uint80(1 << 64 | 2)); // printed after the first sample instant
         vm.expectRevert(StockOracle.BadRound.selector);
         o24.checkpoint(uint80(1 << 64 | 3));
         vm.expectRevert(StockOracle.BadRound.selector);
@@ -679,42 +755,55 @@ contract StockOracleTest is StockOracleBase {
         o24.checkpoint(uint80(2 << 64 | 1)); // no such phase
         vm.expectRevert(StockOracle.BadRound.selector);
         o24.checkpoint(0);
-        o24.checkpoint(uint80(1 << 64 | 2));
-        assertEq(o24.closeAnswer(), 102e8);
+        o24.checkpoint(uint80(1 << 64 | 1));
+        assertEq(o24.closeAnswer(), uint256(P), "six samples of $100, one of $102");
+        assertEq(o24.closeTime(), monClose);
         // on the weekend and later the close stays provable
         _at(tueStart + 5 hours);
-        oReg.checkpoint(uint80(1 << 64 | 2));
+        oReg.checkpoint(uint80(1 << 64 | 1));
         assertEq(oReg.closeTime(), monClose);
         // refused while frozen
         token.setPaused(true);
         vm.expectRevert(StockOracle.Frozen.selector);
-        o24.checkpoint(uint80(1 << 64 | 2));
+        o24.checkpoint(uint80(1 << 64 | 1));
         token.setPaused(false);
-        // a garbage answer is never stored
+        // a garbage answer that holds a sample is never stored
         feed.setRound(1, 2, 0, monClose);
         vm.expectRevert(StockOracle.BadAnswer.selector);
-        o24.checkpoint(uint80(1 << 64 | 2));
-    }
-
-    function test_checkpoint_oldPhaseNeedsTheNextPhaseToStartAfterTheClose() public {
-        _print(friOpen + 1 hours, P); // phase 1 round 1
-        _print(monClose - 10, 101e8); // phase 1 round 2: held at Monday's close
-        feed.newPhase();
-        _print(monClose + 5, 102e8); // phase 2 round 1: after the close
-        _at(monClose + 1 hours);
+        o24.checkpoint(uint80(1 << 64 | 1));
+        // a hole on the way is refused
+        feed.setRound(1, 2, 0, 0);
         vm.expectRevert(StockOracle.BadRound.selector);
         o24.checkpoint(uint80(1 << 64 | 1));
-        o24.checkpoint(uint80(1 << 64 | 2)); // the last round of the old phase
-        assertEq(o24.closeAnswer(), 101e8);
-        // if the new phase began BEFORE the close, the old phase's rounds do not qualify
-        _print(tueClose - 5, 103e8); // phase 2 round 2: held at Tuesday's close
+    }
+
+    /// Phases: the walk forward follows the proxy into the next phase from its first round; an old phase's round counts
+    /// only while the next phase has not begun.
+    function test_checkpoint_walksAcrossAProxyPhaseChange() public {
+        _print(friOpen + 1 hours, P); // phase 1 round 1
+        _print(monClose - 20 minutes, 101e8); // phase 1 round 2: held 15:40 .. (samples 15:40, 15:45)
         feed.newPhase();
-        feed.pushAt(104e8, tueClose - 1); // phase 3 round 1, dated before the close
+        _print(monClose - 12 minutes, 102e8); // phase 2 round 1: samples 15:50, 15:55, 16:00
+        _at(monClose + 1 hours);
+        vm.expectRevert(StockOracle.BadRound.selector);
+        o24.checkpoint(uint80(1 << 64 | 2)); // printed after the first sample instant
+        o24.checkpoint(uint80(1 << 64 | 1));
+        // samples: 100, 100, 100 (15:30, 15:35), 101, 101, 102, 102 -> sorted 100,100,101,101,102,102 + one 100
+        assertEq(o24.closeAnswer(), 101e8);
+        // a round of an old phase printed AFTER the next phase began is not the proxy's answer
+        _print(tueClose - 40 minutes, 103e8); // phase 2 round 2: held at Tuesday 15:30
+        feed.pushAt(150e8, tueClose - 20 minutes); // phase 2 round 3: the old aggregator prints on after the switch
+        feed.newPhase();
+        feed.pushAt(104e8, tueClose - 25 minutes); // phase 3 round 1 at 15:35
         _at(tueClose + 1 hours);
         vm.expectRevert(StockOracle.BadRound.selector);
+        o24.checkpoint(uint80(3 << 64 | 1)); // printed after the first sample instant
         o24.checkpoint(uint80(2 << 64 | 2));
-        o24.checkpoint(uint80(3 << 64 | 1));
+        // 15:30 -> 103, 15:35 .. 16:00 -> 104 (phase 2 round 3 is skipped: phase 3 had begun); counted, it would be 150
         assertEq(o24.closeAnswer(), 104e8);
+        // Monday's round is not held at Tuesday 15:30
+        vm.expectRevert(StockOracle.BadRound.selector);
+        o24.checkpoint(uint80(1 << 64 | 2));
     }
 
     /// The stored close is used only for the close it was stored for; otherwise the walk, or NoClose.
@@ -723,11 +812,14 @@ contract StockOracleTest is StockOracleBase {
         _at(friClose);
         oReg.checkpoint(feed.latestId());
         _print(monOpen + 1 hours, 104e8);
+        _at(monOpen + 1 hours + 300); // the open rule: the first in-session round holds every sample instant
         assertEq(_priced(oReg), 104e8);
         // Tuesday: the stored close is Friday's; the walk finds Monday's (104), so a 60 answer is below the range
         _print(tueOpen + 1, 67e8);
         _unpriced(oReg, StockOracle.BelowRange.selector); // 67 < 104 x 0.65 = 67.6, though 67 > 100 x 0.65
         _print(tueOpen + 2, 68e8);
+        _unpriced(oReg, StockOracle.OpenGrace.selector); // the open rule
+        _at(tueOpen + 2 + 300);
         assertEq(_priced(oReg), 68e8);
     }
 

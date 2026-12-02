@@ -350,7 +350,7 @@ contract StableModuleTest is StableBase {
         // To the last unit.
         _redeem(alice, USDC, mod.maxRedeem(USDC));
         assertEq(mod.liquid(USDC), 0, "any size up to the liquid reserve");
-        vm.expectRevert(StableModule.Empty.selector);
+        vm.expectRevert(abi.encodeWithSelector(StableModule.ExceedsLiquid.selector, uint256(0)));
         vm.prank(alice);
         mod.redeem(USDC, 1e18, 0, alice);
     }
@@ -431,7 +431,7 @@ contract StableModuleTest is StableBase {
         _mint(bob, USDS, 20_000e18);
         usdc.setFrozen(address(mod), true);
         assertEq(mod.liquid(USDC), 0, "a frozen balance is not liquid");
-        vm.expectRevert(StableModule.Empty.selector);
+        vm.expectRevert(abi.encodeWithSelector(StableModule.ExceedsLiquid.selector, uint256(0)));
         vm.prank(alice);
         mod.redeem(USDC, 100e18, 0, alice);
         mod.poke(USDC);
@@ -517,10 +517,13 @@ contract StableModuleTest is StableBase {
         vault.setStuck(true);
         uint256 idle = usds.balanceOf(address(mod));
         assertEq(idle, 10_000e18);
-        // 11k asks for more than idle: the pull fails, so the liquid reserve IS idle; 11k costs more than all of it.
-        vm.expectRevert();
+        // 11k asks for more than idle: the pull fails, so the liquid reserve IS idle; 11k costs more than all of it. Wave-6
+        // stable J0: the exit returns 0 with nothing moved (a revert would undo the halt the refusal wrote) and the leg halts.
+        uint256 held = usd.balanceOf(alice);
         vm.prank(alice);
-        mod.redeem(USDS, 11_000e18, 0, alice);
+        assertEq(mod.redeem(USDS, 11_000e18, 0, alice), 0);
+        assertEq(usd.balanceOf(alice), held);
+        assertTrue(mod.leg(1).halted, "the refusal halted the leg");
         // Within idle (priced on idle after the failed pull): paid, at a fee above the quote's.
         (uint256 quoted,) = mod.quoteRedeem(USDS, 10_010e18);
         uint256 out = _redeem(alice, USDS, 10_010e18);
@@ -835,8 +838,13 @@ contract StableModuleTest is StableBase {
         IStableModule.LegConfig[] memory legs = new IStableModule.LegConfig[](2);
         legs[0] = _legUsdc();
         legs[1] = _legUsdc();
-        vm.expectRevert(StableModule.BadConfig.selector);
-        new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), governor, legs);
+        // try/catch, not vm.expectRevert + `new`: under dynamic test linking (Solar, forge 1.9's default) a reverting `new`
+        // ended the test there as a pass, so the later cases never ran (a review before wave 7).
+        try new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), governor, legs) returns (StableModule) {
+            revert("two legs of one stable built");
+        } catch (bytes memory e) {
+            assertEq(bytes4(e), StableModule.BadConfig.selector);
+        }
         legs = new IStableModule.LegConfig[](1);
         legs[0] = _legUsdc();
         StableModule fresh = new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), governor, legs);

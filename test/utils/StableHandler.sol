@@ -239,6 +239,15 @@ contract StableHandler is Test {
         StableModule.Leg memory l = mod.leg(leg % 2);
         vm.prank(u);
         try mod.redeem(stable, amount, 0, u) returns (uint256 out) {
+            if (out == 0) {
+                // Wave-6 stable J0: an exit that met a vault refusal and cannot be served as asked returns 0 with nothing
+                // moved, and the halt it wrote stands. Only a refusing vault may do this.
+                if (!(leg % 2 == 1 && vault.stuck())) _fail("J0: an exit returned 0 with no vault refusal");
+                if (!mod.leg(leg % 2).halted) _fail("J0: a refused exit left the leg open");
+                if (usd.balanceOf(u) != have) _fail("J0: a refused exit moved imdUSD");
+                _check();
+                return;
+            }
             ++redeems;
             paidIn[u] += amount;
             gotOut[u] += out * scale;

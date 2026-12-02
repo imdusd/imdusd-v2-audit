@@ -313,6 +313,63 @@ contract MorphoLenderTest is LenderBase {
         assertEq(_row().outstanding, _principal(0) + _principal(1) + _principal(2));
     }
 
+    /// P6 (a review before wave 7): a plain transfer to the lender is not an asset. Before the fix assets() counted
+    /// the balance, so a donation of the loss hid an unreported shortfall from the keeper's assets() >= outstanding check.
+    function test_P6_aDonationDoesNotHideAnUnreportedLoss() public {
+        _supply(0, 100_000e18);
+        _borrow(0, 100e18, 6_000e18);
+        _badDebtByOutsider(0, 40e36);
+        uint256 shortfall = _row().outstanding - lender.assets();
+        assertGt(shortfall, 2_000e18, "the unreported loss shows");
+        vm.prank(bob);
+        usd.transfer(address(lender), shortfall); // a donation of exactly the loss
+        assertEq(usd.balanceOf(address(lender)), shortfall);
+        assertEq(_row().outstanding - lender.assets(), shortfall, "still shows: the balance is not counted");
+        // settle reports it (the donation neither hides nor pays it), and the balance stays where it is
+        lender.settle(0);
+        (uint256 bad,) = hub.lossOf(address(lender));
+        assertGe(bad, shortfall);
+        assertEq(usd.balanceOf(address(lender)), shortfall, "no sweep: stuck, backs nothing");
+    }
+
+    /// The reserve-covered path through the lender (the covered-row rule): a Morpho loss is reported, the pooled reserve pays
+    /// it (covered_s, still counted in used_s, out of unbacked()), later interest restores it (hub.restore re-mints into the
+    /// reserve what it burned) and the lender burns as much; covered_s goes back to 0 and Σ principal == outstanding.
+    function test_L4_reserveCoveredLoss_restoredByInterest_coveredBackToZero() public {
+        _supply(0, 100_000e18);
+        _borrow(0, 100e18, 6_000e18);
+        faucet.mint(address(faucet), 5_000e18);
+        faucet.pay(5_000e18); // a reserve (paid in earlier)
+        uint256 used0 = _row().outstanding + _row().bad + _row().covered;
+        _badDebtByOutsider(0, 40e36);
+        uint256 lost = _row().outstanding - lender.assets();
+        lender.settle(0);
+        MinterHub.Spoke memory r = _row();
+        assertApproxEqAbs(r.covered, lost, 1, "the reserve paid the reported loss");
+        assertEq(r.bad, 0);
+        assertEq(hub.unbacked(), 0, "a covered loss is out of unbacked()");
+        assertEq(r.outstanding + r.bad + r.covered, used0, "used_s unchanged: it frees no room");
+        (uint256 owed,) = hub.lossOf(address(lender));
+        assertEq(owed, r.covered, "the spoke's own brake still sees it");
+        uint256 reserve1 = hub.reserve();
+        // interest: a borrower pays 10% a year on 60,000 for a year; settles harvest it
+        oracle[0].set(PX);
+        vm.startPrank(bob);
+        morpho.supplyCollateral(mp[0], 1_000e18, bob, "");
+        morpho.borrow(mp[0], 60_000e18, 0, bob, bob);
+        vm.stopPrank();
+        _pass(365 days);
+        lender.settle(0);
+        r = _row();
+        assertEq(r.covered, 0, "covered_s back to 0");
+        assertEq(hub.totalCovered(), 0);
+        (owed,) = hub.lossOf(address(lender));
+        assertEq(owed, 0);
+        assertGe(hub.reserve(), reserve1 + lost - 1, "the reserve got back what it burned (plus its share of the rest)");
+        assertEq(r.outstanding, _principal(0) + _principal(1) + _principal(2), "Sum principal == outstanding");
+        assertLe(_principal(0), _claimStored(0));
+    }
+
     // ------------------------------------------------------------------ L5 loss bound
 
     /// Every market loses everything it lent: what the lender leaves unbacked is at most Sum principal, at most Sum caps.
@@ -427,6 +484,22 @@ contract MorphoLenderTest is LenderBase {
         vm.prank(stranger);
         lender.applyPending(k + 1);
         assertEq(_cap(1), 150_000e18);
+    }
+
+    /// P9: `cancel(kind)` never reverts; the no-argument `cancel()` reverts SeveralPending while two kinds are pending (an
+    /// incident batch uses `cancel(kind)`; documented in MorphoLender and GovernedByKind).
+    function test_gov_cancelKindNeverReverts_cancelReverts_whileSeveralPending() public {
+        vm.startPrank(governor);
+        lender.propose(abi.encode(RAISE_CAP, uint128(200_000e18)));
+        lender.propose(abi.encode(SET_ALLOCATOR, stranger));
+        vm.expectRevert(GovernedByKind.SeveralPending.selector);
+        lender.cancel();
+        lender.cancel(RAISE_CAP);
+        lender.cancel(RAISE_CAP); // nothing pending there: a no-op
+        lender.cancel(); // one pending: cancels it
+        lender.cancel(); // none: a no-op
+        vm.stopPrank();
+        assertEq(lender.pendingKinds(), 0);
     }
 
     function test_gov_allocatorChangeIs48h() public {

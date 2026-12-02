@@ -104,6 +104,7 @@ contract StockOracleForkTest is Test {
                 bound: bound,
                 up: 2_000,
                 down: 3_500,
+                soft: 3_500,
                 smallStep: 0.01e18,
                 maxAnswer: 1e13
             })
@@ -144,18 +145,34 @@ contract StockOracleForkTest is Test {
         vm.mockCall(feed, abi.encodeWithSignature("latestRoundData()"), abi.encode(id, int256(a), at, at, id));
     }
 
-    /// @dev An in-session instant, 6 minutes after the next regular open, with the real standing answer and the close stored.
+    /// @dev An in-session instant, 6 minutes after the next regular open, with the standing answer the proxy held then and the
+    /// median close stored. Time-independent: when that instant is earlier than the fork's head (the head is in session or
+    /// later the same day), `latestRoundData` is rewound to the round held then, so no round is dated in the future.
     function _toSession() internal returns (uint256 a) {
-        vm.warp(uint256(cal.nextOpen(vm.getBlockTimestamp())) + 6 minutes);
-        (uint80 id, uint256 answer,) = _latest(CL_NVDA);
-        oracle.checkpoint(_heldAt(CL_NVDA, id, cal.lastClose(vm.getBlockTimestamp())));
-        return answer;
+        uint256 ts = uint256(cal.nextOpen(vm.getBlockTimestamp())) + 6 minutes;
+        vm.warp(ts);
+        uint80 id = _rewindLatest(CL_NVDA, ts);
+        (a,) = _round(CL_NVDA, id);
+        oracle.checkpoint(_heldAt(CL_NVDA, id, cal.lastClose(ts) - 30 minutes));
     }
 
-    /// @dev A fresh in-session print (the answer is the scenario's; a real round would carry it the same way).
+    /// @dev Brute force: the median of the answers the real feed held at the 7 instants 5 min apart ending at `close`.
+    function _medianClose(address feed, uint80 from, uint256 close) internal view returns (uint256) {
+        uint256[7] memory v;
+        for (uint256 j; j < 7; ++j) (v[j],) = _round(feed, _heldAt(feed, from, close - (6 - j) * 5 minutes));
+        for (uint256 i = 1; i < 7; ++i) {
+            for (uint256 k = i; k > 0 && v[k - 1] > v[k]; --k) (v[k - 1], v[k]) = (v[k], v[k - 1]);
+        }
+        return v[3];
+    }
+
+    /// @dev A fresh in-session print (the answer is the scenario's; a real round would carry it the same way), after the
+    /// previous answer stood in session for the last 300 s (the open rule: once an in-session round prints, the price waits until
+    /// in-session rounds hold all 5 sample instants; the mocked previous round is that history).
     function _print(uint256 answer) internal {
-        (uint80 id,,) = _latest(CL_NVDA);
+        (uint80 id, uint256 prev,) = _latest(CL_NVDA);
         uint256 t = vm.getBlockTimestamp();
+        vm.mockCall(CL_NVDA, abi.encodeWithSignature("getRoundData(uint80)", id), abi.encode(id, int256(prev), t - 300, t - 300, id));
         vm.mockCall(CL_NVDA, abi.encodeWithSignature("latestRoundData()"), abi.encode(id + 1, int256(answer), t, t, id + 1));
     }
 
@@ -196,20 +213,32 @@ contract StockOracleForkTest is Test {
 
     /// The oracle at the instant of the feed's latest real round, and at the evening after the last close, against a
     /// brute-force read of the same rounds.
+    /// HARNESS (a review before wave 7): the oracle is built at the head and the test warps BACK into last evening.
+    /// For about a day after an issuer multiplier step is scheduled on a ticker (dividends: NVDA, SPY, TSLA), those instants
+    /// lie inside the scheduled window, where `frozen()` is true by design (the token reads two multipliers), so every
+    /// price() reverts Frozen(). Such a ticker is skipped (logged) and the next candidate taken: three tickers are checked
+    /// whenever three of the five have no pending step, and at least one always (else the run fails, saying why).
     function test_fork_F1_walkOnTheRealAggregatorMatchesBruteForce() public onFork {
-        address[3] memory tokens = [NVDA, RobinhoodConfig.TSLA, RobinhoodConfig.SPY];
-        address[3] memory feeds = [CL_NVDA, RobinhoodConfig.CL_TSLA, RobinhoodConfig.CL_SPY];
-        for (uint256 k; k < 3; ++k) {
+        address[5] memory tokens = [NVDA, RobinhoodConfig.TSLA, RobinhoodConfig.SPY, RobinhoodConfig.AAPL, RobinhoodConfig.USO];
+        address[5] memory feeds =
+            [CL_NVDA, RobinhoodConfig.CL_TSLA, RobinhoodConfig.CL_SPY, RobinhoodConfig.CL_AAPL, RobinhoodConfig.CL_USO];
+        uint256 lastClose = cal.lastClose(realNow);
+        uint256[3] memory when = [lastClose + 30 minutes, lastClose + 2 hours, lastClose + 3 hours + 59 minutes];
+        uint256 checked;
+        for (uint256 k; k < 5 && checked < 3; ++k) {
             StockOracle o = _oracle(tokens[k], feeds[k], true, 60 minutes, 1_000);
-            uint256 lastClose = cal.lastClose(realNow);
-            uint256[3] memory when = [lastClose + 30 minutes, lastClose + 2 hours, lastClose + 3 hours + 59 minutes];
+            if (_frozenAtAny(o, when)) {
+                emit log_named_address("F1: skipped (a multiplier step is scheduled at the tested instants: frozen)", tokens[k]);
+                continue;
+            }
+            ++checked;
             for (uint256 j; j < 3; ++j) {
                 uint256 t = when[j] > realNow ? realNow : when[j];
                 vm.warp(t);
                 uint80 id = _rewindLatest(feeds[k], t);
                 (uint256 a,) = _round(feeds[k], id);
-                // brute force: C = the answer held at the close; H = the highest held in [t - 60 min, t]
-                (uint256 c,) = _round(feeds[k], _heldAt(feeds[k], id, lastClose));
+                // brute force: C = the median close; H = the highest held in [t - 60 min, t]
+                uint256 c = _medianClose(feeds[k], id, lastClose);
                 uint256 h;
                 for (uint80 r = id;; --r) {
                     (uint256 ra, uint256 rat) = _round(feeds[k], r);
@@ -228,6 +257,18 @@ contract StockOracleForkTest is Test {
             }
             vm.clearMockedCalls();
         }
+        emit log_named_uint("F1: tickers checked", checked);
+        assertGt(checked, 0, "F1: every candidate ticker has a multiplier step scheduled at the tested instants");
+        vm.warp(realNow);
+    }
+
+    /// @dev True if `o` is frozen at any of the instants (each clamped to the head), as price() would see it there.
+    function _frozenAtAny(StockOracle o, uint256[3] memory when) internal returns (bool f) {
+        for (uint256 j; j < 3 && !f; ++j) {
+            vm.warp(when[j] > realNow ? realNow : when[j]);
+            f = o.frozen();
+        }
+        vm.warp(realNow);
     }
 
     function test_fork_liveStateAtTheHead() public onFork {
@@ -368,14 +409,35 @@ contract StockOracleForkTest is Test {
     /// not in the figure), on real aggregators. The
     /// instant is 19:59 New York on the last trading day (or the head if earlier); `latestRoundData` is answered by a
     /// cheatcode with the round the proxy held then, every `getRoundData` is the real proxy and aggregator.
+    /// HARNESS: as F1, a ticker with a multiplier step scheduled at the warped instant is frozen there by design; its part is
+    /// skipped (logged), NVDA's part takes the first of NVDA, TSLA, SPY, AAPL with none pending.
     function test_fork_F6_gas() public onFork {
         address feed = RobinhoodConfig.CL_MSTR; // the busiest feed
         uint256 lastClose = cal.lastClose(realNow);
         uint256 t = lastClose + 3 hours + 59 minutes;
         if (t > realNow) t = realNow;
         vm.warp(t);
+        if (_oracle(RobinhoodConfig.MSTR, feed, true, 60 minutes, 5_000).frozen()) {
+            emit log("F6: MSTR frozen at the tested instant (a multiplier step is scheduled): its walks are skipped");
+        } else {
+            _gasMstrWalks(feed, t, lastClose);
+        }
+        _gasTypical(feed, t, lastClose);
+        // in session (the next open + 6 minutes, the real standing answer, close stored): no round read beyond the latest
+        vm.clearMockedCalls();
+        vm.warp(uint256(cal.nextOpen(realNow)) + 6 minutes);
+        if (oracle.frozen()) {
+            emit log("F6: NVDA frozen at the next open (a multiplier step is scheduled): the in-session figure is skipped");
+            return;
+        }
+        vm.warp(realNow); // _toSession takes the next open from the clock
+        _toSession();
+        emit log_named_uint("gas price(), NVDA in session, close stored, real latestRoundData", _gas(oracle));
+    }
+
+    function _gasMstrWalks(address feed, uint256 t, uint256 lastClose) internal {
         uint80 id = _rewindLatest(feed, t);
-        uint80 closeId = _heldAt(feed, id, lastClose);
+        uint80 closeId = _heldAt(feed, id, lastClose - 30 minutes); // the median close's first sample
         uint256[5] memory walks = [uint256(1), 16, 64, 127, 128];
         for (uint256 i; i < 5; ++i) {
             (, uint256 at) = _round(feed, id - uint80(walks[i]));
@@ -394,19 +456,39 @@ contract StockOracleForkTest is Test {
                 o.price();
             }
         }
-        // typical: NVDA, 60-minute hold, close stored / not stored
+    }
+
+    function _gasTypical(address feed, uint256 t, uint256 lastClose) internal {
+        // typical: NVDA (or the first of TSLA, SPY, AAPL with no step pending), 60-minute hold, close stored / not stored
+        address[4] memory tk = [NVDA, RobinhoodConfig.TSLA, RobinhoodConfig.SPY, RobinhoodConfig.AAPL];
+        address[4] memory fd = [CL_NVDA, RobinhoodConfig.CL_TSLA, RobinhoodConfig.CL_SPY, RobinhoodConfig.CL_AAPL];
         vm.clearMockedCalls();
         vm.warp(t);
-        id = _rewindLatest(CL_NVDA, t);
-        StockOracle n = _oracle(NVDA, CL_NVDA, true, 60 minutes, 5_000);
-        emit log_named_uint("gas price(), NVDA off-session 60 min, close found by the walk", _gas(n));
-        n.checkpoint(_heldAt(CL_NVDA, id, lastClose));
-        emit log_named_uint("gas price(), NVDA off-session 60 min, close stored", _gas(n));
-        emit log_named_uint("gas checkpoint()", _gasCheckpoint(n, _heldAt(CL_NVDA, id, lastClose)));
-        // in session (the next open + 6 minutes, the real standing answer, close stored): no round read beyond the latest
+        for (uint256 i; i < 4; ++i) {
+            StockOracle n = _oracle(tk[i], fd[i], true, 60 minutes, 5_000);
+            if (n.frozen()) {
+                emit log_named_address("F6: skipped (a multiplier step is scheduled: frozen)", tk[i]);
+                continue;
+            }
+            uint80 id = _rewindLatest(fd[i], t);
+            emit log_named_address("F6: typical ticker", tk[i]);
+            emit log_named_uint("gas price(), off-session 60 min, close found by the walk", _gas(n));
+            emit log_named_uint("gas checkpoint() (median close, real rounds)", _gasCheckpoint(n, _heldAt(fd[i], id, lastClose - 30 minutes)));
+            emit log_named_uint("gas price(), off-session 60 min, close stored", _gas(n));
+            break;
+        }
+        // the busiest feed: the median close found by price()'s walk, and stored
+        StockOracle m = _oracle(RobinhoodConfig.MSTR, feed, true, 60 minutes, 5_000);
         vm.clearMockedCalls();
-        _toSession();
-        emit log_named_uint("gas price(), NVDA in session, close stored, real latestRoundData", _gas(oracle));
+        vm.warp(t);
+        if (m.frozen()) return; // logged above
+        uint80 mid = _rewindLatest(feed, t);
+        try m.price() {
+            emit log_named_uint("gas price(), MSTR off-session 60 min, median close found by the walk", vm.lastCallGas().gasTotalUsed);
+        } catch (bytes memory err) {
+            emit log_named_bytes("MSTR walk to the median close reverts (more than 128 rounds since 15:30)", err);
+        }
+        emit log_named_uint("gas checkpoint(), MSTR (busiest feed)", _gasCheckpoint(m, _heldAt(feed, mid, lastClose - 30 minutes)));
     }
 
     function _gasCheckpoint(StockOracle o, uint80 id) internal returns (uint256) {

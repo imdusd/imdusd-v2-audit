@@ -451,7 +451,8 @@ contract MinterHubTest is HubBase {
     function test_P9_lossIsSeenByTheCoreBrake() public {
         _borrow(alice, 500e18, 300_000e18);
         house.mint(carol, 60_000e18);
-        mod.mint(address(hub), 4_000e18); // a reserve of 4,000
+        mod.mint(address(mod), 4_000e18);
+        mod.pay(4_000e18); // a reserve of 4,000
         uint256 allowed = usd.totalSupply() * params.unbackedBrake() / 1e18; // 1% of supply
         assertEq(ledger.unbacked(), 0);
         _borrow(bob, 50e18, 1_000e18);
@@ -510,7 +511,8 @@ contract MinterHubTest is HubBase {
         house.mint(alice, 100_000e18);
         loss = bound(loss, 0, 120_000e18);
         reserveIn = bound(reserveIn, 0, 50_000e18);
-        mod.mint(address(hub), reserveIn);
+        mod.mint(address(mod), reserveIn);
+        mod.pay(reserveIn);
         uint256 supply = usd.totalSupply();
         uint256 moved = house.report(loss);
         uint256 fromReserve = moved < reserveIn ? moved : reserveIn;
@@ -590,7 +592,8 @@ contract MinterHubTest is HubBase {
         vm.prank(alice);
         hub.cover(HOUSE, 3_000e18);
         // Refused at propose while a mark stands, too.
-        mod.mint(address(hub), 5_000e18);
+        mod.mint(address(mod), 5_000e18);
+        mod.pay(5_000e18);
         vm.startPrank(governor);
         hub.cancel(0x03);
         hub.markLoss(MOD, 1);
@@ -615,7 +618,8 @@ contract MinterHubTest is HubBase {
         vm.prank(governor);
         vm.expectRevert(MinterHub.BadConfig.selector);
         hub.propose(abi.encode(uint8(0x01), uint128(EXOTIC + 1)));
-        mod.mint(address(hub), 10_000e18); // reserve 10,000 x 3
+        mod.mint(address(mod), 10_000e18);
+        mod.pay(10_000e18); // reserve 10,000 x 3
         vm.prank(governor);
         vm.expectRevert(MinterHub.BadConfig.selector);
         hub.propose(abi.encode(uint8(0x01), uint128(EXOTIC + 30_000e18 + 1)));
@@ -688,7 +692,8 @@ contract MinterHubTest is HubBase {
     /// repayment in the 48 h shortens it and never makes it fail or release room the row does not owe.
     function test_A_releaseCoveredIsClampedAtApply() public {
         house.mint(carol, 60_000e18);
-        mod.mint(address(hub), 4_000e18); // a reserve
+        mod.mint(address(mod), 4_000e18);
+        mod.pay(4_000e18); // a reserve
         house.report(10_000e18); // the reserve pays 4,000: covered
         assertEq(_r(HOUSE).covered, 4_000e18);
         _gov(abi.encode(uint8(0x60 | HOUSE), uint128(4_000e18)));
@@ -845,7 +850,8 @@ contract MinterHubTest is HubBase {
         // stranger call everything they can.
         evil.mint(address(evil), 100_000e18);
         evil.report(60_000e18);
-        mod.mint(address(hub), 1_000e18);
+        mod.mint(address(mod), 1_000e18);
+        mod.pay(1_000e18);
         vm.startPrank(governor);
         hub.freeze(HOUSE);
         hub.markLoss(MOD, 5e18);
