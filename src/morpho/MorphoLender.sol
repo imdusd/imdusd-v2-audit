@@ -50,9 +50,14 @@ interface IStockOracleReads {
 ///    supplier by up to a wei: that dust is reported too, then healed by the next interest harvest through `hub.cover`).
 ///  - L5 loss bound: the imdUSD the lender can leave unbacked is at most Σ principal_m <= Σ caps at the supplies.
 ///  - L6 interest never mints: interest is withdrawn from Morpho; only `supply` calls `hub.mint`.
+///  - FEE BASE (goal audit BFB-1, stated): a `withdraw` then a `supply` is a burn then a mint with no fee, so like the
+///    Migrator and a fee-free bridge path it lowers `ImdUSD.feeBase` (the core brake's base, the Redeemer's divisor) by the
+///    amount for 1-2 h, for gas only, bounded by Σ principal and the markets' idle liquidity. It only tightens (brakes sooner,
+///    redemption fees higher), the allocator is our keeper key or the Safe, and the keeper never cycles a row (the operator runbook, not public).
 ///
 /// Governance (`governor` = the Safe; GovernedByKind, 48 h, anyone applies): APPROVE a market with its cap, RAISE_CAP,
-/// SET_ALLOCATOR. Instant and never reverting on a valid index: `lowerCap` (0 = frozen), `revokeAllocator`, `cancel(kind)`;
+/// SET_ALLOCATOR. Instant and never reverting on a valid index: `lowerCap` (0 = frozen), `refuse(id)` (a pending or listed
+/// market withdrawn, in either order against a stranger's apply), `revokeAllocator`, `cancel(kind)`;
 /// each first drops the pending proposal that would loosen the same number, so no stranger's `applyPending` undoes it.
 /// The no-argument `cancel()` (GovernedByKind's one-slot convenience) REVERTS `SeveralPending` while two or more kinds are
 /// pending: an incident batch uses `cancel(kind)`, never `cancel()`.
@@ -244,6 +249,27 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
         if (cap < r.cap) {
             r.cap = cap;
             emit CapSet(index, cap);
+        }
+    }
+
+    /// @notice Withdraw market `id` at once, whichever side of a stranger's `applyPending(APPROVE)` this lands on (goal audit
+    /// GLP-4: `cancel(APPROVE)` after a stranger's apply was a silent no-op, the row then lived with its cap for good, and
+    /// `lowerCap` reverts while the row does not exist, so no single Safe transaction was right in both orders). A pending
+    /// APPROVE of `id` is dropped; a listed `id` is frozen (cap 0, its pending RAISE_CAP dropped; anyone's `pull` then takes
+    /// its principal out). Never reverts; does nothing for an id neither pending nor listed. Rows are never removed.
+    function refuse(Id id) external onlyGovernor {
+        Slot storage a = _slots[APPROVE];
+        if (a.eta != 0) {
+            (, MarketParams memory p,) = abi.decode(a.payload, (uint8, MarketParams, uint128));
+            if (Id.unwrap(_id(p)) == Id.unwrap(id)) _clear(APPROVE);
+        }
+        uint256 i = indexOf[id];
+        if (i != 0) {
+            _clear(uint8(RAISE_CAP + i - 1));
+            if (_rows[i - 1].cap != 0) {
+                _rows[i - 1].cap = 0;
+                emit CapSet(i - 1, 0);
+            }
         }
     }
 

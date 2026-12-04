@@ -32,7 +32,11 @@ PREV_ROUND = 'if (!ok || t1 == 0 || t1 > t0) revert BadRound();'
 PREV_ANS = 'if (ans1 <= 0 || uint256(ans1) < MIN_ANSWER || uint256(ans1) > MAX_ANSWER) revert BadAnswer();'
 GRACE = 'if (address(pulse) != address(0) && pulse.inGrace()) revert Grace();'
 S12 = 'test/unit/AuditS12StockFloor.t.sol'
-NOTYET = 'if (SESSION_ROUNDS && t1 < open) revert NotYet();'
+NOTYET = 'if (t0 <= syncedAt || (SESSION_ROUNDS && t1 < open && block.timestamp < open + SESSION_WAIT)) revert NotYet();'
+NOSR = NOTYET.replace(' || (SESSION_ROUNDS && t1 < open && block.timestamp < open + SESSION_WAIT)', '')
+G = 'test/unit/AuditGoalStocks.t.sol'
+STEP_SAT = 'uint256 step = base == 0 || diff > (type(uint256).max - base) / WAD'
+FLOOR = '            if (s < floor) s = floor;\n'
 JUMPL = 'if ((a0 > a1 ? a0 - a1 : a1 - a0) * BPS > a1 * JUMP) revert Jump();'
 MIN = 'return (a0 < a1 ? a0 : a1) * SCALE;'
 SETTLE = 'if (!pendingRelease && calendar.openTime(syncedAt, block.timestamp) >= STEP_SETTLE) baseMultiplier = seenMultiplier;'
@@ -69,11 +73,29 @@ MUTANTS = [
     ('R4 previous undated (latest check)', O, PREV_ROUND, 'if (!ok || t1 > t0) revert BadRound();', U, 'test_R2_undatedAndFutureDatedRounds'),
     ('R4 previous garbage', O, PREV_ANS, 'if (ans1 <= 0 || uint256(ans1) < MIN_ANSWER) revert BadAnswer();', U, 'test_R4_badPreviousRound'),
     ('R4 previous zero', O, PREV_ANS, 'if (ans1 < 0 || uint256(ans1) > MAX_ANSWER) revert BadAnswer();', U, 'test_R4_badPreviousRound'),
-    ('R5 no SESSION_ROUNDS', O, NOTYET, '', U, 'test_R5_sessionRounds_bothRoundsInThisSession'),
-    ('R5 no SESSION_ROUNDS (F3)', O, NOTYET, '', U, 'test_F3_preMarketPrint'),
-    ('R5 no SESSION_ROUNDS (replay CRCL)', O, NOTYET, '', RP, 'test_replay_CRCL'),
+    ('R5 no SESSION_ROUNDS', O, NOTYET, NOSR, U, 'test_R5_sessionRounds_bothRoundsInThisSession'),
+    ('R5 no SESSION_ROUNDS (F3)', O, NOTYET, NOSR, U, 'test_F3_preMarketPrint'),
+    ('R5 no SESSION_ROUNDS (replay CRCL)', O, NOTYET, NOSR, RP, 'test_replay_CRCL'),
     ('R5 round at the open refused', O, NOTYET, NOTYET.replace('t1 < open', 't1 <= open'), U, 'test_R5_sessionRounds_bothRoundsInThisSession'),
-    ('R5 SESSION_ROUNDS ignored (model)', O, NOTYET, '', U, 'testFuzz_modelAgreement'),
+    ('R5 SESSION_ROUNDS ignored (model)', O, NOTYET, NOSR, U, 'testFuzz_modelAgreement'),
+    # Goal audit fixes (AuditGoalStocks.t.sol): SMF-1, SOS-1, SMF-2, stock-calendar F1
+    ('SMF-1 a round before the recorded change prices', O, NOTYET, NOTYET.replace('t0 <= syncedAt || ', ''), G, 'test_SMF1_threeStepsInsideMaxAge'),
+    ('SMF-1 a round before the recorded change prices (proof fuzz)', O, NOTYET, NOTYET.replace('t0 <= syncedAt || ', ''), G, 'testFuzz_SMF1_stalledFeed_stepChainNeverMisprices'),
+    ('SMF-1 a round before the recorded change prices (sequences)', O, NOTYET, NOTYET.replace('t0 <= syncedAt || ', ''), G, 'testFuzz_S_roundSequences_neverAboveTheValue'),
+    ('SMF-1 a round before the forced release prices', O, NOTYET, NOTYET.replace('t0 <= syncedAt || ', ''), G, 'test_SMF1_forcedReleaseWaitsForARoundAfterTheChange'),
+    ('SMF-1 a round printed at the sync instant prices', O, NOTYET, NOTYET.replace('t0 <= syncedAt', 't0 < syncedAt'), G, 'test_SMF1_roundAtTheSyncInstantIsNotAfterIt'),
+    ('SMF-1 dividend step priced before the next round', O, NOTYET, NOTYET.replace('t0 <= syncedAt || ', ''), MU, 'test_O8_dividendStep_frozenFromScheduleToSync_thenPricedUnchanged'),
+    ('SMF-1 (replay SGOV)', O, NOTYET, NOTYET.replace('t0 <= syncedAt || ', ''), RP, 'test_replay_SGOV'),
+    ('SOS-1 no SESSION_WAIT: a quiet tape never prices', O, NOTYET, NOTYET.replace(' && block.timestamp < open + SESSION_WAIT', ''), G, 'test_SOS1_sessionRoundsGapPricesWithinTheHeartbeat'),
+    ('SOS-1 SESSION_WAIT edge inclusive', O, NOTYET, NOTYET.replace('block.timestamp < open + SESSION_WAIT', 'block.timestamp <= open + SESSION_WAIT'), G, 'test_SOS1_sessionWaitEdges'),
+    ('SOS-1 SESSION_WAIT 0', O, 'uint256 public constant SESSION_WAIT = 30 minutes;', 'uint256 public constant SESSION_WAIT = 0;', U, 'test_R5_sessionRounds_bothRoundsInThisSession'),
+    ('SOS-1 SESSION_WAIT 60 min', O, 'uint256 public constant SESSION_WAIT = 30 minutes;', 'uint256 public constant SESSION_WAIT = 60 minutes;', G, 'test_SOS1_sessionWaitEdges'),
+    ('SOS-1 (sequences: NotYet only for its two causes)', O, NOTYET, NOTYET.replace(' && block.timestamp < open + SESSION_WAIT', ''), G, 'testFuzz_S_roundSequences_neverAboveTheValue'),
+    ('SMF-2 the step overflows', O, STEP_SAT, 'uint256 step = base == 0', G, 'test_SMF2_hugeMultiplierFreezesWithAnExit'),
+    ('SMF-2 the step overflows (fuzz)', O, STEP_SAT, 'uint256 step = base == 0', G, 'testFuzz_SMF2_syncNeverRevertsOnASettledMultiplier'),
+    ('cal F1 overlapping windows counted twice', C, FLOOR, '', G, 'test_CAL1_offsetStepCountsEachSecondOnce'),
+    ('cal F1 overlapping windows counted twice (fuzz)', C, FLOOR, '', G, 'testFuzz_CAL1_openTimeNeverExceedsTheSpan'),
+    ('cal F1 the floor never advances', C, '                floor = e;\n', '', G, 'test_CAL1_offsetStepCountsEachSecondOnce'),
     ('R6 no JUMP', O, JUMPL, '', U, 'test_R6_jumpEdges'),
     ('R6 no JUMP (F1)', O, JUMPL, '', U, 'test_F1_wrongLowRoundWithinJump'),
     ('R6 no JUMP (F1/F2 fuzz)', O, JUMPL, '', U, 'testFuzz_F1_F2_oneWrongRound'),
@@ -111,6 +133,8 @@ MUTANTS = [
     ('O9 an unreadable flag is not a hold', O, 'return !ok || v != 0;', 'return ok && v != 0;', MU, 'test_O9_anUnreadableFlagIsAHold'),
     ('config rule: SGOV JUMP 15%', DC, 'RobinhoodConfig.CL_SGOV, false, 200,', 'RobinhoodConfig.CL_SGOV, false, 1500,', SR, 'test_R1_everyMarket'),
     ('config: CRCL SESSION_ROUNDS off', DC, 'RobinhoodConfig.CL_CRCL, true, 500,', 'RobinhoodConfig.CL_CRCL, false, 500,', SR, 'test_R2_valuesTheOracleAccepts_sessionRounds_andTheOperatorIsNotTheSafe'),
+    # goal audit GLP-5: SET_OFFSETS bound to the table it replaces
+    ('GLP-5 kept count not checked', C, '            if (kept != _kept(today)) revert BadOffset(kept);\n', '', 'test/unit/GoalDCalendarOffsets.t.sol', 'testFuzz_F6_offsetsApplyDate'),
     ('K5 fast close by anyone', C, 'function closeDay(uint32 day) external onlyGovernor {', 'function closeDay(uint32 day) external {', K, 'test_K5_closeDayRefusedOnceTheSessionStarted_andForStrangers'),
     ('K5 closeDay mid-session (S12)', C, 'uint256 open = uint256(day) * 1 days + offsetOf(day) + OPEN_SEC;', 'uint256 open = uint256(day) * 1 days + offsetOf(day) + CLOSE_SEC;', K, 'test_K5_closeDayRefusedOnceTheSessionStarted_andForStrangers'),
     ('K5 closeDay mid-session (fuzz)', C, 'uint256 open = uint256(day) * 1 days + offsetOf(day) + OPEN_SEC;', 'uint256 open = uint256(day) * 1 days + offsetOf(day) + CLOSE_SEC;', K, 'testFuzz_K5_closeDayOnlyRemovesPricedTime'),

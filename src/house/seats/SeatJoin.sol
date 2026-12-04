@@ -85,6 +85,8 @@ contract SeatJoin is TransientReentrancyGuard, IHolderJoin, IAuctionJoin {
     uint256 public constant AUCTION_FLOOR = 0.7e18;
     /// @notice Priced seconds an auction stays takeable; then it is void and restarts from a fresh median.
     uint256 public constant AUCTION_LIFE = 24 hours;
+    /// @notice After a forced sale (`take`, `takeFloor`) the seat's arrivals stay the borrower's this long (goal audit HS-3).
+    uint256 public constant SALE_CLAIM_WINDOW = 2 days;
     uint8 public constant RULE_DIRECT = 1;
     uint8 public constant RULE_FACTORY = 2;
 
@@ -122,6 +124,14 @@ contract SeatJoin is TransientReentrancyGuard, IHolderJoin, IAuctionJoin {
     mapping(uint256 tokenId => mapping(address token => mapping(address who => uint256))) public owed;
     /// @notice The holder a seat last had: arrivals reported while the seat is between holders are theirs.
     mapping(uint256 tokenId => address) public lastHolder;
+
+    struct Sold {
+        address holder;
+        uint64 until;
+    }
+
+    /// @notice A seat sold by force (`take`, `takeFloor`): its borrower and until when arrivals are still theirs (HS-3).
+    mapping(uint256 tokenId => Sold) public soldFrom;
 
     error Unauthorized();
     error AlreadyWired();
@@ -576,6 +586,7 @@ contract SeatJoin is TransientReentrancyGuard, IHolderJoin, IAuctionJoin {
         uint256[] storage list = _seats[owner];
         for (uint256 i; i < n; ++i) {
             uint256 tokenId = list[list.length - 1];
+            _sold(tokenId, owner);
             _unlist(tokenId, owner);
             SeatAccount(_accountFor(tokenId, false)).release(msg.sender);
         }
@@ -600,7 +611,9 @@ contract SeatJoin is TransientReentrancyGuard, IHolderJoin, IAuctionJoin {
         (uint256 repaid, uint256 bad) = _settle(id, owner, a.marker, p, n);
         uint256[] storage list = _seats[owner];
         for (uint256 i; i < n; ++i) {
-            _assign(list[list.length - 1], owner, treasury);
+            uint256 tokenId = list[list.length - 1];
+            _sold(tokenId, owner);
+            _assign(tokenId, owner, treasury);
         }
         _mint(treasury, n * UNIT);
         emit Kept(id, n, p, repaid, bad);
@@ -666,6 +679,16 @@ contract SeatJoin is TransientReentrancyGuard, IHolderJoin, IAuctionJoin {
         if (penalty - toMarker != 0) usd.safeTransfer(treasury, penalty - toMarker);
     }
 
+    /// @dev Goal audit HS-3 (C4/P3): a reward the seat's account earned under the borrower but nobody claimed before the
+    /// sale (a launch distributor's claim, an airdrop not yet synced) is reported AFTER it, so it would be credited to the
+    /// buyer (who can take, re-deposit and claim in one bundle) or the Treasury. For `SALE_CLAIM_WINDOW` after a forced
+    /// sale every arrival is credited to the borrower instead: anyone may claim and sync for them in that window. The
+    /// borrower chose neither the sale nor its moment; a voluntary change of holder (withdraw, a position transfer, the
+    /// Treasury passing a kept seat on) leaves the holder time to claim first, and credit follows the reporter's moment.
+    function _sold(uint256 tokenId, address owner) private {
+        soldFrom[tokenId] = Sold(owner, uint64(block.timestamp + SALE_CLAIM_WINDOW));
+    }
+
     function _positionSeats(uint256 id) private view returns (uint256 n) {
         n = ledger.position(id).collateral / UNIT;
         if (n == 0) revert NoPosition();
@@ -685,10 +708,13 @@ contract SeatJoin is TransientReentrancyGuard, IHolderJoin, IAuctionJoin {
 
     /// @notice A seat's account reports an arrival: credited to the seat's holder now, or, between holders,
     /// to the last one (S4); a seat that never had one credits the Treasury. Credit follows the holder when the arrival is
-    /// REPORTED, not when it was earned: arrivals left unreported at a change of holder go to the next holder who reports.
+    /// REPORTED, not when it was earned: arrivals left unreported at a change of holder go to the next holder who reports,
+    /// except for `SALE_CLAIM_WINDOW` after a forced sale, when they are the borrower's (HS-3; the buyer's own earnings
+    /// reported in that window are the borrower's too).
     function onRewards(uint256 tokenId, address token, uint256 amount) external {
         if (msg.sender != accountOf(tokenId)) revert NotSeatAccount();
-        address who = holderOf[tokenId];
+        Sold memory sold = soldFrom[tokenId];
+        address who = block.timestamp < sold.until ? sold.holder : holderOf[tokenId];
         if (who == address(0)) who = lastHolder[tokenId];
         if (who == address(0)) who = treasury;
         owed[tokenId][token][who] += amount;

@@ -453,6 +453,15 @@ contract BridgeAttackHandler is Test {
         this.govern(14);
     }
 
+    /// The class the invariant's counterexample walked, as one action so the fuzzer reaches [reopen, short wait, run]:
+    /// pause + SET_PATH closing the inbound side, UNPAUSE, SET_PATH reopening it on a 1 h window (the limiter restarts
+    /// full, so only the instant meter's restart bounds what mints at once in the hours after).
+    function closeAndReopenShort() external {
+        this.govern(12);
+        this.govern(4);
+        this.govern(14);
+    }
+
     function letHoldsExpire() external {
         vm.warp(vm.getBlockTimestamp() + T);
         _probe();
@@ -492,7 +501,7 @@ contract BridgeAttackHandler is Test {
         _afterExecute(idx, nonce, amount, q0, b0);
         _checkUnblocked(idx, rhTok.totalSupply() - b0);
         if (ghostDropped[nonce]) {
-            if (h == ghostHoldHash[nonce]) heldExecuted++; // a review before wave 5b: a dropped payload never runs at its nonce
+            heldExecuted++; // goal audit hold-drop F1: a DROP closes a held nonce to EVERY payload until a RELEASE names one
         } else if (ghostHoldAt[nonce] != 0) {
             bool early = !ghostReleased[nonce] && vm.getBlockTimestamp() < ghostHoldAt[nonce] + T;
             if (early || h != ghostHoldHash[nonce]) heldExecuted++;
@@ -676,11 +685,31 @@ contract BridgeAttackHandler is Test {
         for (uint64 j = rhEp.lazyInboundNonce(address(rh), HOME, sender) + 1; j < nonce; ++j) {
             if (rhEp.inboundPayloadHash(address(rh), HOME, sender, j) == bytes32(0)) return;
         }
-        (uint128 lim,,,) = rh.inbound(HOME);
-        bool limiterOnly = lim != 0 && rh.availableIn(HOME) < amount && !rh.paused(HOME) && !ghostVoided[h]
-            && (ghostHoldAt[nonce] == 0 || vm.getBlockTimestamp() >= ghostHoldAt[nonce] + T);
-        if (limiterOnly) return;
+        if (_limiterOnly(nonce, sender, h, amount)) {
+            // every gate before the limiter is open: whatever blocked this packet was lifted by the act (or time) that led
+            // to this probe, and the limiter's refill is the instant cap's normal rate, not a reopening. Date the unblock
+            // NOW, not when the limiter later lets it through: the bridge restarts the instant allowance at the unblocking
+            // act, so C x t / 1 day is counted from it (the counterexample [pause + SET_PATH in 0, UNPAUSE, SET_PATH in L on
+            // 1 h, RELEASE, deliver] dated it to the RELEASE's probe 48 h later; test/unit/BridgeUnblockMeter.t.sol)
+            if (blockedAt[idx] != 0 && unblockedAt[idx] == 0) {
+                unblockedAt[idx] = vm.getBlockTimestamp();
+                unblocks++;
+            }
+            return;
+        }
         (blockedAt[idx], unblockedAt[idx]) = (vm.getBlockTimestamp(), 0);
+    }
+
+    /// @dev lzReceive would revert ONLY in the inbound limiter, at an open nonzero limit: every check it makes before
+    /// `_consume` passes, read from the bridge (peer, pause, configured library, void, hold in the contract's own rule).
+    function _limiterOnly(uint64 nonce, bytes32 sender, bytes32 h, uint256 amount) internal view returns (bool) {
+        (uint128 lim,,,) = rh.inbound(HOME);
+        if (lim == 0 || rh.availableIn(HOME) >= amount) return false;
+        if (rh.peers(HOME) != sender || rh.paused(HOME) || rh.voided(h)) return false;
+        if (!rh.configured(rh.receiveLibrary(HOME), HOME)) return false;
+        (bytes32 hh, uint64 until) = rh.holds(HOME, sender, nonce);
+        if (until != 0 && (until == 2 ? hh == h : vm.getBlockTimestamp() < until || hh != h)) return false;
+        return true;
     }
 
     /// @dev Packet idx just executed and minted `minted` at once (0 if it queued): if it had been blocked, that must fit the
@@ -802,6 +831,7 @@ contract BridgeAttackHandler is Test {
             return;
         }
         vm.warp(vm.getBlockTimestamp() + 48 hours);
+        (,, bool wasTripped,,,,) = rh.breakers(HOME);
         try rh.applyPending() {
             ok_govern++;
             if (what == 2) ghostConfigured[newLib] = true;
@@ -824,13 +854,19 @@ contract BridgeAttackHandler is Test {
                 ok_uncancel++;
             }
             if (what == 9 || what == 10) {
+                (,, bool trippedNow,,,,) = rh.breakers(HOME);
                 ok_reset++;
-                if (what == 10) staleReset++;
-                delete ghostQueueAt;
-                delete ghostQueueAmt;
+                // goal audit BIA-F2: a stale reset is accepted at proposal; it may apply only as a no-op (nothing tripped)
+                if (what == 10 && wasTripped && !trippedNow) staleReset++;
+                if (wasTripped && !trippedNow) {
+                    delete ghostQueueAt;
+                    delete ghostQueueAmt;
+                }
             }
-        } catch {
-            acceptedNotApplied++;
+        } catch (bytes memory err) {
+            // goal audit BIA-F2: a stale reset (the path tripped again since) is accepted at proposal and refused at
+            // application by design; anything else accepted must apply
+            if (!(what == 10 && wasTripped && bytes4(err) == ImdBridge.BadPayload.selector)) acceptedNotApplied++;
             vm.prank(safe);
             rh.cancel();
         }

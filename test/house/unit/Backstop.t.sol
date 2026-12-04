@@ -86,7 +86,11 @@ contract BLedger is ILedgerCover {
         usd = u;
     }
 
+    /// @dev HEFL-1: when the type's bad debt last rose from 0 (as the house Ledger's `badSince`).
+    mapping(bytes32 => uint256) public badSince;
+
     function setBad(bytes32 ilk, uint128 b) external {
+        if (bad[ilk] == 0 && b != 0) badSince[ilk] = block.timestamp;
         bad[ilk] = b;
     }
 

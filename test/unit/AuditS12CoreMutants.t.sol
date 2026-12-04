@@ -139,17 +139,27 @@ contract AuditS12CoreMutantsTest is System {
         assertEq(marker, carol, "the first marker keeps the mark");
     }
 
-    /// PROPERTY (caller's bound): `bite(id, minSeized)` reverts SeizedTooLow when the collateral it would receive is under
-    /// the caller's floor (a front-run partial or a price move cannot hand the caller less than it accepted).
-    function test_minSeizedIsTheCallersFloor() public {
+    /// PROPERTY (caller's bounds, goal audit GLP-3): `bite(id, minPaid, maxRepaid)` reverts PaidTooLow when the collateral the
+    /// payer leg would receive is under the caller's floor, and RepaidTooHigh when it would repay more than the caller's cap
+    /// (a front-run partial, a governed change or a price move cannot hand the caller less, or charge it more, than it accepted).
+    function test_minPaidIsTheCallersFloor() public {
         _open(bob, 1_000e18, 1_000_000e18, 0.02e18);
         uint256 id = _open(alice, 100e18, 140_000e18, 0.02e18);
         _price(1_350e18);
         vm.prank(carol);
         liquidator.bark(id);
+        uint256 snap = vm.snapshotState();
         vm.prank(bob);
-        vm.expectPartialRevert(Liquidator.SeizedTooLow.selector);
-        liquidator.bite(id, 100e18 + 1); // more than the whole collateral
+        vm.expectPartialRevert(Liquidator.PaidTooLow.selector);
+        liquidator.bite(id, 100e18 + 1, type(uint256).max); // more than the whole collateral
+        vm.revertToState(snap);
+        vm.prank(bob);
+        vm.expectPartialRevert(Liquidator.RepaidTooHigh.selector);
+        liquidator.bite(id, 0, 1); // one wei of imdUSD
+        vm.prank(bob);
+        (uint256 repaid,,, uint256 paid) = liquidator.bite(id, 1, 140_001e18);
+        assertGt(paid, 0);
+        assertGt(repaid, 0);
     }
 
     /// PROPERTY (the marker's chip): the chip of the penalty goes to whoever MARKED the position, not to whoever bites it.

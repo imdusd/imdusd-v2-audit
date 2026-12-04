@@ -131,23 +131,29 @@ contract MarketCalendar2 is Governed {
         revert NoSession();
     }
 
-    /// @notice The seconds of `[from, to]` that lie inside 24-hour windows (open-market time). `type(uint256).max` for a span
-    /// longer than `MAX_SPAN`.
+    /// @notice The seconds of `[from, to]` that lie inside 24-hour windows (open-market time), each second counted once:
+    /// never more than `to - from` (goal audit stock-calendar F1: an offset-table step from 5 h to 4 h between two adjacent
+    /// trading days overlaps their windows by an hour, counted as their union, as `session` resolves it). `type(uint256).max`
+    /// for a span longer than `MAX_SPAN` (callers compare it with spans under 14 days, so it reads as "longer than that").
     function openTime(uint256 from, uint256 to) external view returns (uint256 total) {
         if (to < from) revert BadSpan();
         if (to - from > MAX_SPAN) return type(uint256).max;
         uint256 first = from / 1 days;
         if (first != 0) --first;
         uint256 last = to / 1 days;
+        uint256 floor = from; // the end of what is already counted (windows come in day order)
         for (uint256 day = first; day <= last; ++day) {
             uint8 status = dayStatus[day];
             if (!_trades(day, status)) continue;
             uint256 midnight = day * 1 days + offsetOf(day);
             uint256 s = midnight - WINDOW_LEAD;
             uint256 e = midnight + (status == EARLY_CLOSE ? EARLY_END_SEC : WINDOW_END_SEC);
-            if (s < from) s = from;
+            if (s < floor) s = floor;
             if (e > to) e = to;
-            if (e > s) total += e - s;
+            if (e > s) {
+                total += e - s;
+                floor = e;
+            }
         }
     }
 
@@ -231,7 +237,8 @@ contract MarketCalendar2 is Governed {
         uint256 open = uint256(day) * 1 days + offsetOf(day) + OPEN_SEC;
         if (block.timestamp >= open || day > block.timestamp / 1 days + FAST_CLOSE_DAYS) revert BadDay(day);
         // wave-7 judge L5: drop a pending SET_DAYS that lists this day with another status, so no stranger's `applyPending`
-        // re-opens it (every instant tightening drops the proposal that would undo it; an unrelated proposal stays)
+        // re-opens it (every instant tightening drops the proposal that would undo it; an unrelated proposal stays). The WHOLE
+        // SET_DAYS is dropped, its other days included (goal audit GTP-2, by design: one pending slot; the operator runbook: re-propose them)
         if (pendingEta != 0) {
             bytes memory pl = pending;
             if (abi.decode(pl, (uint8)) == SET_DAYS) {
@@ -250,8 +257,11 @@ contract MarketCalendar2 is Governed {
     }
 
     /// @dev SET_DAYS: (kind, uint8 status, uint32[] days), every day a weekday strictly after today (UTC), at most MAX_DAYS.
-    /// SET_OFFSETS: (kind, uint64[] entries), the new FUTURE part of the offset table: ascending days strictly after today,
-    /// each offset 4 h, 5 h or 0; it replaces every stored entry whose day is still in the future and keeps the rest.
+    /// SET_OFFSETS: (kind, uint256 kept, uint64[] entries), the new FUTURE part of the offset table: ascending days strictly
+    /// after today, each offset 4 h, 5 h or 0; it replaces every stored entry whose day is still in the future and keeps the
+    /// rest. `kept` = `keptOffsets()` when proposed: checked at propose and again at apply (goal audit GLP-5: applied after a
+    /// stored future entry's day came, the same proposal kept that entry for good, so its table depended on the UTC day
+    /// anyone applied it; now that apply reverts `BadOffset(kept)` and the Safe re-proposes knowingly).
     function _validate(bytes memory payload) internal view override {
         uint8 kind = abi.decode(payload, (uint8));
         uint256 today = block.timestamp / 1 days;
@@ -264,8 +274,9 @@ contract MarketCalendar2 is Governed {
                 if (list[i] <= today || wd == 0 || wd == 6) revert BadDay(list[i]);
             }
         } else if (kind == SET_OFFSETS) {
-            (, uint64[] memory list) = abi.decode(payload, (uint8, uint64[]));
-            if (list.length + _kept(today) > MAX_OFFSETS) revert BadOffset(0);
+            (, uint256 kept, uint64[] memory list) = abi.decode(payload, (uint8, uint256, uint64[]));
+            if (kept != _kept(today)) revert BadOffset(kept);
+            if (list.length + kept > MAX_OFFSETS) revert BadOffset(0);
             uint256 prev = today;
             for (uint256 i; i < list.length; ++i) {
                 uint256 day = list[i] >> 32;
@@ -284,8 +295,7 @@ contract MarketCalendar2 is Governed {
             (, uint8 status, uint32[] memory list) = abi.decode(payload, (uint8, uint8, uint32[]));
             for (uint256 i; i < list.length; ++i) _set(list[i], status);
         } else {
-            (, uint64[] memory list) = abi.decode(payload, (uint8, uint64[]));
-            uint256 keep = _kept(block.timestamp / 1 days);
+            (, uint256 keep, uint64[] memory list) = abi.decode(payload, (uint8, uint256, uint64[])); // == _kept(today): validated
             while (_offsets.length > keep) _offsets.pop();
             for (uint256 i; i < list.length; ++i) _offsets.push(list[i]);
             emit OffsetsSet(_offsets);
@@ -293,6 +303,12 @@ contract MarketCalendar2 is Governed {
     }
 
     // ---------------------------------------------------------------- internals
+
+    /// @notice How many stored offset entries can no longer change (their day is today or earlier): the `kept` a SET_OFFSETS
+    /// proposed now must carry.
+    function keptOffsets() external view returns (uint256) {
+        return _kept(block.timestamp / 1 days);
+    }
 
     /// @dev How many stored offset entries govern from a day that is not after `today` (those can no longer change).
     function _kept(uint256 today) private view returns (uint256 n) {

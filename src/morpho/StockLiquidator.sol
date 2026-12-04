@@ -17,8 +17,12 @@ import {IMorphoLender} from "./IMorphoLender.sol";
 /// (`repaidShares` must be 0: in that mode Morpho fixes the spend and computes the seized amount at the price AT INCLUSION, so
 /// no allowance bounds the price). Morpho pulls `repaid = seized x price / LIF` through this contract's EXACT allowance, so
 /// `maxRepaid / seizedAssets` is the operator's maximum price: a price that rose above it before inclusion reverts the
-/// liquidation and spends nothing. The keeper passes at most the seized stock's value at the feed's latest answer (design S
-/// never prices above that answer), so the float never pays above market.
+/// liquidation and spends nothing. The keeper passes at most the seized stock's value at min(the feed's latest answer, its
+/// reference price), and sends nothing while they differ by more than the market's JUMP (goal audit SL-1:
+/// a keeper rule, no contract change). The latest answer is not the market under the oracle's F7 (two consecutive
+/// wrong rounds within JUMP price any level): THE FLOAT SHARES THE F7 LOSS up to that gate (a wrong level within JUMP of the
+/// reference, or any level while the reference is wrong too); without the keeper rule an operator call at an F7 price pays
+/// the F7 price.
 /// UP TO (wave-7 panel 4 judge L7): `seizedAssets` is a maximum. The seize is min(seizedAssets, the borrower's collateral at
 /// inclusion) and the allowance is cut in the same proportion (rounded down), so the maximum price is unchanged while a
 /// stranger's liquidation in front (1 wei is enough) can no longer make the whole-collateral seize that realises bad debt

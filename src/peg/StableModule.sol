@@ -237,6 +237,10 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
         uint256 minted = l.minted;
         bool short = (s.idle + s.vault) * scale < minted;
         bool refused;
+        // Goal audit SEL-1 (P4): the exit is priced on the liquidity as it stood BEFORE the pull, as `quoteRedeem` prices it:
+        // the vault's withdraw rounding (shares up, assets down) takes a unit of liquid that the quote never saw. The caps
+        // (idle paid, the P1 trim) still read the post-pull state, so the rounding unit is the exiter's, never the leg's.
+        uint256 liquidWad = ((frozen ? 0 : s.idle) + s.vaultLiquid) * scale;
         if (!frozen && s.vaultLiquid != 0) {
             // Pull what this exit can need from the vault BEFORE pricing. If the vault does not release it, the exit is
             // priced on the idle part alone (P10): a stuck vault raises the fee, it never blocks the idle buffer.
@@ -247,10 +251,10 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
                 // Wave-7 judge L6: a vault that broke its word had its share cut to 0 (`_pull`): exits stop calling it.
                 bool pulled = l.yieldBps != 0 && _pull(l, need, address(this));
                 s = _snap(l);
-                if (!pulled) (s.vaultLiquid, refused) = (0, true);
+                // A refusal prices on idle alone (P10), as before.
+                if (!pulled) (liquidWad, refused) = (s.idle * scale, true);
             }
         }
-        uint256 liquidWad = ((frozen ? 0 : s.idle) + s.vaultLiquid) * scale;
         (uint256 target, uint256 f1) = (l.target, l.feeMax);
         uint256 f0 = short ? f1 : l.feeMin; // R < minted: the fee is feeMax (T5)
         uint256 maxIn = liquidWad + _exitFee(liquidWad, liquidWad, target, f0, f1);
@@ -350,6 +354,12 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
             IERC20(stable).safeTransfer(a, dep);
             IYieldAdapter(a).deposit(dep);
             l.booked += uint128(dep);
+            // Goal audit SDC-1 (P1/C2, the wave-7 M1 guard made whole): the vault is read AFTER the deposit, also when
+            // nothing was booked before it (a fresh or successor vault, which the check above cannot read): it must read
+            // what it was given and release this deposit now (both within 1 ppm of rounding), or the deposit is undone.
+            s = _snap(l);
+            uint256 b = l.booked;
+            if (!s.readable || (b - s.vault) * 1e6 > b || dep > s.vaultLiquid + dep / 1e6) revert Impaired();
         } else {
             uint256 wd = s.vault - want;
             if (wd > s.vaultLiquid) wd = s.vaultLiquid;
@@ -988,6 +998,9 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
         } else if (class == 4) {
             (, address feed, uint32 maxAge, uint16 band, uint32 delay, bytes4 sel) =
                 abi.decode(payload, (uint8, address, uint32, uint16, uint32, bytes4));
+            // Goal audit SRBG-1 (P3): a NEW feed's history says nothing of the old one's last rounds (a depeg poked or not):
+            // the leg's minting closes and reopens only through `poke` after `reopenDelay` in band on the new feed.
+            if (feed != l.feed) (l.bandClosed, l.goodSince) = (true, 0);
             (l.feed, l.maxAge, l.bandBps, l.reopenDelay) = (feed, maxAge, band, delay);
             l.feedDec = IDecimals8(feed).decimals();
             emit BandSet(i, feed, maxAge, band, delay, sel);

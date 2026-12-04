@@ -11,12 +11,29 @@ LB = "src/LedgerBase.sol"
 LS = "src/LedgerSettlement.sol"
 LQ = "src/Liquidator.sol"
 BS = "src/backstop/Backstop.sol"
+PR = "src/ParametersRules.sol"
+PA = "src/Parameters.sol"
+PC = "src/Pricer.sol"
+TR = "src/Treasury.sol"
+RD = "src/Redeemer.sol"
+RF = "src/feeds/RateFeed.sol"
+PF = "src/feeds/ProductFeed.sol"
+PN = "src/PositionNFT.sol"
+# The borrow branch from its brake check to its mint, and the same with the check moved after the fee/premium mints.
+_LG_SRC = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", LG)).read()
+_A = _LG_SRC.index("            _checkBrake();\n            // F1 (Liquity v2)")
+_B = _LG_SRC.index("            token.mint(to, amount);", _A) + len("            token.mint(to, amount);")
+_BRAKE_SPAN = _LG_SRC[_A:_B]
+_BRAKE_SPAN_AFTER = _BRAKE_SPAN.replace("            _checkBrake();\n            // F1", "            // F1", 1).replace(
+    "            token.mint(to, amount);", "            _checkBrake();\n            token.mint(to, amount);")
 ROWS = [
     # ---- Ledger: the borrow path (F1 upfront fee, F3 line + brake, dust, health)
     ("L-borrow no type line", LG, "            if (uint256(s.debt) + s.badDebt > r.line) revert CeilingExceeded();\n            _checkLines(ilk);", "            _checkLines(ilk);", 'test_ceilingDustAndRateFloor|test_review_F3_badDebtKeepsItsLineRoom'),
     ("L-borrow bad debt frees line room", LG, "            if (uint256(s.debt) + s.badDebt > r.line) revert CeilingExceeded();\n            _checkLines(ilk);", "            if (uint256(s.debt) > r.line) revert CeilingExceeded();\n            _checkLines(ilk);", 'test_review_F3_badDebtKeepsItsLineRoom'),
-    ("L-borrow no brake", LG, "            _checkLines(ilk);\n            _checkBrake();\n            token.mint(to, amount);", "            _checkLines(ilk);\n            token.mint(to, amount);", 'test_P9_lossIsSeenByTheCoreBrake|test_chargedRateChangeStopsAtTheUnbackedBrake'),
-    ("L-borrow no chain line", LG, "            _checkLines(ilk);\n            _checkBrake();\n            token.mint(to, amount);", "            _checkBrake();\n            token.mint(to, amount);", 'invariant_chainLineHeld|test_chainLineCapsTheSumOfTypes'),
+    ("L-borrow no brake", LG, "            _checkBrake();\n            // F1 (Liquity v2)", "            // F1 (Liquity v2)", 'test_P9_lossIsSeenByTheCoreBrake|testFuzz_F1_feeMintedBeforeBrakeLiftsIt'),
+    ("L-borrow no chain line", LG, "            _checkLines(ilk);\n            token.mint(to, amount);", "            token.mint(to, amount);", 'invariant_chainLineHeld|test_chainLineCapsTheSumOfTypes'),
+    # goal audit brake-exotic-margin-F1: the brake judged AFTER the fee and premium mints (the pre-fix order), as one row
+    ("L-borrow brake after the fee mints (goal brake-exotic F1)", LG, _BRAKE_SPAN, _BRAKE_SPAN_AFTER, 'testFuzz_F1_feeMintedBeforeBrakeLiftsIt'),
     ("L-borrow no upfront fee", LG, "                if (fee != 0) {\n                    debt += fee;", "                if (false) {\n                    debt += fee;", 'test_borrowAndRepay|testFuzz_priceFormula'),
     ("L-borrow fee cap ignored", LG, "if (fee > a.maxUpfrontFee) revert UpfrontFeeTooHigh(fee);", "", 'test_maxUpfrontFeeReverts'),
     ("L-borrow C2 premium skipped", LG, "                premium = _premium(amount, p.premiumRate);", "                premium = 0;", 'test_review_C2_topUpInsideCooldownPaysTheOldRate|test_flashRepayAndReopenLowerPaysPremium'),
@@ -86,10 +103,39 @@ ROWS = [
     ("Q-a starved cover (CoverGasShort)", LQ, "        if (gasleft() < COVER_MIN_GAS) revert CoverGasShort();\n", "", 'test_starvedCoverCannotLeaveTheLossUncovered'),
     ("Q-bad debt never covered", LQ, "        try ITreasuryCover(ledger.treasury()).coverBadDebt(ilk) {} catch {}", "        ilk;", 'test_M4_badDebtCoveredInTheLiquidation'),
     ("Q-standingBid callable by anyone", LQ, "        if (msg.sender != address(this)) revert NotSelf();\n", "", 'test_standingBidIsSelfOnly'),
-    ("Q-minSeized ignored", LQ, "        if (seized < minSeized) revert SeizedTooLow(seized, minSeized);\n", "", 'test_minSeizedIsTheCallersFloor'),
+    ("Q-minPaid ignored (goal GLP-3)", LQ, "        if (paid < minPaid) revert PaidTooLow(paid, minPaid);\n", "", 'test_minPaidIsTheCallersFloor|testFuzz_GLP3_cutRaiseInFrontRevertsOnMinPaid'),
+    ("Q-maxRepaid ignored (goal GLP-3)", LQ, "        if (repaid > maxRepaid) revert RepaidTooHigh(repaid, maxRepaid);\n", "", 'test_minPaidIsTheCallersFloor|test_GLP3_targetDropInFrontKeepsTheQuotedSize'),
     ("Q-the chip goes to the biter", LQ, "ledger.liquidatePosition(id, q.low, msg.sender, m.marker);", "ledger.liquidatePosition(id, q.low, msg.sender, msg.sender);", 'test_theChipGoesToTheMarkerNotTheBiter'),
     ("Q-unpriced time does not extend a mark", LQ, "            c.paused += uint64(block.timestamp - c.unpricedSince);\n", "", 'test_review_I8_markClockPausesWhileUnpriced'),
     ("Q-clear an unhealthy mark", LQ, "        if (!ok) revert StillUnhealthy();", "", 'test_clearRefusesAnUnhealthyMark'),
+    # ---- Goal audit fixes (the grace rule): every number a liquidation reads is versioned (RISK_GRACE for a harsher one),
+    # the apply settles interest first, the liquidator bounds what it pays and receives, a top-up takes the rate floor
+    ("A-skew raise not harsher (GLP-1)", PR, "n.mat > v.mat || n.chop > v.chop || n.skew > v.skew || n.yieldFee", "n.mat > v.mat || n.chop > v.chop || n.yieldFee", 'testFuzz_GLP1_skewRaiseIsGracedSevenDays|test_GLP1_applyThenLiquidateInTheSameBlockReverts|invariant_I1_noGracedLiquidation|invariant_I2_applyNeverFlipsHealth'),
+    ("A-liquidation health at the stored skew (GLP-1)", LB, "        q = pricer.quoteAt(ilk, lr.skew);", "        q = pricer.quote(ilk);", 'testFuzz_GLP1_skewRaiseIsGracedSevenDays|test_GLP1_applyThenLiquidateInTheSameBlockReverts|invariant_I1_noGracedLiquidation|invariant_I2_applyNeverFlipsHealth'),
+    ("A-bite priced at the stored skew (GLP-1)", PC, "        return quoteAt(ilk, params.boundRisk(ilk, version).skew);", "        version;\n        return quoteAt(ilk, params.storedRisk(ilk).skew);", 'test_GLP1_liquidationPricedAtTheBoundSkew'),
+    ("A-mixed change binds its kinder field at once (GLP-1)", PR, "        if (!harsher) return block.timestamp;", "        if (!harsher || n.mat < _versions[ilk][_versions[ilk].length - 1].mat) return block.timestamp;", 'test_GLP1_mixedChangeWaitsTheGraceAsAWhole'),
+    ("A-yieldFee raise not harsher (GLP-2)", PR, "n.skew > v.skew || n.yieldFee > v.yieldFee || n.dust > v.dust", "n.skew > v.skew || n.dust > v.dust", 'testFuzz_GLP2_yieldFeeRaiseIsGraced'),
+    ("A-harvest at the stored fee (GLP-2)", LB, "_yieldTake(p.collateral, mark, rateNow, q.low, params.boundRisk(ilk, p.version).yieldFee, debt);", "_yieldTake(p.collateral, mark, rateNow, q.low, params.storedRisk(ilk).yieldFee, debt);", 'testFuzz_GLP2_yieldFeeRaiseIsGraced'),
+    ("A-health after a harvest at the stored fee (GLP-2)", LG, "        (collateral, debt) = _afterHarvest(params.config(ilk), lr.yieldFee, q, p);", "        (collateral, debt) = _afterHarvest(params.config(ilk), params.storedRisk(ilk).yieldFee, q, p);", 'testFuzz_GLP2_yieldFeeRaiseIsGraced'),
+    ("A-liquidation size at the stored buffer (GLP-3)", LS, "need = _liquidationNeed(p.collateral, debt, price, lr.mat, r.chop, lr.buffer, lr.dust);", "need = _liquidationNeed(p.collateral, debt, price, lr.mat, r.chop, params.targetBuffer(ilk), lr.dust);\n                if (params.targetBuffer(ilk) == 0) need = debt;", 'test_GLP3_targetDropInFrontKeepsTheQuotedSize'),
+    ("A-SET_TARGET not versioned (GLP-3)", PR, "            _version(ilk, _liqOf(ilk, _risk[ilk], 0)); // GLP-3", "            // GLP-3", 'test_GLP3_targetAndDustVersioning|test_GLP3_targetDropInFrontKeepsTheQuotedSize'),
+    ("A-buffer to 0 not harsher (GLP-3)", PR, "|| (vb != 0 && (n.buffer == 0 || n.buffer > vb));", "|| (vb != 0 && n.buffer > vb);", 'test_GLP3_targetDropInFrontKeepsTheQuotedSize'),
+    ("A-dust raise not harsher (GLP-3)", PR, "n.yieldFee > v.yieldFee || n.dust > v.dust", "n.yieldFee > v.yieldFee", 'test_GLP3_targetAndDustVersioning'),
+    ("A-genesis target not in the record (GLP-3)", PA, "        _versions[ilk][_versions[ilk].length - 1].buffer = buffer; // genesis", "        // genesis", 'test_GLP3_targetAndDustVersioning'),
+    ("A-top-up under the floor keeps its rate (GLP-7)", LG, "                if (p.rate < r.rateFloor) {", "                if (false) {", 'test_GLP7_topUpMovesTheRateToTheFloor'),
+    ("A-savings share applied without accruing first", PR, "            _accrueAll();\n", "", 'test_savingsShareApplySettlesInterestAtTheOldShareFirst'),
+    # ---- Goal audit fixes: core money guards
+    ("D-same-rate setRate restarts the cooldown (CLP-1)", LS, "        } else if (!inCooldown) {\n            p.premiumRate = 0;\n        }", "        } else {\n            if (!inCooldown) p.premiumRate = 0;\n            p.lastRateChange = uint40(block.timestamp);\n        }", 'test_CLP1_operatorSameRateKeepsNoPremium'),
+    ("D-Treasury payout spends the cover (CBS-1)", TR, "    function _spendable(uint256 amount) private view {\n        if (ledger.totalBadDebt() != 0) revert BadDebtOutstanding();\n", "    function _spendable(uint256 amount) private view {\n", 'testFuzz_C5_payoutSpendsCoverWhileBadDebtBooked'),
+    ("D-Treasury payout past the notes' face (CBS-1)", TR, "        if (token.balanceOf(address(this)) < amount + keep) revert NotesShort();\n", "", 'testFuzz_CBS1_payoutKeepsTheNotesFace'),
+    ("D-Treasury payout of imdUSD unguarded (CBS-1)", TR, "            if (asset == address(token)) _spendable(amount);\n", "", 'testFuzz_C5_payoutSpendsCoverWhileBadDebtBooked|testFuzz_CBS1_payoutKeepsTheNotesFace'),
+    ("D-redemption divides by a zero fee base (BFB-2)", RD, "        uint256 next = supplyBefore == 0", "        uint256 next = false", 'test_BFB2_zeroFeeBaseRedeemsAtTheCap'),
+    ("D-negative rate answer read as a rate (yield F1)", RF, "        if (rate > uint256(type(int256).max)) return (0, false);\n", "", 'testFuzz_F1_negativeAnswerIsUnpriced'),
+    ("D-product overflow panics (pricer F1)", PF, " || va > type(uint256).max / vb) return (0, 0);", ") return (0, 0);", 'test_F1_productOverflowReadsUnpriced'),
+    ("D-lowerCap guard reads the live price (GIA-1)", PA, "        if (cap_ == 0 || cap_ < cur / 100) revert OutOfBounds();", "        if (cap_ == 0 || cap_ < _liveLow(ilk) / 100) revert OutOfBounds();", 'testFuzz_GIA1_lowerCapLandsUnderASpike|testFuzz_P1_lowerCapLandsInAnyState'),
+    ("D-lowerCap keeps the pending raise (GIA-1)", PA, "        _cancelPending(SET_CAP, ilk);\n        if (cur == 0 || cap_ < cur) _setCap(ilk, cap_);", "        if (cur == 0 || cap_ < cur) _setCap(ilk, cap_);", 'testFuzz_GIA1_lowerCapLandsUnderASpike|testFuzz_P1_lowerCapLandsInAnyState'),
+    ("D-lowerCap unit guard dropped (M9)", PA, "        if (cap_ == 0 || cap_ < cur / 100) revert OutOfBounds();", "        if (cap_ == 0) revert OutOfBounds();", 'test_panelM9_lowerCapRefusesAUnitError|test_argumentErrorsStillRevert'),
+    ("D-dust reference refreshed only when a bucket converts (CBS-2)", BS, "            if (good && high != 0) lastHigh[tokens[i]] = high;\n        }\n        uint256 h = openHead;", "            if (good && high != 0 && openHead != openDays.length && openDays[openHead] + 2 <= today) lastHigh[tokens[i]] = high;\n        }\n        uint256 h = openHead;", 'test_dustRuleStaleLastHigh'),
     # ---- Backstop (blue sleeve): the standing bid, exits, deposits
     ("K-closeBid past the room", BS, "        if (spent > room) revert OverRoom();", "", 'test_bidOverRoomReverts'),
     ("K-closeBid at any price", BS, "if (!ok || Math.mulDiv(received, low, 1e18, Math.Rounding.Ceil) < spent) revert BadPrice();", "if (!ok) revert BadPrice();", 'test_bidAtALossReverts'),
@@ -108,6 +154,13 @@ ROWS = [
     ("K-nav counts an unpriced token as zero", BS, "                return (value, false);", "                continue;", 'test_convertWaitsWhileCollateralUnpriced'),
     # EQUIVALENT, not a row: cancelDeposit skipping a converted bucket (`if (b.converted) continue`). It first runs
     # _realize(msg.sender), which deletes every pending slot whose bucket converted, so none is left to skip.
+    # Goal audit fixes, TA-1 (GoalETokenAuth.t.sol): a signature binds the position's transfer epoch (core PositionNFT).
+    ("GoalE TA-1 permit binds no epoch", PN, "keccak256(abi.encode(PERMIT_TYPEHASH, owner, id, operator, mask, _useNonce(owner), deadline, epochOf[id]));",
+     "keccak256(abi.encode(PERMIT_TYPEHASH, owner, id, operator, mask, _useNonce(owner), deadline, 0));", "test_TA1_preSalePermitDoesNotRevive"),
+    ("GoalE TA-1 BorrowFor binds no epoch", PN, "_useNonce(owner), deadline, epochOf[id])\n", "_useNonce(owner), deadline, 0)\n",
+     "test_TA1_preSaleBorrowForDoesNotRevive"),
+    ("GoalE TA-1 OpenFor binds no epoch", PN, "                epochOf[IPositionLedger(ledger).positionId(owner, ilk, salt)]\n", "                0\n",
+     "test_TA1_preSaleOpenForDoesNotRevive"),
 ]
 
 CORE_MATCH = "{test/unit/*,test/invariant/*}"

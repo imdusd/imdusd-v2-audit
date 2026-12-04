@@ -54,7 +54,7 @@ contract AuditD1InstantLowersTest is System {
 
     function testFuzz_lowerCapNeverRevertsOnAStandingLowerCap(uint256 a, uint256 b) public {
         a = bound(a, 20e18, 1_000_000e18); // above 1/100 of the live 2,000
-        b = bound(b, 20e18, 1_000_000e18);
+        b = bound(b, a / 100 > 20e18 ? a / 100 : 20e18, 1_000_000e18); // goal audit GIA-1: a lower is held to 1/100 of the cap standing
         vm.startPrank(governor);
         params.lowerCap(ETH, a);
         params.lowerCap(ETH, b);
@@ -66,8 +66,9 @@ contract AuditD1InstantLowersTest is System {
         vm.startPrank(governor);
         vm.expectRevert(bytes4(keccak256("OutOfBounds()")));
         params.lowerCap(ETH, 0);
+        params.lowerCap(ETH, 2_000e18);
         vm.expectRevert(bytes4(keccak256("OutOfBounds()")));
-        params.lowerCap(ETH, 1e18); // under 1/100 of the live price: a unit error
+        params.lowerCap(ETH, 1e18); // under 1/100 of the cap standing: a unit error (goal audit GIA-1: no price read)
         vm.expectRevert(bytes4(keccak256("UnknownIlk()")));
         params.lowerLine("NOPE", 0);
         vm.stopPrank();

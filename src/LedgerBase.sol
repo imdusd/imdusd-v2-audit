@@ -372,11 +372,13 @@ abstract contract LedgerBase is TransientReentrancyGuard {
 
     /// @dev Pay `debt` down from yield accrued since `p.yieldMark` (see the contract docstring). Returns
     /// the new debt. Does not write `p.debt`; the caller records it. Skips when unpriced.
+    /// The fee is the position's BOUND yieldFee (goal audit GLP-2): a matured raise reaches the yield of an
+    /// open position only once its version binds (RISK_GRACE later), and every touch before that (anyone's `harvest`, the
+    /// borrower's own adjust, which harvests before it rebinds) settles the yield at the old fee.
     function _harvest(
         bytes32 ilk,
         uint256 id,
         ParametersBase.Config memory c,
-        ParametersBase.Risk memory r,
         Pricer.Quote memory q,
         IlkState storage s,
         Position storage p,
@@ -391,7 +393,8 @@ abstract contract LedgerBase is TransientReentrancyGuard {
             return debt;
         }
         if (!q.priced) return debt; // keep the mark: harvest later at a trustworthy price
-        (uint256 taken, uint256 credit) = _yieldTake(p.collateral, mark, rateNow, q.low, r.yieldFee, debt);
+        (uint256 taken, uint256 credit) =
+            _yieldTake(p.collateral, mark, rateNow, q.low, params.boundRisk(ilk, p.version).yieldFee, debt);
         p.yieldMark = uint192(rateNow);
         if (credit == 0) return debt;
         p.collateral -= taken.toUint128();
@@ -501,9 +504,15 @@ abstract contract LedgerBase is TransientReentrancyGuard {
         return need;
     }
 
-    /// @dev The mat and chop that bind `p` for liquidation now: its version's, or a newer bound version's.
-    function _liq(bytes32 ilk, Position storage p, uint256 liveMat) internal view returns (uint256 mat, uint256 chop) {
-        (mat, chop) = params.liqRisk(ilk, p.version);
+    /// @dev What a liquidation of `p` reads (goal audit GLP-1/2/3): the record its version binds now (its own, or
+    /// a newer bound one: mat, chop, skew, yieldFee, buffer, dust) and the quote at that record's skew.
+    function _liqQuote(bytes32 ilk, Position storage p)
+        internal
+        view
+        returns (ParametersBase.LiqRisk memory lr, Pricer.Quote memory q)
+    {
+        lr = params.boundRisk(ilk, p.version);
+        q = pricer.quoteAt(ilk, lr.skew);
     }
 
     function _healthy(uint256 collateral, uint256 debt, uint256 price, uint256 mat) internal pure returns (bool) {

@@ -164,7 +164,9 @@ contract BridgeBreakerTest is W4Bridge {
     }
 
     /// B3: the governor cannot reset instantly; nobody else can trip or propose; the timelock is 48h; a reset proposed
-    /// before a trip (or naming an earlier trip) never releases a later one.
+    /// before a trip (or naming an earlier trip) never releases a later one. Goal audit BIA-F2: a stale or moot reset is
+    /// ACCEPTED at proposal (a stranger's apply or forged stream in front cannot revert the Safe's batch), refused at
+    /// application when stale, a no-op when nothing is tripped; a FUTURE trip is refused at proposal (never parked).
     function test_noInstantReset() public {
         vm.prank(attacker);
         vm.expectRevert(Governed.NotGovernor.selector);
@@ -172,8 +174,10 @@ contract BridgeBreakerTest is W4Bridge {
         vm.prank(safe);
         rh.pause(HOME); // audit wave 5: a reset is proposed (and applied) only on a paused path
         vm.prank(safe);
-        vm.expectRevert(ImdBridge.BadPayload.selector); // not tripped: nothing to reset
-        rh.propose(_reset(0));
+        vm.expectRevert(ImdBridge.BadPayload.selector); // a trip that has not happened: never parked
+        rh.propose(_reset(1));
+        _govern(rh, _reset(0)); // nothing tripped: accepted, a no-op
+        assertFalse(_tripped());
         // trip 1 (by the Safe, instant), reset proposed, then 48h - 1 s is too early
         vm.expectEmit(address(rh));
         emit BreakerTripped(HOME, 1, safe);
@@ -186,8 +190,13 @@ contract BridgeBreakerTest is W4Bridge {
         vm.expectRevert(Governed.NotGovernor.selector);
         rh.propose(_reset(2));
         vm.prank(safe);
+        rh.propose(_reset(1)); // the stale trip: accepted at proposal ...
+        vm.warp(vm.getBlockTimestamp() + 48 hours);
         vm.expectRevert(ImdBridge.BadPayload.selector);
-        rh.propose(_reset(1)); // the stale trip
+        rh.applyPending(); // ... never applied
+        assertTrue(_tripped());
+        vm.prank(safe);
+        rh.cancel();
         vm.prank(safe);
         rh.propose(_reset(2));
         vm.warp(vm.getBlockTimestamp() + 48 hours - 1);
@@ -196,11 +205,13 @@ contract BridgeBreakerTest is W4Bridge {
         vm.warp(vm.getBlockTimestamp() + 1);
         rh.applyPending();
         assertFalse(_tripped());
-        // a reset naming trip 2 is refused now (nothing tripped), and cannot be parked for a later trip
+        // a reset naming trip 2 now resets nothing (a no-op), and one naming trip 3 cannot be parked for a later trip
+        _govern(rh, _reset(2));
+        assertFalse(_tripped());
         vm.prank(safe);
         vm.expectRevert(ImdBridge.BadPayload.selector);
-        rh.propose(_reset(2));
-        // trip 3 by the queue; a stale reset(2) is refused; only reset(3) passes
+        rh.propose(_reset(3));
+        // trip 3 by the queue; a stale reset(2) never applies; only reset(3) does
         _govern(rh, abi.encode(uint8(5), HOME)); // reopened to queue
         vm.warp(vm.getBlockTimestamp() + 1 days); // the reopened path's limits and allowance refill
         _queuePast(0);
@@ -208,10 +219,14 @@ contract BridgeBreakerTest is W4Bridge {
         rh.pause(HOME);
         assertEq(_trips(), 3);
         vm.prank(safe);
-        vm.expectRevert(ImdBridge.BadPayload.selector);
         rh.propose(_reset(2));
+        vm.warp(vm.getBlockTimestamp() + 48 hours);
+        vm.expectRevert(ImdBridge.BadPayload.selector);
+        rh.applyPending();
         vm.prank(safe);
-        rh.propose(_reset(3));
+        rh.cancel();
+        _govern(rh, _reset(3));
+        assertFalse(_tripped());
     }
 
     /// The breaker only stops claims: instant mints and queueing go on (the inbound limit still bounds what queues), and a

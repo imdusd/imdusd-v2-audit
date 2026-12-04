@@ -2,6 +2,8 @@
 pragma solidity 0.8.38;
 
 import {IFeed} from "../interfaces/IFeed.sol";
+import {FeedTraits} from "../house/feeds/FeedTraits.sol";
+import {IFeed as HFeed} from "../house/interfaces/IFeed.sol";
 
 /// @notice Prices a yield-bearing share (ERC-4626, or wstETH) from its exchange rate and a feed for the
 /// underlying, with the exchange rate's GROWTH capped.
@@ -14,6 +16,11 @@ import {IFeed} from "../interfaces/IFeed.sol";
 ///
 /// The capped rate is also what the Ledger harvests yield against, so a donation cannot be
 /// harvested either.
+/// TRUSTED SOURCE (goal audit core-yield-harvest F1): where the rate is an ORACLE's answer (Base wstETH: Chainlink's
+/// stETH-per-wstETH proxy) and not the token's own getter, a wrong-high answer reads as the capped ceiling, so a harvest in
+/// that block takes collateral up to all the headroom grown since the last poke (`maxGrowthPerSecond` x the time since it)
+/// above the real rate, and a poke then ratchets `highRate` to it. The borrower loses yieldFee x those shares (the rest pays
+/// their debt); bounded by the headroom, so the keeper pokes such a feed daily (the operator runbook, not public). A negative answer is unpriced.
 contract RateFeed is IFeed {
     address public immutable rateSource;
     /// @dev `convertToAssets(uint256)` (called with 1e18) or a zero-argument getter such as wstETH's
@@ -60,7 +67,12 @@ contract RateFeed is IFeed {
         bytes memory call_ = passOneE18 ? abi.encodeWithSelector(selector, uint256(1e18)) : abi.encodeWithSelector(selector);
         (bool success, bytes memory data) = rateSource.staticcall(call_);
         if (!success || data.length < 32) return (0, false);
-        return (abi.decode(data, (uint256)), true);
+        rate = abi.decode(data, (uint256));
+        // Goal audit core-yield-harvest F1: a Chainlink rate proxy answers an int256 (`latestAnswer`); a negative answer
+        // decoded as uint256 read as ~2^256, which `rate()` capped to the ceiling, and a harvest took principal up to all the
+        // headroom accrued since the last poke. A word past int256's range is no rate: unpriced, as a source that reverts.
+        if (rate > uint256(type(int256).max)) return (0, false);
+        ok = true;
     }
 
     /// @notice min(live rate, max(checkpoint grown at the cap, highest rate accepted)); the live rate when UNCAPPED. Zero if
@@ -93,7 +105,7 @@ contract RateFeed is IFeed {
     function latestValue() external view returns (uint256 value, uint64 updatedAt) {
         uint256 r = rate();
         (uint256 u, uint64 at) = underlying.latestValue();
-        if (r == 0 || u == 0) return (0, 0);
+        if (r == 0 || u == 0 || r > type(uint256).max / u) return (0, 0); // too large reads as no value (core-pricer F1 class)
         return (r * u / 1e18, at);
     }
 
@@ -103,5 +115,13 @@ contract RateFeed is IFeed {
 
     function maxAge() external view returns (uint256) {
         return underlying.maxAge();
+    }
+
+    /// @notice Goal audit proven-pool F3: a core composite ANSWERS the trait, so the house's `FeedTraits.attesterFree` (free =
+    /// proven, or no `converged()` answer) never reads it as attester-free whatever is below it: a house ProductFeed over a core
+    /// composite of a swarm leaf read proven. Converged = every input holds what its source attested (an input without the
+    /// trait counts as converged, as in the house composites). The core Pricer reads no trait.
+    function converged() external view returns (bool) {
+        return FeedTraits.converged(HFeed(address(underlying))) && FeedTraits.converged(HFeed(rateSource));
     }
 }

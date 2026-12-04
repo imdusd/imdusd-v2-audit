@@ -8,6 +8,7 @@ import {Adjust} from "./interfaces/IPositions.sol";
 
 interface IPositionLedger {
     function onTransfer(uint256 id, address from, address to) external;
+    function positionId(address owner, bytes32 ilk, uint256 salt) external pure returns (uint256);
 }
 
 interface ILedgerExecute {
@@ -33,7 +34,9 @@ interface ILedgerExecute {
 /// `openFor` and `borrowFor` (here; they call the Ledger's `execute`) let a fresh key own a position and borrow to any
 /// address without ever holding gas. One sequential nonce per owner across all three; `bumpNonce(n)` jumps
 /// the nonce to `n`, which cancels every outstanding signature with a nonce below `n` (the whole pre-signed
-/// queue).
+/// queue). Each signature also binds the position's transfer EPOCH at signing (goal audit TA-1): like a direct grant,
+/// a signed grant, borrow or change dies when the position changes hands and never revives when it comes back (the
+/// all-positions grant, `id == 0`, signs epoch 0 and follows its owner as `approveOperator(0, ...)` does).
 interface IPositionLedgerNft {
     function nft() external view returns (address);
 }
@@ -50,12 +53,12 @@ contract PositionNFT is ERC721, EIP712 {
     uint8 public constant BORROW_ANY = 64;
 
     bytes32 public constant PERMIT_TYPEHASH =
-        keccak256("PermitOperator(address owner,uint256 id,address operator,uint8 mask,uint256 nonce,uint256 deadline)");
+        keccak256("PermitOperator(address owner,uint256 id,address operator,uint8 mask,uint256 nonce,uint256 deadline,uint256 epoch)");
     bytes32 public constant OPEN_TYPEHASH = keccak256(
-        "OpenFor(address owner,bytes32 ilk,uint256 salt,int256 dCollateral,int256 dDebt,uint64 rate,bool viaAsset,uint256 maxUpfrontFee,address to,uint256 nonce,uint256 deadline)"
+        "OpenFor(address owner,bytes32 ilk,uint256 salt,int256 dCollateral,int256 dDebt,uint64 rate,bool viaAsset,uint256 maxUpfrontFee,address to,uint256 nonce,uint256 deadline,uint256 epoch)"
     );
     bytes32 public constant BORROW_TYPEHASH = keccak256(
-        "BorrowFor(address owner,uint256 id,uint256 amount,address to,uint256 maxUpfrontFee,uint256 nonce,uint256 deadline)"
+        "BorrowFor(address owner,uint256 id,uint256 amount,address to,uint256 maxUpfrontFee,uint256 nonce,uint256 deadline,uint256 epoch)"
     );
 
     /// @notice The Ledger that mints, burns and acts for these positions. Bound once by `binder` (the deployer), after the
@@ -131,7 +134,8 @@ contract PositionNFT is ERC721, EIP712 {
                 a.maxUpfrontFee,
                 a.to,
                 _useNonce(owner),
-                deadline
+                deadline,
+                epochOf[IPositionLedger(ledger).positionId(owner, ilk, salt)]
             )
         );
         _verify(owner, h, deadline, sig);
@@ -146,7 +150,9 @@ contract PositionNFT is ERC721, EIP712 {
         external
     {
         address owner = ownerOf(id);
-        bytes32 h = keccak256(abi.encode(BORROW_TYPEHASH, owner, id, amount, to, maxUpfrontFee, _useNonce(owner), deadline));
+        bytes32 h = keccak256(
+            abi.encode(BORROW_TYPEHASH, owner, id, amount, to, maxUpfrontFee, _useNonce(owner), deadline, epochOf[id])
+        );
         _verify(owner, h, deadline, sig);
         Adjust memory a;
         a.dDebt = int256(amount);
@@ -168,7 +174,8 @@ contract PositionNFT is ERC721, EIP712 {
     function permitOperator(address owner, uint256 id, address operator, uint8 mask, uint256 deadline, bytes calldata sig)
         external
     {
-        bytes32 h = keccak256(abi.encode(PERMIT_TYPEHASH, owner, id, operator, mask, _useNonce(owner), deadline));
+        bytes32 h =
+            keccak256(abi.encode(PERMIT_TYPEHASH, owner, id, operator, mask, _useNonce(owner), deadline, epochOf[id]));
         _verify(owner, h, deadline, sig);
         _setRights(owner, id, operator, mask);
     }

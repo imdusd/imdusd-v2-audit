@@ -37,7 +37,7 @@ interface ISeatFigure {
 /// leg reads may fall at most `MAX_FALL_PER_UPDATE_BPS` (20%) below the previously ACCEPTED median per new
 /// attestation. A lower attestation reads `previous x 0.8`, and that becomes the accepted value the next
 /// attestation steps from: a real 40% crash lands at 0.8, then 0.64, then 0.6. No time-based wait. Rises
-/// pass through uncapped here: a median rise raises the value 1:1 (trend only keeps factor <= 1), bounded only by
+/// are not capped here: a RECORDED median rise raises the value 1:1 (trend only keeps factor <= 1), bounded only by
 /// the median leaf's own epoch cap, and the later fall back is throttled to 20% per attestation. Only the median leg:
 /// the spot leg is hardened in the recipe, and the Pricer collapses to the median when the legs diverge.
 /// The cap bounds the accepted wei median, not the value: `trend` is computed in USD and is not under it, so a capped
@@ -46,19 +46,24 @@ interface ISeatFigure {
 /// The FIGURE (sales7d, which scales both legs through `liquidity`) steps by the same rule, at most 20% down and
 /// 25% (+1 seat) up per new attestation (audit wave 1, panel 6): a rise in it loosens the LTV, so it is capped both ways.
 ///
-/// "New attestation" = a strictly newer `updatedAt` on the median feed. SwarmFeed refuses an attestation
-/// older than its current one but admits one with an EQUAL `issuedAt`; such a replacement is NOT a new
-/// update: it is capped against the same base as the attestation it replaced, so re-submitting, re-reading
-/// or re-poking never steps the value down further.
+/// "New attestation" = a strictly newer `updatedAt` on the median feed: one step from the accepted value live before it.
+/// SwarmFeed refuses an attestation older than its current one but admits one with an EQUAL `issuedAt`; such a
+/// replacement is NOT a new update: it is capped against the higher of the base of the attestation it replaced and the
+/// accepted value live before it, so it never steps the value down further (no ratchet by alternating two equal-time
+/// attestations), and never falls more than 20% from the value live before it either. Re-submitting, re-reading or
+/// re-poking never steps the value down further.
 ///
-/// The cap state is recorded lazily by permissionless `poke`: every view computes the accepted value from
-/// the recorded state and the feed's live reading, so the Pricer never reads a stale cap. The state holds
-/// the last RECORDED attestation (`raw`, `at`) and the accepted value before it (`base`); the live reading
-/// is one step from it. Two attestations landing with no poke between them count as ONE step (the first is
-/// no longer readable), so an unpoked fall is capped harder (the leg falls slower), never looser. Anyone who
-/// wants a fall recognised (a liquidator, the relayer) pokes after each attestation. One poke IS needed: with
-/// nothing recorded (a fresh leaf, the beta deploy) the type prices at 0 until a poke records the first
-/// attestation (audit wave 1: before, every attestation ahead of the first poke was accepted raw).
+/// THE CAP HOLDS AGAINST THE LIVE ACCEPTED VALUE, in every order of attestations and pokes (goal audit HS-2:
+/// before, an unpoked rise was read live and an attestation replacing it unpoked was capped against the
+/// OLDER recorded value, so a 50% fall passed in one step). The state holds the last RECORDED attestation (`raw`, `at`)
+/// and the accepted value before it (`base`); the recorded accepted value is `raw` capped against `base`. A live reading
+/// not yet recorded counts only DOWNWARD: a lower one reads capped 20% under the recorded accepted value at once (a fall
+/// needs no poke, and two unpoked falls are one step: capped harder, never looser), a higher one waits for a `poke` to
+/// record it (an unrecorded rise could be replaced, unread, by a fall the cap could no longer see). Every live accepted
+/// value is therefore a recorded one or at most 20% under it, and each recording steps from the recorded accepted value.
+/// Anyone who wants a rise recognised (a borrower, the relayer) pokes after the attestation; the keeper pokes after
+/// every relay. One poke IS needed: with nothing recorded (a fresh leaf, the beta deploy) the type prices at 0 until a
+/// poke records the first attestation (audit wave 1: before, every attestation ahead of the first poke was accepted raw).
 contract SeatFeed is IFeed {
     struct Point {
         uint192 value;
@@ -76,7 +81,9 @@ contract SeatFeed is IFeed {
     uint256 public constant MAX_FIGURE_RISE_BPS = 2500;
 
     /// @notice The last recorded median attestation: its raw wei value and figure, its `updatedAt`, and the accepted
-    /// value and figure before it (the bases they are capped against). `at` 0 = nothing recorded: the type prices at 0
+    /// value and figure before it (the bases they are capped against), and `figureCeil`, the highest figure any attestation
+    /// of time `at` may record: 25% (+1) over the accepted figure before that time, fixed when `at` moves, so equal-time
+    /// replacements cannot ratchet the figure up (a review, FR-1). `at` 0 = nothing recorded: the type prices at 0
     /// until a `poke` records the first attestation (audit wave 1: otherwise every attestation before the first poke
     /// was accepted raw).
     struct Cap {
@@ -85,6 +92,7 @@ contract SeatFeed is IFeed {
         uint64 at;
         uint32 figureBase;
         uint32 figureRaw;
+        uint32 figureCeil;
     }
 
     IFeed public immutable median; // attested 7-day p25, wei per seat; its figure = distinct seats sold
@@ -114,7 +122,7 @@ contract SeatFeed is IFeed {
         (uint256 m, uint64 t) = median_.latestValue();
         if (m != 0) {
             uint32 f = _figureNow();
-            cap = Cap({base: uint128(m), raw: uint128(m), at: t, figureBase: f, figureRaw: f});
+            cap = Cap({base: uint128(m), raw: uint128(m), at: t, figureBase: f, figureRaw: f, figureCeil: _figureCeil(f)});
         }
     }
 
@@ -129,24 +137,32 @@ contract SeatFeed is IFeed {
 
     // ---------------------------------------------------------------- fall cap
 
-    /// @notice The accepted wei median: the live attestation, capped at a 20% fall from the accepted value
-    /// before it. Always current (computed from the recorded state and the live reading; no poke needed).
+    /// @notice The accepted wei median: the recorded attestation capped at a 20% fall from the accepted value before it,
+    /// or, while a different live attestation is not yet recorded, the lower of that and the live one capped at a 20% fall
+    /// from it (falls at once, rises after a `poke`; HS-2).
     function acceptedMedian() public view returns (uint256) {
         (uint256 m, uint64 t) = median.latestValue();
         Cap memory c = cap;
         if (m == 0 || c.at == 0) return 0;
-        return t > c.at ? _capped(m, _capped(c.raw, c.base)) : _capped(m, c.base);
+        uint256 x = _capped(c.raw, c.base);
+        if (t == c.at && m == c.raw) return x;
+        uint256 v = _capped(m, t == c.at && c.base > x ? c.base : x); // what a poke would record (`_record`)
+        return v < x ? v : x;
     }
 
     /// @notice The accepted figure (distinct seats sold): the live attestation's, moved at most 20% down or 25% (+1) up
     /// from the accepted figure before it, by the same new-attestation rule as the median (audit wave 1, panel 6: the
     /// liquidity term read the signed figure raw, so one attestation could cut both priced legs 90%).
+    /// The same rule as the median (HS-2): an unrecorded live figure counts only downward until a `poke` records it.
     function acceptedFigure() public view returns (uint256) {
         (, uint64 t) = median.latestValue();
         Cap memory c = cap;
         if (c.at == 0) return 0;
         uint256 f = _figureNow();
-        return t > c.at ? _cappedFigure(f, _cappedFigure(c.figureRaw, c.figureBase)) : _cappedFigure(f, c.figureBase);
+        uint256 x = _cappedFigure(c.figureRaw, c.figureBase, c.figureCeil);
+        if (t == c.at && f == c.figureRaw) return x;
+        uint256 v = _cappedFigure(f, t == c.at && c.figureBase > x ? c.figureBase : x, c.figureCeil);
+        return v < x ? v : x;
     }
 
     function _figureNow() private view returns (uint32) {
@@ -154,11 +170,17 @@ contract SeatFeed is IFeed {
         return f > type(uint32).max ? type(uint32).max : uint32(f);
     }
 
-    /// @dev `raw` kept within [base x (1 - 20%), base x (1 + 25%) + 1].
-    function _cappedFigure(uint256 raw, uint256 base) private pure returns (uint32) {
+    /// @dev `raw` kept within [base x (1 - 20%), min(base x (1 + 25%) + 1, ceil)]. `base <= ceil` always (the base only
+    /// moves to a value already under the ceiling), so the range is never empty.
+    function _cappedFigure(uint256 raw, uint256 base, uint256 ceil) private pure returns (uint32) {
         uint256 lowest = base * (10_000 - MAX_FALL_PER_UPDATE_BPS) / 10_000;
-        uint256 highest = base * (10_000 + MAX_FIGURE_RISE_BPS) / 10_000 + 1;
+        uint256 highest = Math.min(base * (10_000 + MAX_FIGURE_RISE_BPS) / 10_000 + 1, ceil);
         return uint32(raw < lowest ? lowest : raw > highest ? highest : raw);
+    }
+
+    /// @dev The highest figure an attestation of a new time may record: 25% (+1) over the accepted figure before it.
+    function _figureCeil(uint256 base) private pure returns (uint32) {
+        return uint32(Math.min(base * (10_000 + MAX_FIGURE_RISE_BPS) / 10_000 + 1, type(uint32).max));
     }
 
     /// @notice USD per seat from the accepted (fall-capped) median, no reflexive terms. The auction's opening
@@ -174,8 +196,11 @@ contract SeatFeed is IFeed {
         return raw < lowest ? lowest : raw;
     }
 
-    /// @dev Record the live median attestation in the cap state. A strictly newer one steps the base to the
-    /// accepted value of the recorded one; an equal-time replacement only replaces `raw` (same base).
+    /// @dev Record the live median attestation in the cap state. A strictly newer one steps the base to the recorded
+    /// accepted value; an equal-time replacement raises the base to it if higher, never lowers it (HS-2: before, the
+    /// replacement kept the old base and could undo a recorded rise in one step). The figure's base moves the same way for
+    /// its fall cap, but its RISE stays under `figureCeil`, fixed when `at` moved (FR-1: a raised base would let alternated
+    /// equal-time replacements step the figure up 25% per poke, past the wave-1 M5 cap per new attestation).
     function _record() private {
         (uint256 m, uint64 t) = median.latestValue();
         if (m == 0) return;
@@ -185,13 +210,15 @@ contract SeatFeed is IFeed {
             // The first attestation recorded is accepted raw (value and figure).
             c.base = uint128(m);
             c.figureBase = f;
+            c.figureCeil = _figureCeil(f);
             c.at = t;
-        } else if (t > c.at) {
-            c.base = uint128(_capped(c.raw, c.base));
-            c.figureBase = _cappedFigure(c.figureRaw, c.figureBase);
-            c.at = t;
-        } else if (t < c.at || (m == c.raw && f == c.figureRaw)) {
+        } else if (t < c.at || (t == c.at && m == c.raw && f == c.figureRaw)) {
             return;
+        } else {
+            uint256 x = _capped(c.raw, c.base);
+            uint32 fx = _cappedFigure(c.figureRaw, c.figureBase, c.figureCeil);
+            if (t > c.at) (c.base, c.figureBase, c.figureCeil, c.at) = (uint128(x), fx, _figureCeil(fx), t);
+            else (c.base, c.figureBase) = (c.base > x ? c.base : uint128(x), c.figureBase > fx ? c.figureBase : fx);
         }
         c.raw = uint128(m);
         c.figureRaw = f;

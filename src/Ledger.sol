@@ -157,7 +157,6 @@ contract Ledger is LedgerBase {
     function harvest(bytes32 ilk, uint256[] calldata ids) external nonReentrant {
         ParametersBase.Config memory c = _config(ilk);
         if (c.yieldRate == address(0)) revert NotYieldBearing();
-        ParametersBase.Risk memory r = params.storedRisk(ilk);
         Pricer.Quote memory q = _quote(ilk);
         IlkState storage s = ilkState[ilk];
         _accrue(ilk, s);
@@ -166,7 +165,7 @@ contract Ledger is LedgerBase {
             Position storage p = _positions[ids[i]];
             uint256 debt = _debtOf(p);
             uint256 oldDebt = p.debt;
-            uint256 newDebt = _harvest(ilk, ids[i], c, r, q, s, p, debt);
+            uint256 newDebt = _harvest(ilk, ids[i], c, q, s, p, debt);
             if (newDebt != debt) {
                 _record(s, p, oldDebt, p.rate, newDebt, p.rate);
                 if (c.redeemable) _relist(ilk, ids[i], oldDebt != 0, newDebt != 0, false, 0, 0);
@@ -201,7 +200,7 @@ contract Ledger is LedgerBase {
         // harvest, which may pay the debt off entirely.
         uint256 oldDebt = p.debt;
         uint64 oldRate = p.rate;
-        uint256 debt = _harvest(ilk, id, c, r, q, s, p, _debtOf(p));
+        uint256 debt = _harvest(ilk, id, c, q, s, p, _debtOf(p));
         bool hadDebt = debt != 0;
 
         // collateral in
@@ -221,6 +220,11 @@ contract Ledger is LedgerBase {
         // debt
         if (a.dDebt > 0) {
             uint256 amount = uint256(a.dDebt);
+            // F3's unbacked brake, judged on the state before this borrow (goal audit brake-exotic-margin-F1): the upfront fee
+            // and the premium below are minted to the Treasury, and `_checkBrake` reads the Treasury's imdUSD as cover, so
+            // checked after them a borrow's own fee (backed only by the same new debt) lifted the brake it was stopped by.
+            // `setRate` checks before its premium mint for the same reason.
+            _checkBrake();
             // F1 (Liquity v2): every debt increase pays RATE_COOLDOWN of interest on the amount at the TYPE'S average rate,
             // read before this borrow; on an empty type, at the borrower's own rate. A rate drop through a fresh position
             // (repay, move the collateral, reborrow lower) therefore costs 7 days at the market's average rate, not at the old
@@ -235,7 +239,15 @@ contract Ledger is LedgerBase {
                     emit UpfrontFee(id, ilk, fee);
                 }
             }
-            if (!hadDebt) {
+            if (hadDebt) {
+                // Goal audit GLP-7: new debt is never issued below the floor in force. A position under a raised floor is
+                // moved to it when it borrows more (its own risk-taking act; no premium, the cooldown untouched: the house
+                // `lift` rule). An untouched position keeps its rate: a floor raise reaches it only through its next borrow.
+                if (p.rate < r.rateFloor) {
+                    p.rate = r.rateFloor;
+                    emit RateSet(id, ilk, r.rateFloor, 0);
+                }
+            } else {
                 if (a.rate < r.rateFloor || a.rate > MAX_RATE) revert RateOutOfRange();
                 // Reopening: the kept rate (0 if the position never had debt, or was liquidated) is the "old rate" of
                 // setRate. Another rate inside the cooldown is a charged change (either direction): the old rate
@@ -264,11 +276,9 @@ contract Ledger is LedgerBase {
             }
             debt += amount;
             s.debt += amount.toUint128();
-            // F3: bad debt keeps its room in the type's line (a hole never re-lends), and new debt stops on every type
-            // while the system's unbacked supply is past the brake.
+            // F3: bad debt keeps its room in the type's line (a hole never re-lends); the brake was checked above.
             if (uint256(s.debt) + s.badDebt > r.line) revert CeilingExceeded();
             _checkLines(ilk);
-            _checkBrake();
             token.mint(to, amount);
         } else if (a.dDebt < 0) {
             uint256 amount = uint256(-a.dDebt);
@@ -381,8 +391,9 @@ contract Ledger is LedgerBase {
         _settle();
     }
 
-    /// @notice Liquidator: close this position (LedgerSettlement.liquidatePosition).
-    function liquidatePosition(uint256, uint256, address, address) external returns (uint256, uint256, uint256) {
+    /// @notice Liquidator: close this position (LedgerSettlement.liquidatePosition): repaid, seized, bad debt, and what the
+    /// payer leg received.
+    function liquidatePosition(uint256, uint256, address, address) external returns (uint256, uint256, uint256, uint256) {
         _settle();
     }
 
@@ -442,41 +453,31 @@ contract Ledger is LedgerBase {
 
     /// @notice The debt one liquidation of `id` at `price` would repay now: the whole debt on a type that closes
     /// in full, or what restores `mat + targetBuffer`. 0 if already at the target. Measured after the pending harvest, which
-    /// the liquidation runs first.
+    /// the liquidation runs first, with the position's bound record (buffer and dust included: goal audit GLP-3).
     function liquidationNeed(uint256 id, uint256 price) external view returns (uint256) {
-        (, ParametersBase.Risk memory r, uint256 mat, uint256 chop, uint256 collateral, uint256 debt) =
-            _liqView(id);
-        uint256 buffer = params.targetBuffer(ilkOf(id));
-        return _liquidationNeed(collateral, debt, price, mat, chop, buffer, r.dust);
+        (, ParametersBase.LiqRisk memory lr, uint256 collateral, uint256 debt) = _liqView(id);
+        return _liquidationNeed(collateral, debt, price, lr.mat, lr.chop, lr.buffer, lr.dust);
     }
 
-    /// @notice Liquidation health, at the position's bound risk version, after the pending harvest (which the
-    /// liquidation runs first; every borrower touch runs it before its own health check too).
+    /// @notice Liquidation health, at the position's bound risk record (mat, the skew of its price, the yieldFee
+    /// of its pending harvest), after that harvest (which the liquidation runs first; every borrower touch runs it before its
+    /// own health check too).
     function healthy(uint256 id) external view returns (bool ok, bool priced) {
-        (Pricer.Quote memory q,, uint256 mat,, uint256 collateral, uint256 debt) = _liqView(id);
-        return (_healthy(collateral, debt, q.low, mat), q.priced);
+        (Pricer.Quote memory q, ParametersBase.LiqRisk memory lr, uint256 collateral, uint256 debt) = _liqView(id);
+        return (_healthy(collateral, debt, q.low, lr.mat), q.priced);
     }
 
-    /// @dev What liquidation reads for `id`: the quote, risk, bound mat/chop, and the position after its pending harvest.
+    /// @dev What liquidation reads for `id`: the bound record, the quote at its skew, and the position after its pending
+    /// harvest at its yieldFee.
     function _liqView(uint256 id)
         private
         view
-        returns (
-            Pricer.Quote memory q,
-            ParametersBase.Risk memory r,
-            uint256 mat,
-            uint256 chop,
-            uint256 collateral,
-            uint256 debt
-        )
+        returns (Pricer.Quote memory q, ParametersBase.LiqRisk memory lr, uint256 collateral, uint256 debt)
     {
         bytes32 ilk = ilkOf(id);
         Position storage p = _positions[id];
-        ParametersBase.Config memory c = params.config(ilk);
-        q = pricer.quote(ilk);
-        r = params.storedRisk(ilk);
-        (mat, chop) = _liq(ilk, p, q.mat);
-        (collateral, debt) = _afterHarvest(c, r.yieldFee, q, p);
+        (lr, q) = _liqQuote(ilk, p);
+        (collateral, debt) = _afterHarvest(params.config(ilk), lr.yieldFee, q, p);
     }
 
 }

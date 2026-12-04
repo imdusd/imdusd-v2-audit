@@ -130,6 +130,11 @@ contract W6HLedgerStub {
         return type(uint256).max; // wave-7 L5: the in-kind cap, unbounded in this stub
     }
 
+    /// @dev HEFL-1: when the type's bad debt last rose from 0 (an earlier block here: a report that ends a wait).
+    function badSince(bytes32) external pure returns (uint256) {
+        return 1;
+    }
+
     function ilkState(bytes32) external view returns (uint128, uint128, uint256, uint64, uint128) {
         return (0, 0, 0, 0, bad);
     }
@@ -230,10 +235,12 @@ contract W6HInKindSkipByPushTest is Test {
         assertEq(simd.balanceOf(ledger.treasury()), 100e18, "paid in kind once the legs agree");
     }
 
-    /// A dead feed (the type unpriced, low 0) is still skipped, as the README says: the report does not wait on it.
-    function test_deadFeedIsStillSkipped() public {
+    /// A dead feed (the type unpriced, low 0) no longer skips a held, unretired, non-dust token (goal audit HEFL-2): the report
+    /// waits for a price (or for the Safe's RETIRE_SLEEVE_TOKEN), as for a refused one. It used to be skipped.
+    function test_deadFeedWaitsUnlessRetired() public {
         median.set(0); // no median: the type is unpriced (low 0)
         ledger.setLoss(500e18, true);
+        vm.expectRevert(Backstop.FirstLossOwed.selector);
         sleeve.coverBadDebt(SIMD);
         assertEq(simd.balanceOf(ledger.treasury()), 0);
     }

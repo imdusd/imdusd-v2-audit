@@ -103,6 +103,13 @@ contract Redeemer is TransientReentrancyGuard {
     /// `minCollateralOut`: reverts if the collateral received is less. With max-of-legs payout prices a front-runner
     /// can move the payout price up between quote and inclusion; `maxFee` alone does not bound that. It bounds the TOTAL
     /// out, so a fill cut short by `maxPositions` counts against it: size it for what you expect to fill.
+    /// REVERTS (goal audit core-redeemer F1, stated): besides the checks here, NothingRedeemed and CollateralTooLow, the
+    /// collateral token's own revert: the payout is a plain `Join.exit` to the caller, so while the issuer pauses the token, or
+    /// blocklists the caller, the whole redemption reverts with the token's error (nothing moves; the type's floor is shut for
+    /// the pause). Skipping such a position would only change the reason: every position of a type pays in the same token.
+    /// HARVEST ORDER (goal audit core-yield-harvest F2, stated): a visited position whose own harvest pays all its debt is
+    /// skipped but counts against `maxPositions`, so whether someone harvested it first can change how much fills (or
+    /// NothingRedeemed) at a small `maxPositions`, never the price or the fee; size `maxPositions` with room for such rows.
     function redeem(bytes32 ilk, uint256 amount, uint256 maxFee, uint256 maxPositions, uint256 minCollateralOut)
         external
         nonReentrant
@@ -132,7 +139,10 @@ contract Redeemer is TransientReentrancyGuard {
         uint256 supplyBefore = ImdUSD(address(token)).feeBase();
         ledger.burnFrom(msg.sender, redeemed);
 
-        uint256 next = decayedBaseRate(ilk) + Math.mulDiv(redeemed, 1e18, supplyBefore) / r.redeemDivisor;
+        // A fee base of 0 (no supply has stood a bucket yet: ImdUSD.feeBase, goal audit BFB-2) is the capped rise, as in `_fee`.
+        uint256 next = supplyBefore == 0
+            ? FEE_CAP
+            : decayedBaseRate(ilk) + Math.mulDiv(redeemed, 1e18, supplyBefore) / r.redeemDivisor;
         rates[ilk] = Rate(uint192(Math.min(next, FEE_CAP)), uint64(block.timestamp));
         emit Redemption(ilk, msg.sender, redeemed, fee, collateral);
     }

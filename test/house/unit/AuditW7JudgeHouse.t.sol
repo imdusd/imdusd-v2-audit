@@ -208,6 +208,11 @@ contract W7Led {
 
     function cover(bytes32, uint256) external {}
 
+    /// @dev HEFL-1: when the type's bad debt last rose from 0 (an earlier block here: a report that ends a wait).
+    function badSince(bytes32) external pure returns (uint256) {
+        return 1;
+    }
+
     function collectable() external pure returns (uint256) {
         return type(uint256).max; // the wave-7 L5 cap, unbounded here
     }

@@ -53,6 +53,14 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 ///      than maxAge after the stored value last moved also stays within one cap of the previous anchor, so the values
 ///      held in any window [t, t + maxAge) lie within one cap of a value held in the maxAge before it
 ///      (test/unit/AuditW5NhiWindow.t.sol). The price legs keep the per-epoch rule and the bound above.
+///      RESTATED (goal audit HPL-F1 + house-swarmfeed F1: the v1-proven per-epoch anchor design is kept, no
+///      sliding slew budget): "within one cap of A value held" is not "within one cap of EVERY value held". Pairwise, two values
+///      a carrying leaf (NHI) holds less than one maxAge apart can differ by two caps, (1 - c)^2 down / (1 + c)^2 up (NHI 0.85 ->
+///      0.5667, mat 1.7 -> 2.0, between reads 86,399 s apart), and the carry ends at exactly maxAge since the stored value last
+///      moved (`_carryNow`: `>= maxAge`), so an epoch opened then is bounded by its own anchor only. On every other leaf one
+///      attestation, and one second, can put the stored value two caps, (1 + c)^2 - 1 / 1 - (1 - c)^2, from a value a consumer
+///      held (the last value of one epoch and the first of the next): size every consumer margin on the two-cap figure. Who can
+///      do it: the attester key or a wrong majority, each step within its per-epoch cap.
 ///   P2 LIVENESS. Every accepted attestation leaves the stored value as close to its target as the epoch allows (the
 ///      closest point of the band and the epoch's range), and each new epoch moves it a full allowance toward the target or
 ///      onto it (an epoch opens with its range at the anchor, so the range costs nothing at an epoch's first delivery; an
@@ -60,7 +68,12 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 ///      honest attestations of a level H are the only ones relayed, at least one per epoch, the stored value reaches H
 ///      within ceil(ln(max(S, H) / min(S, H)) / ln(1 + cap)) epochs from any stored value S, sooner after a silence
 ///      (the 2x allowance). There is no lock-out: no sequence of earlier attestations can make a later one refused or
-///      make it move the value away from its target.
+///      make it move the value away from its target. RESTATED (goal audit house-swarmfeed F2): "a full
+///      allowance toward the target" holds only while no adversary relays in the same epoch: a relayer landing FIRST (or last)
+///      in every epoch with an in-cap value of its choice holds an honest reversal to (1 + c)(1 - c) = 0.96x per epoch at c = 20%
+///      (0.849 after 4 epochs), for as long as it keeps relaying (the residual below). No on-chain rule meets P2 against that
+///      relayer and P1 against a key at once (the two sequences are identical); the response is the operator's relays and,
+///      for a suspected attester compromise, `lowerLine(ilk, 0)`.
 ///   P3 NO LAUNDERING. A level the feed held only because of a push is never a reference for refusing anything: the only
 ///      reference is the live anchor, and it bounds the step, it refuses nothing.
 /// THE RESIDUAL, stated plainly: an attack lasting k epochs (a compromised attester, a wrong majority, pushed pool reads
@@ -435,6 +448,7 @@ abstract contract SwarmFeed is IFeed {
         uint64 span = a.toBlock - a.fromBlock;
         if (span < minSpan || span > maxSpan) revert WindowSpanOutOfRange(span);
         if (a.toBlock <= lastToBlock) revert WindowNotAdvancing(a.toBlock, lastToBlock);
+        uint256 order = a.toBlock; // what `lastToBlock` becomes
         if (attestationChainId == block.chainid) {
             if (a.toBlock > block.number) revert WindowInFuture(a.toBlock, block.number);
             if (block.number - a.toBlock > maxAge / 12) revert WindowTooOld(a.toBlock, block.number);
@@ -446,10 +460,18 @@ abstract contract SwarmFeed is IFeed {
                 }
             }
             _tickClock(a.toBlock, a.issuedAt);
+            // Goal audit proven-pool F1: the window order is kept against the CAPPED clock, never ahead of it: see below.
+            if (a.toBlock > clockBlock) order = clockBlock;
         }
         bytes32 expected = expectedQuestionHash(a.fromBlock, a.toBlock);
         if (a.questionHash != expected) revert WrongQuestion(expected, a.questionHash);
-        lastToBlock = a.toBlock;
+        // Goal audit proven-pool F1: a remote leaf stores a window ahead of its clock as ending AT the clock (the clock is at most
+        // PARENT_SLACK past the slow projection of the data chain's head). With the raw toBlock stored, one validly signed
+        // window dated at the origin bound (which runs ~1% of the slots since the origin ahead of the honest head) refused every
+        // honest window as not advancing until the head caught up: 4,800 s at a day-old feed, ~3.7 days at a year-old one. Now
+        // one such window holds honest windows back by at most PARENT_SLACK blocks of honest progress (~1 h; ~3,640 s with 1%
+        // of slots missed), whatever the feed's age. Honest windows (at or under the clock) keep their exact order.
+        lastToBlock = uint64(order);
     }
 
     /// @notice The slow projection of the data chain's head at `t` (port note, rule 2); 0 before the first value.

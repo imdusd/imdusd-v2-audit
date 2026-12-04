@@ -358,19 +358,20 @@ contract BridgeReviewTest is TwoChains {
         _open();
         (uint256 i, uint64 n, bytes32 sender) = _forged(60_000e18);
         bytes memory burnIt = abi.encode(uint8(10), HOME_EID, sender, n, homeEp.payloadHashOf(i));
-        // the head nonce (above lazyInboundNonce) cannot be burned on EndpointV2: refused at proposal (audit wave 4), paused or not
+        // a burn of a live payload only on a paused path
         vm.prank(safe);
-        vm.expectRevert(ImdBridge.InfeasibleEndpointAct.selector);
+        vm.expectRevert(abi.encodeWithSelector(ImdBridge.PathOpen.selector, HOME_EID));
         rh.bridge.propose(burnIt);
         vm.prank(safe);
         rh.bridge.pause(HOME_EID);
-        vm.prank(safe);
-        vm.expectRevert(ImdBridge.InfeasibleEndpointAct.selector);
-        rh.bridge.propose(burnIt);
-        // nor skipped: it holds a payload
-        vm.prank(safe);
-        vm.expectRevert(ImdBridge.InfeasibleEndpointAct.selector);
-        rh.bridge.propose(abi.encode(uint8(8), HOME_EID, sender, n));
+        // the head nonce (above lazyInboundNonce) cannot be burned on EndpointV2: goal audit BIA-F1, accepted and a no-op at
+        // apply (the endpoint decides; it was refused at proposal since wave 4 L1); the hash is voided here all the same
+        _govern(rh.bridge, burnIt);
+        assertEq(rhEp.inboundPayloadHash(address(rh.bridge), HOME_EID, sender, n), homeEp.payloadHashOf(i), "endpoint unchanged");
+        assertTrue(rh.bridge.voided(homeEp.payloadHashOf(i)));
+        // nor skipped: it holds a payload (a no-op too)
+        _govern(rh.bridge, abi.encode(uint8(8), HOME_EID, sender, n));
+        assertEq(rhEp.lazyInboundNonce(address(rh.bridge), HOME_EID, sender), n - 1, "not skipped");
         // skip a nonce that was never verified: only the first nonce with no hash (n + 1)
         _govern(rh.bridge, abi.encode(uint8(8), HOME_EID, sender, uint64(n + 1)));
         assertEq(rhEp.lazyInboundNonce(address(rh.bridge), HOME_EID, sender), n + 1);

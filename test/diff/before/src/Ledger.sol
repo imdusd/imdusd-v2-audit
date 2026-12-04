@@ -229,6 +229,7 @@ contract Ledger is LedgerBase {
         // debt
         if (a.dDebt > 0) {
             uint256 amount = uint256(a.dDebt);
+            _checkBrake(); // goal audit brake-exotic-margin-F1, ported to the frozen side (not a strip change): before the fee mints
             // F1 (Liquity v2): every debt increase pays RATE_COOLDOWN of interest on the amount at the TYPE'S average rate,
             // read before this borrow; on an empty type, at the borrower's own rate. A rate drop through a fresh position
             // (repay, move the collateral, reborrow lower) therefore costs 7 days at the market's average rate, not at the old
@@ -277,7 +278,6 @@ contract Ledger is LedgerBase {
             if (uint256(s.debt) + s.badDebt > params.risk(ilk).line) revert CeilingExceeded(); // `r` is the stored risk: the depth rule binds here
             _checkLines(ilk);
             _checkEdge(ilk);
-            _checkBrake();
             token.mint(to, amount);
         } else if (a.dDebt < 0) {
             uint256 amount = uint256(-a.dDebt);

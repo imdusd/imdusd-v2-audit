@@ -166,9 +166,13 @@ contract ReviewLedgerTest is CoreTest {
         vm.prank(governor);
         params.lowerLine(ETH, line);
         // 1,000 of room less the hole: borrowing 1,000 (plus its fee) is refused although debt alone stays under the line.
+        // The hole also trips the unbacked brake, which a borrow now checks FIRST (goal audit brake-exotic-margin-F1): the
+        // brake is lifted here by a mock so this test still isolates the line rule.
+        vm.mockCall(address(params), abi.encodeWithSelector(params.unbackedBrake.selector), abi.encode(uint256(1e18)));
         vm.prank(dave);
         vm.expectRevert(LedgerBase.CeilingExceeded.selector);
         ledger.open(ETH, 0, Adjust(0, 1_000e18, 0, 0, 0, false, type(uint256).max, address(0)));
+        vm.clearMockedCalls();
         (d,,,,) = ledger.ilkState(ETH);
         assertLt(uint256(d) + 1_000e18 + _uf(ETH, 1_000e18, 0), line, "debt alone would have fitted");
         // Cover the hole and the room is back.
@@ -187,7 +191,7 @@ contract ReviewLedgerTest is CoreTest {
         assertEq(ledger.unbacked(), bad - tUsd);
         // unbacked ~2k on a ~62k supply > the 1% brake: no new debt on ANY type.
         assertGt(ledger.unbacked() * 1e18 / usd.circulating(), params.unbackedBrake());
-        // (The upfront fee is minted to the Treasury before the brake reads, so the error's figures move by it.)
+        // (The brake reads the state before the borrow's upfront fee is minted: goal audit brake-exotic-margin-F1.)
         vm.prank(bob);
         vm.expectPartialRevert(LedgerBase.Braked.selector);
         ledger.open(SIMD, 0, Adjust(1_000e18, 1_000e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));

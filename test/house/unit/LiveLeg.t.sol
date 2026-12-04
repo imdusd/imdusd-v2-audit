@@ -139,28 +139,29 @@ contract LiveLegTest is System {
         vm.stopPrank();
     }
 
-    /// `minSeized`: a price update landing ahead of a caller reverts instead of charging him the difference.
+    /// `minPaid` (goal audit GLP-3; was `minSeized`): a price update landing ahead of a caller reverts instead of charging him
+    /// the difference.
     function test_guardRefusesAPriceMovedAhead() public {
         uint256 id = _open(1, 6_000e18, 1.75e18);
         _fundCaller(30_000e18);
         _pair(9e18);
         uint256 snap = vm.snapshotState();
         vm.prank(caller);
-        (, uint256 seen,) = liquidator.liquidate(id);
+        (,,, uint256 seen) = liquidator.liquidate(id, 0, type(uint256).max);
         vm.revertToState(snap);
 
         snap = vm.snapshotState();
         vm.prank(caller);
-        (, uint256 ok,) = liquidator.liquidate(id, seen);
+        (,,, uint256 ok) = liquidator.liquidate(id, seen, type(uint256).max);
         assertEq(ok, seen, "no move: the guard passes at exactly what was seen");
         vm.revertToState(snap);
 
         _pair(9.5e18);
         vm.prank(caller);
-        vm.expectPartialRevert(Liquidator.SeizedTooLow.selector);
-        liquidator.liquidate(id, seen);
+        vm.expectPartialRevert(Liquidator.PaidTooLow.selector);
+        liquidator.liquidate(id, seen, type(uint256).max);
         vm.prank(caller);
-        (, uint256 moved,) = liquidator.liquidate(id);
+        (,,, uint256 moved) = liquidator.liquidate(id, 0, type(uint256).max);
         assertLt(moved, seen, "unguarded, the caller is charged the move");
     }
 }

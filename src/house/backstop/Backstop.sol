@@ -163,7 +163,12 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
     /// @notice When the last report of a type with bad debt booked landed (inside `Ledger.reportLoss`): the end of a
     /// FirstLossOwed wait. A zero-loss report does not move it (a review, FR1).
     /// A withdrawal request that had matured by then may be claimed for CLAIM_WINDOW after it (wave-7 panel 3 judge L6).
+    /// Goal audit HEFL-1: moved only by a report that ENDED A WAIT: one whose type's bad debt was booked in an earlier block
+    /// (`Ledger.badSince`). A liquidation's own same-transaction report ended no wait and moves nothing.
     uint64 public owedEndedAt;
+    /// @notice When that wait began (the earliest `badSince` of the waits that ran into each other). Only a request still
+    /// claimable then (not lapsed) gets the window after `owedEndedAt` (goal audit HEFL-1).
+    uint64 public owedStartedAt;
     /// @notice Collateral an exit could not send (the token refused the transfer): the leaver's to `claim`.
     mapping(address user => mapping(address token => uint256)) public unsent;
 
@@ -515,7 +520,9 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
         // landed may be claimed for a whole CLAIM_WINDOW after it (the lock is the wait itself, not the wait + a new queue).
         uint256 end = uint256(r.at) + QUEUE + CLAIM_WINDOW;
         uint256 ended = owedEndedAt;
-        if (ended >= uint256(r.at) + QUEUE && ended + CLAIM_WINDOW > end) end = ended + CLAIM_WINDOW;
+        // Goal audit HEFL-1: and only for a request the wait actually held, i.e. still claimable when it began (`owedStartedAt`):
+        // a request that had lapsed before is not revived.
+        if (ended >= uint256(r.at) + QUEUE && owedStartedAt < end && ended + CLAIM_WINDOW > end) end = ended + CLAIM_WINDOW;
         if (block.timestamp >= end) revert Expired();
         uint256 shares = r.shares;
         uint256 supply = totalSupply();
@@ -635,7 +642,16 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
         // that matured during it keeps a whole CLAIM_WINDOW from this moment (`withdraw`). A review (FR1): only when this type
         // HAD bad debt booked on entry (`bad`, read before the cover): a zero-loss report (anyone, any time) ended no wait, so it
         // never extends a matured request's window or revives a lapsed one.
-        if (bad != 0) owedEndedAt = uint64(block.timestamp);
+        // Goal audit HEFL-1: nor does a report of bad debt booked in this block (the liquidation's own report: nobody could
+        // have waited); a wait that ran into the previous one keeps its earlier start.
+        if (bad != 0) {
+            uint256 since = ledger.badSince(ilk);
+            if (since < block.timestamp) {
+                if (owedEndedAt < since) owedStartedAt = uint64(since);
+                else if (since < owedStartedAt) owedStartedAt = uint64(since);
+                owedEndedAt = uint64(block.timestamp);
+            }
+        }
         (,,,, uint128 rest_) = ledger.ilkState(ilk);
         uint256 rest = rest_;
         // wave-7 panel 3 judge L5 (P7): in kind only for what a cover would collect (the hub outstanding); bad debt above it is
@@ -652,15 +668,21 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
             // a pushed-up proof makes, no key needed) is not skipped: the report waits (Treasury.coverBadDebt reverts
             // EdgeCoverFailed, Ledger.reportLoss reverts, the liquidation still settles with its bad debt booked) until a newer
             // proof brings the legs together. Skipping would pass the sleeve's first loss to the Treasury and the hub for good.
-            // A token with no price at all (dead feed, unmapped: low 0) is still skipped, as before.
+            // A token with no price at all (dead feed, unmapped: low 0) waits too unless retired or dust (HEFL-2 below).
             // A review before wave 7 (CLAIM, a design choice): the same one-leg-above shape also comes from a GENUINE rally past `skew`
             // while the median lags (it moves one TWIN_STEP per epoch), not only from a pushed proof. The report then waits
             // for hours to days: edge-sleeve withdrawals stay locked (`owedBadDebt`), the house brake stays on the booked bad
             // debt, and one such held token blocks the in-kind payment from EVERY other held token, even ones that would cover
             // the loss. A stranger can re-push a proof to prolong the wait, at the pool-manipulation cost each time. The
             // liquidation itself is never blocked (Liquidator `try ledger.reportLoss`).
-            if (!ok && low != 0) revert FirstLossOwed();
-            if (!ok || low == 0) continue;
+            // Goal audit HEFL-2: a token with NO price now is no longer skipped as such: whoever held a wait (above) until a
+            // leg went stale turned it into the skip, and the first loss passed to the Treasury and the hub for good. It is
+            // skipped only when the Safe has retired it (RETIRE_SLEEVE_TOKEN, 48 h; `retire` refuses a priced token) or it is
+            // dust at its last good price (the conversions' M4 rules); otherwise the report waits for a price, like a refusal.
+            if (!ok || low == 0) {
+                if (_stillRetired(t) || Math.mulDiv(c, lastHigh[t], 1e18) < DUST_VALUE) continue;
+                revert FirstLossOwed();
+            }
             uint256 give = Math.mulDiv(rest, 1e18, low, Math.Rounding.Ceil);
             if (give > c) give = c;
             if (!_trySend(t, to, give)) continue;
@@ -793,14 +815,20 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
     function _convert() internal {
         _clearRetired();
         uint256 today = block.timestamp / 1 days;
-        uint256 h = openHead;
-        uint256 n = openDays.length;
-        if (h == n || openDays[h] + 2 > today) return;
+        // The dust rule's reference (M4), refreshed on EVERY conversion step, before any bucket has to have matured (goal
+        // audit CBS-2: refreshed only when a bucket converted, a holding bought as dust and re-priced since read at its old
+        // price once its feed died, so the next bucket converted without it). Residual: a re-price with no conversion step
+        // (deposit, cancel, realize, request, bid) between it and the feed's death still reads the older price, so a holding
+        // under DUST_VALUE at that price counts as 0: at most DUST_VALUE x (price at death / lastHigh) moves, shared by the
+        // converting buckets.
         for (uint256 i; i < tokens.length; ++i) {
             if (coll[tokens[i]] == 0) continue;
             (, uint256 high, bool good) = oracle.priceOf(tokens[i]);
-            if (good && high != 0) lastHigh[tokens[i]] = high; // the dust rule's reference
+            if (good && high != 0) lastHigh[tokens[i]] = high;
         }
+        uint256 h = openHead;
+        uint256 n = openDays.length;
+        if (h == n || openDays[h] + 2 > today) return;
         (uint256 value, bool ok) = nav();
         if (!ok || _lossOverRoom()) return;
         while (h < n) {

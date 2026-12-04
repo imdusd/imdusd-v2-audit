@@ -50,7 +50,9 @@ ROWS = [
     ("D1 the previous bucket is forgotten (a rise counts after 0-1 h)", "src/ImdUSD.sol", "        uint256 prev = rb + 1 == b && rec != 0 ? (rec >> 112) & LOW_MASK : at;", "        uint256 prev = at;", "testFuzz_J3_hubMintDoesNotCountUntilItStood"),
     # A review before wave 7 (FramingR1HubBrake.t.sol).
     ("R1a every reserve-kind propose restarts reserveLow", H, ") && pendingKinds & RESERVE_KINDS == 1 << kind) {", ")) {", "test_R1a_secondReserveKindKeepsTheLowWaterMark"),
-    ("R1c feeBase reads a record of 0 as a real 0", "src/ImdUSD.sol", "return m == 0 || m > c ? c : m;", "return m > c ? c : m;", "test_known_R1c_recordZeroWindowCountsAFreshMintAtOnce"),
+    ("R1c feeBase reads a record of 0 as a real 0", "src/ImdUSD.sol", "return m == 0 || m - 1 > c ? c : m - 1;", "return m - 1 > c ? c : m - 1;", "test_known_R1c_recordZeroWindowCountsAFreshMintAtOnce"),
+    ("BFB-2 a later zero supply is no record again", "src/ImdUSD.sol", "uint256 at = rec == 0 && pre == 0 ? 0 : Math.min(pre, LOW_MASK - 1) + 1;", "uint256 at = pre == 0 ? 0 : Math.min(pre, LOW_MASK - 1) + 1;", "test_C4_zeroRecordRecursAfterLaunch"),
+    ("BFB-2 the launch's first write is a real 0", "src/ImdUSD.sol", "uint256 at = rec == 0 && pre == 0 ? 0 : Math.min(pre, LOW_MASK - 1) + 1;", "uint256 at = Math.min(pre, LOW_MASK - 1) + 1;", "test_known_R1c_recordZeroWindowCountsAFreshMintAtOnce"),
     ("R1 _noteStart: an all-zero record in bucket 0 is a record", "src/ImdUSD.sol", "        if (rb == b && rec != 0) {\n", "        if (rb == b) {\n", "test_bucketZero_firstNonZeroStartIsRecorded"),
     ("R1 _noteStart: an all-zero record is a previous bucket of 0", "src/ImdUSD.sol", "rb + 1 == b && rec != 0 ? (rec >> 112) & LOW_MASK : at", "rb + 1 == b ? (rec >> 112) & LOW_MASK : at", "test_bucketOne_emptyRecordIsNotAPreviousBucket"),
     # Wave-7 panel 1 judge (AuditW7JudgeHub.t.sol, test/house/unit/AuditW7JudgeOtherImd.t.sol).
@@ -62,7 +64,7 @@ ROWS = [
     ("J4 RETIRE_SLEEVE_TOKEN validated as 2 words", "src/ParametersRules.sol", "(, address t,) = abi.decode(payload, (uint8, address, bool));", "(, address t) = abi.decode(payload, (uint8, address));", "test_J4_shortRetirePayloadIsRefusedAtPropose"),
 ]
 
-HUB_MATCH = "{test/unit/MinterHub.t.sol,test/invariant/HubInvariants.t.sol,test/unit/GovernedByKindCancel.t.sol,test/unit/Core.t.sol,test/unit/AuditD1ExoticMargin.t.sol,test/unit/AuditD1ReserveOrder.t.sol,test/unit/AuditW6JudgeHub.t.sol,test/unit/AuditW6JudgeRetire.t.sol,test/unit/FixReviewD1BrakeRoundTrip.t.sol,test/unit/FixReview2D1BrakeRefill.t.sol,test/unit/FramingR1HubBrake.t.sol,test/unit/AuditW7JudgeHub.t.sol,test/house/unit/AuditW7JudgeOtherImd.t.sol,test/unit/AuditS12HubDrops.t.sol}"
+HUB_MATCH = "{test/unit/MinterHub.t.sol,test/invariant/HubInvariants.t.sol,test/unit/GovernedByKindCancel.t.sol,test/unit/Core.t.sol,test/unit/AuditD1ExoticMargin.t.sol,test/unit/AuditD1ReserveOrder.t.sol,test/unit/AuditW6JudgeHub.t.sol,test/unit/AuditW6JudgeRetire.t.sol,test/unit/FixReviewD1BrakeRoundTrip.t.sol,test/unit/FixReview2D1BrakeRefill.t.sol,test/unit/FramingR1HubBrake.t.sol,test/unit/AuditW7JudgeHub.t.sol,test/house/unit/AuditW7JudgeOtherImd.t.sol,test/unit/AuditS12HubDrops.t.sol,test/unit/GoalDFeeBase.t.sol}"
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import mutlib  # the shared runner: a harness error is an ERROR (exit 1), never a kill; killed = a named test failed
 mutlib.main("hub", ROWS, sys.argv[1:], mutlib.solar(HUB_MATCH, "solar-d1hub-mut"))

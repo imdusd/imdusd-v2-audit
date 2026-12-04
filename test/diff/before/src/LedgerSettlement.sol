@@ -302,9 +302,13 @@ contract LedgerSettlement is LedgerBase {
         // A charged change leaves its old rate for top-ups inside the new cooldown; a free one leaves none. A chain of
         // changes inside one cooldown keeps the rate before the FIRST (audit wave 1: two changes on a dust debt set it to
         // any rate the owner chose, and the top-up premium was paid at that).
-        if (newRate != oldRate) p.premiumRate = inCooldown ? (p.premiumRate != 0 ? p.premiumRate : uint64(oldRate)) : 0;
-        else if (!inCooldown) p.premiumRate = 0; // the clock restarts below: a lapsed premium must not come back with it
-        p.lastRateChange = uint40(block.timestamp);
+        // goal audit CLP-1, ported to the frozen side (not a strip change): only a change restarts the cooldown
+        if (newRate != oldRate) {
+            p.premiumRate = inCooldown ? (p.premiumRate != 0 ? p.premiumRate : uint64(oldRate)) : 0;
+            p.lastRateChange = uint40(block.timestamp);
+        } else if (!inCooldown) {
+            p.premiumRate = 0;
+        }
         _record(s, p, oldDebt, oldRate, debt, newRate);
         if (c.redeemable) _relist(ilk, id, true, true, true, prevHint, nextHint);
         emit RateSet(id, ilk, newRate, premium);

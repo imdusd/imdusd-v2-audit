@@ -1,6 +1,6 @@
 # imdUSD v2: audit snapshot
 
-## Day 1 (this snapshot: the goal audit)
+## Day 1 (this snapshot: the goal-audit fixes)
 
 This snapshot is the DAY-1 build of v2, "hub and spokes". It changes the single-Ledger design that the later sections
 describe (as audited in waves 1-5b); where the two differ, this section is right. No launch date is set and nothing
@@ -18,10 +18,12 @@ here is deployed.
   removed): swarm-priced feeds, NHI, the depth rule, the twin rule, the live payout leg, seats, stock tokens, `writeOff`,
   the edge sleeve, the Allocator, PEG positions. Day-1 changes in the core: the unbacked brake also reads the hub
   (`LedgerBase._checkBrake`: core bad debt less Treasury imdUSD, plus `hub.unbacked()` less
-  `min(exoticMargin, hub.exoticUnbacked())`, against `unbackedBrake x circulating()`; `Parameters.exoticMargin`, kind
+  `min(exoticMargin, hub.exoticUnbacked())`, against `unbackedBrake x feeBase()`; `Parameters.exoticMargin`, kind
   28); the standing bid runs as a self-call inside a try (`Liquidator.standingBid`), so any revert in it falls back to
   the caller path; every instant lower clamps and never reverts on a value that already stands, and drops the pending
-  proposal that would undo it; retired kinds are refused, alone and in a BATCH.
+  proposal that would undo it; retired kinds are refused, alone and in a BATCH. Every number a liquidation reads is
+  held per version of the type's liquidation record, and a harsher change reaches open positions only 7 days after it
+  is applied (see "Goal-audit fixes").
 - **Minter hub** (`src/hub/MinterHub.sol`). One governed contract, one row per spoke (16 for its life): a cap per row, a
   total cap, and an exotic cap over the exotic rows. `used_s = outstanding_s + bad_s + covered_s`. A spoke mints inside
   its room and burns its own balance; it reports losses (`reportLoss`), which the pooled reserve (spokes' fee shares,
@@ -58,8 +60,12 @@ here is deployed.
 - **Governance.** A 2-of-3 Safe per chain (no guardian, no separate freezer): every loosening waits 48 h and is
   re-validated at apply, every tightening is instant.
 
-**Goal audit** (this snapshot; see "Goal audit"): one audit of the whole day-1 contract system at once, 50 items, each
-reading its framing sheet `audit/goal/<key>.md` at this commit. Not in it: the keepers, the launch tooling.
+**Goal-audit fixes** (this snapshot, the twelfth commit; see "Goal-audit fixes"): the goal audit's 50 findings, each
+fixed in code with a regression test or stated in "Known issues after the goal audit", and the Known issues refreshed.
+
+**Goal audit** (sent on the eleventh commit, `ff1c192`; see "Goal audit"): one audit of the whole day-1 contract system
+at once, 50 items, each reading its framing sheet `audit/goal/<key>.md` at `ff1c192`. Not in it: the keepers, the launch
+tooling.
 
 **Wave 7 panels** (sent on the tenth commit, `ab136ba`): 1 the hub and the core brake, 2 the stable module's exit, 3 fixed
 loans and the house loss path, 4 the Morpho lender and the stock oracle (a first audit), 5 the bridge.
@@ -76,25 +82,88 @@ source. A placeholder's size is not a finding; a property that fails at a value 
 the staged launch (deploy, the Safe's files, opening the bridge) has not been rehearsed end to end, and the launch
 tooling is not in this repository.
 
-After the "Goal audit" and "Wave 7" sections below, the rest of this README up to "Audit history" describes the v2 core as audited in
+After the "Goal-audit fixes", "Goal audit" and "Wave 7" sections below, the rest of this README up to "Audit history" describes the v2 core as audited in
 waves 1-5b; that code now lives on
 as the blue-chip core plus the house, and its launch plan (12-07, a beta) is superseded by this section.
 
-## Goal audit (this snapshot)
+## Goal-audit fixes (this snapshot)
+
+The twelfth commit of this repository. It carries the fixes of the goal audit (job
+[`92cb2435`](https://explorer.imd.fun/jobs/92cb2435-fd3a-425b-a14f-87b2d077932f), delivered on `ff1c192`: 50 findings,
+0 high / 3 medium / 33 low / 14 info as judged). We reproduced every finding on `ff1c192` before fixing it and graded
+them 0 high / 1 medium / 26 low / 23 info (the medium: a matured skew raise applied by anyone while a type's price legs
+disagree liquidated healthy positions in that block). Each code fix has a regression test that fails on `ff1c192`
+(`GoalFixA*`, `GoalD*`, `GoalE*`, `AuditD1BridgeGoal*`, `AuditGoalStocks`, `BridgeUnblockMeter`; stateful campaigns
+`GovGraceInvariants` and `HouseGovGraceInvariants`) and a mutation row killed by a named test. An internal review of the
+fixes followed; its findings are fixed here too (`FR-1` SeatFeed's figure ceiling per attestation time, `FR-3` the first
+swap past the band after `initialize`). What was not changed in code is stated in "Known issues after the goal audit".
+
+The 50 sheets in `audit/goal/` are the goal audit's, written for `ff1c192`: their README line numbers and file:line
+references point at that commit, not at this one. They will be regenerated for the next goal.
+
+### What changed since the goal-audit snapshot (`ff1c192`)
+
+- **Governed changes never reach live positions without a week** (GLP-1/2/3/6/7). Every number a liquidation reads (mat,
+  chop, the skew that sets the liquidation price, the yieldFee a harvest charges, the target buffer, dust) is held per
+  version of the type's liquidation record (`ParametersBase.LiqRisk`, read with `Parameters.boundRisk(ilk, version)`). A
+  position stays on the version it last took on risk under; a change harsher in any field binds `RISK_GRACE` (7 days) after
+  it is applied, a kinder or equal one at once. A harvest charges each position's bound yieldFee.
+  `Liquidator.liquidate(id, minPaid, maxRepaid)` and `bite(id, minPaid, maxRepaid)` revert `PaidTooLow` / `RepaidTooHigh`
+  (the one-argument forms remain, unguarded; the `minSeized` forms are gone). `SET_SAVINGS_SHARE` (core) and
+  `SET_EDGE_PREMIUM` (house) accrue every type first. House: a running grace ends at the end stored at the mark, so a
+  lowered `maxLull` reaches only later marks. Core: a borrow on a position under the rate floor moves it to the floor.
+- **Core money guards.** Treasury imdUSD leaves only to cover bad debt, or while none is booked (`BadDebtOutstanding`;
+  core and house), and the payout leaves the fee notes' outstanding face (`NotesShort`) (CBS-1). The unbacked brake is
+  judged before a borrow's own fee mint (brake-exotic-margin F1). A same-rate `setRate` changes nothing (CLP-1). A
+  negative rate answer is unpriced (core-yield-harvest F1). A composite or rate too large to compute reads as no value
+  (core-pricer-feeds F1). A later zero supply is a fee-base record (BFB-2). `lowerCap` reads no price (GIA-1).
+  `MorphoLender.refuse(id)`, the Safe's instant stop for a matured APPROVE (GLP-4). `SET_OFFSETS` names the table it keeps
+  (`keptOffsets()`, checked at propose and apply; GLP-5).
+- **House.** A report ends an in-kind first-loss wait (and opens the claim window after it) only if a real wait happened,
+  and only for requests that wait held (HEFL-1). A held token with no price makes the report wait unless it is retired or
+  dust (HEFL-2). The dust reference is refreshed on every conversion step (CBS-2, core Backstop too). A remote leaf's
+  window is ordered against its capped clock (proven-pool F1); the core composites answer `converged()` (proven-pool F3);
+  the posted depth is bounded (GPA-1). SeatFeed's fall cap holds against the live accepted value (a rise waits for a
+  poke), and the figure's rise ceiling is fixed per attestation time (HS-2, FR-1). A seat sold by force keeps its
+  arrivals for its borrower for 2 days (`SeatJoin.SALE_CLAIM_WINDOW`, HS-3).
+- **Signatures** (TA-1, core and house `PositionNFT`): `PermitOperator`, `BorrowFor` and `OpenFor` carry the position's
+  transfer epoch (`epochOf`, last field): a signed grant, borrow or open dies when the position changes hands.
+- **Stable module.** `rebalance` reads the vault after its deposit and needs the deposit released now (SDC-1); `redeem`
+  prices on the liquidity before the pull, as `quoteRedeem` does (SEL-1); a `SET_BAND` to a new feed closes the band until
+  a poke after the reopen delay on that feed (SRBG-1).
+- **Peg toll** (peg-toll-hook F1): priced on the swap's own path, so splitting a push gains nothing (see Known issues).
+- **Bridge.** Endpoint acts are decided by the endpoint at apply, a refusal is a no-op, with a gas floor (BIA-F1);
+  UNVOID and RESET_BREAKER re-proposals land whatever a stranger did first (BIA-F2); a DROP closes any nonce held at least
+  once (hold-drop F1); duplicate endpoint items in a BATCH apply as no-ops (GTP-1); the `_setLimit` comment states the
+  bound that holds. The house's stale path builders and `script/house/DeployMainnetBridge.s.sol` are deleted:
+  `script/LzPaths.sol` is the one source (lzpaths F1), and file B2 compares every value its batch writes to it
+  (`script/launch/BridgePathCheck.sol`, lzpaths F2).
+- **Stocks.** The price needs a latest round printed after the last recorded multiplier change (`NotYet`, SMF-1);
+  SESSION_ROUNDS binds only in the first `SESSION_WAIT` (30 min) of a session (SOS-1); `sync` saturates instead of
+  overflowing (SMF-2); `MarketCalendar2.openTime` counts each second once (stock-calendar F1).
+- **Stated, not changed** (see "Known issues after the goal audit"): the StockLiquidator float under the oracle's F7
+  (SL-1: a keeper gate), the swarm-leaf bounds (HPL-F1, house-swarmfeed F1/F2), the fee base's third gas-only route
+  (BFB-1), the hub's low-water mark (hub F1/F2), redemption while an issuer pauses (core-redeemer F1), the harvest order
+  (core-yield-harvest F2), the deployer before the seal (GIA-2), one pending slot (GTP-2), the calendar's F2 wording.
+- **Tests.** New mutation list `test/fixtures/peg-hook/mutants.py`; rows added to the core, house-backstop, bridge,
+  stable-module, stock-oracle and house lists for every fix.
+
+## Goal audit (the eleventh commit, `ff1c192`)
 
 The eleventh commit of this repository. ONE audit of the whole day-1 contract system at once, against properties, instead
 of one panel per area: a goal of 50 items, one per mechanism or property cluster (the hub and the core brake; core
 positions, rates, yield harvest, liquidation, prices, losses and Treasury custody; imdUSD's own payment paths; the stable
 module and the toll; the IMD house; fixed loans; the bridge; the Morpho lender and the stock oracle; governance; cross-cutting
 classes such as the supply identity and records reachable by another event). Each item reads its framing sheet,
-**`audit/goal/<key>.md` at this commit**: the files, the PROPERTIES that must hold, the CLAIMS TO CHECK (falsifiable: confirm
+**`audit/goal/<key>.md` at `ff1c192`**: the files, the PROPERTIES that must hold, the CLAIMS TO CHECK (falsifiable: confirm
 or refute each with a test), the KNOWN issues and the proof standard. The sheets are part of the audited material and name no
-commit; the goal's objective pins this one. Each sheet's KNOWN names the "Known issues" lines below that cover its item; a
+commit; the goal's objective pinned `ff1c192`. Each sheet's KNOWN names the "Known issues" lines below that cover its item; a
 line written for code that has since moved or changed covers nothing, and a consequence worse than written is a finding. A
 sheet's property or claim that misdescribes this code is itself a finding (report it as refuted, with file:line).
 
 Scope: see "Audit scope (goal audit)". Not in it: the keepers (a separate repository), the launch tooling (not in this
-repository), rehearsals, and the size of a `PLACEHOLDER`.
+repository), rehearsals, and the size of a `PLACEHOLDER`. Delivered: "Audit history" row 8; the fixes are in this snapshot
+(see "Goal-audit fixes").
 
 ### What changed since the wave-7 snapshot (`ab136ba`)
 
@@ -328,7 +397,7 @@ network is needed for the offline suites.
 
 ```bash
 forge build                                                    # solc via_ir: a clean build takes a long time
-forge test --no-dynamic-test-linking --no-match-path 'test/*fork/*'      # offline: unit + invariant suites (1,856 tests)
+forge test --no-dynamic-test-linking --no-match-path 'test/*fork/*'      # offline: unit + invariant suites (2,167 tests)
 forge build --use solar && forge test --use solar --no-dynamic-test-linking --no-match-path 'test/*fork/*'   # fast dev loop
 
 # One panel's suites (the BUILD line of each wave-7 objective), e.g. the hub:
@@ -340,7 +409,7 @@ BASE_RPC_URL=<archive rpc> MAINNET_RPC_URL=<archive rpc> forge test --no-dynamic
 ROBINHOOD_RPC_URL=https://rpc.mainnet.chain.robinhood.com forge test --no-dynamic-test-linking --match-path 'test/fork/{StockOracle,MorphoLender}.fork.t.sol' --threads 1
 
 # Mutation checks (each row edits the source, runs the suites under Solar and restores the file; run on a clean tree):
-python3 -I test/fixtures/fixed-loans/mutants.py      # also test/fixtures/{hub,core,stable-module,morpho-lender,stock-oracle,bridge,house-backstop,reach-gate}/mutants.py, script/house/mutate-house.py
+python3 -I test/fixtures/fixed-loans/mutants.py      # also test/fixtures/{hub,core,stable-module,peg-hook,morpho-lender,stock-oracle,bridge,house-backstop,reach-gate}/mutants.py, script/house/mutate-house.py
 python3 -I test/fixtures/mutlib_selftest.py          # the shared runner: a harness error is an ERROR, never a kill
 ```
 
@@ -388,9 +457,9 @@ and are folded into the judges'. None of these is a third-party audit firm.
 | 4k | 2026-11-15 | Public audit of the v2 keeper (an off-chain process with no on-chain rights), in [imdusd/imdusd-v2-keeper-audit](https://github.com/imdusd/imdusd-v2-keeper-audit) | `e53d362` | [`ae48df88`](https://explorer.imd.fun/jobs/ae48df88-ca87-40e8-b8c2-5ed739b81de5) | 0 / 2 / 8 / 2 / 1 | Fixed, with the judge's proofs kept as regression tests; published as the keeper repository's second commit. |
 | 5 | 2026-11-18 | Public audit, wave 5: four panels (the bridge and its Safe batches, Robinhood Chain core and stocks, a price re-check, the keeper) | `422a337` (keeper `f30a9d0`) | [`74838ad4`](https://explorer.imd.fun/jobs/74838ad4-d315-4e51-a299-0a67060f493e) [`ec9fe0d5`](https://explorer.imd.fun/jobs/ec9fe0d5-bd7a-4f65-8810-7b6cdf3223cc) [`a25568fd`](https://explorer.imd.fun/jobs/a25568fd-be59-4392-9008-91c77729bd94) [`76be5a3d`](https://explorer.imd.fun/jobs/76be5a3d-63b6-41b6-8331-0b711566dd39) | bridge 0 / 0 / 2 / 6 / 1; stocks 0 / 0 / 3 / 3 / 0; price 0 / 1 / 2 / 1 / 2; keeper 0 / 4 / 10 / 10 / 1 (5 high / 17 medium / 20 low in all) | Contracts in this snapshot (the sixth commit); tests `AuditW5Bridge*`, `AuditW5Price*`, `AuditW5Stock*`, each with a property test that fails on `422a337`; then a review of the fixes, whose findings are fixed here too. Keeper fixes go to the keeper repository. |
 | 5b | 2026-11 | Public audit, wave 5b: re-check of the wave-5 fixes | `07b1a00` | not run (superseded by the day-1 build) | | The bridge re-check moved into wave 6 (panel 5). |
-| 6 | 2026-12-01 | Public audit, wave 6: the day-1 build: the hub and the core's day-1 changes, the stable module and the toll, the IMD house as deployed, fixed loans, the bridge (re-check) | `5719b27` | [`5937da4b`](https://explorer.imd.fun/jobs/5937da4b-ddc9-4719-b73c-de2ead491e25) [`21f26e7b`](https://explorer.imd.fun/jobs/21f26e7b-8e02-4b00-a41f-7fc0f98e4a6e) [`ad4f75ab`](https://explorer.imd.fun/jobs/ad4f75ab-8d61-4951-bc65-214951e52ac1) [`157d860f`](https://explorer.imd.fun/jobs/157d860f-dc22-4fa5-9ce4-a1683d3da28c) [`dc9419af`](https://explorer.imd.fun/jobs/dc9419af-5dd4-4980-9a18-bfda2f6dd093) | hub 0 / 0 / 0 / 5 / 1; stable module 0 / 0 / 2 / 6 / 1; house 0 / 0 / 2 / 1 / 0; fixed loans 0 / 0 / 1 / 4 / 3; bridge 0 / 0 / 1 / 4 / 2 (0 high / 6 medium / 20 low / 8 info in all) | In this snapshot (the tenth commit): every medium and 19 of the 20 lows fixed in code, the rest documented (Known issues); tests `AuditW6Judge*`, each with a property test that fails on the code before the fix; then internal reviews of the fixes, whose findings are fixed here too (`FixReview*`). |
-| 7 | 2026-12-02 | Public audit, wave 7: re-checks of the wave-6 fixes (the hub and the core brake; the stable module's exit; fixed loans and the house loss path; the bridge) and a first audit of the Morpho lender and the stock oracle | `ab136ba` | [`d9aa6add`](https://explorer.imd.fun/jobs/d9aa6add-e480-4950-b01a-ab91f039f97c) [`dcd31c11`](https://explorer.imd.fun/jobs/dcd31c11-b5c5-4adc-b2ab-4faaa50f4e1b) [`4d56c477`](https://explorer.imd.fun/jobs/4d56c477-4266-4883-bf12-a7783bc8b0c8) [`94f14292`](https://explorer.imd.fun/jobs/94f14292-18e2-4c65-8397-abb29b502d09) [`439d66ba`](https://explorer.imd.fun/jobs/439d66ba-4639-4188-a436-0b72d04a1499) | hub 0 / 0 / 0 / 4 / 2; stable module 0 / 0 / 2 / 6 / 2; fixed loans and house 0 / 0 / 0 / 6 / 2; Morpho and stocks 0 / 0 / 2 / 5 / 0; bridge 0 / 0 / 2 / 3 / 1 (0 high / 6 medium / 24 low / 7 info in all) | In this snapshot (the eleventh commit): every medium fixed (the stock oracle's soft-line medium by design S, which removed that rule), the lows fixed or stated in Known issues; tests `AuditW7Judge*`, each with a regression that fails on the code before the fix; then an internal review of the whole build, whose fixes are here too (`AuditS12*`, `FR*`). |
-| 8 | 2026-12 | Public goal audit: the whole day-1 contract system, 50 items, each with its framing sheet `audit/goal/<key>.md` | this snapshot | (pending) | | |
+| 6 | 2026-12-01 | Public audit, wave 6: the day-1 build: the hub and the core's day-1 changes, the stable module and the toll, the IMD house as deployed, fixed loans, the bridge (re-check) | `5719b27` | [`5937da4b`](https://explorer.imd.fun/jobs/5937da4b-ddc9-4719-b73c-de2ead491e25) [`21f26e7b`](https://explorer.imd.fun/jobs/21f26e7b-8e02-4b00-a41f-7fc0f98e4a6e) [`ad4f75ab`](https://explorer.imd.fun/jobs/ad4f75ab-8d61-4951-bc65-214951e52ac1) [`157d860f`](https://explorer.imd.fun/jobs/157d860f-dc22-4fa5-9ce4-a1683d3da28c) [`dc9419af`](https://explorer.imd.fun/jobs/dc9419af-5dd4-4980-9a18-bfda2f6dd093) | hub 0 / 0 / 0 / 5 / 1; stable module 0 / 0 / 2 / 6 / 1; house 0 / 0 / 2 / 1 / 0; fixed loans 0 / 0 / 1 / 4 / 3; bridge 0 / 0 / 1 / 4 / 2 (0 high / 6 medium / 20 low / 8 info in all) | In the tenth commit (`ab136ba`): every medium and 19 of the 20 lows fixed in code, the rest documented (Known issues); tests `AuditW6Judge*`, each with a property test that fails on the code before the fix; then internal reviews of the fixes, whose findings are fixed here too (`FixReview*`). |
+| 7 | 2026-12-02 | Public audit, wave 7: re-checks of the wave-6 fixes (the hub and the core brake; the stable module's exit; fixed loans and the house loss path; the bridge) and a first audit of the Morpho lender and the stock oracle | `ab136ba` | [`d9aa6add`](https://explorer.imd.fun/jobs/d9aa6add-e480-4950-b01a-ab91f039f97c) [`dcd31c11`](https://explorer.imd.fun/jobs/dcd31c11-b5c5-4adc-b2ab-4faaa50f4e1b) [`4d56c477`](https://explorer.imd.fun/jobs/4d56c477-4266-4883-bf12-a7783bc8b0c8) [`94f14292`](https://explorer.imd.fun/jobs/94f14292-18e2-4c65-8397-abb29b502d09) [`439d66ba`](https://explorer.imd.fun/jobs/439d66ba-4639-4188-a436-0b72d04a1499) | hub 0 / 0 / 0 / 4 / 2; stable module 0 / 0 / 2 / 6 / 2; fixed loans and house 0 / 0 / 0 / 6 / 2; Morpho and stocks 0 / 0 / 2 / 5 / 0; bridge 0 / 0 / 2 / 3 / 1 (0 high / 6 medium / 24 low / 7 info in all) | In the eleventh commit (`ff1c192`): every medium fixed (the stock oracle's soft-line medium by design S, which removed that rule), the lows fixed or stated in Known issues; tests `AuditW7Judge*`, each with a regression that fails on the code before the fix; then an internal review of the whole build, whose fixes are here too (`AuditS12*`, `FR*`). |
+| 8 | 2026-12-04 | Public goal audit: the whole day-1 contract system in one goal of 50 items (an audit per item, merges, a judged write-up), each item with its framing sheet `audit/goal/<key>.md` | `ff1c192` | [`92cb2435`](https://explorer.imd.fun/jobs/92cb2435-fd3a-425b-a14f-87b2d077932f) | 0 / 0 / 3 / 33 / 14 (50 findings, as judged) | In this snapshot (the twelfth commit): every finding reproduced before fixing (our grading: 0 high / 1 medium / 26 low / 23 info); each fixed in code with a regression test that fails on `ff1c192` (`GoalFixA*`, `GoalD*`, `GoalE*`, `AuditD1BridgeGoal*`, `AuditGoalStocks`) or stated in Known issues; then an internal review of the fixes, whose findings are fixed here too. |
 
 The "Known issues" and "What changed since" sections below list, wave by wave, what each audit found that we accept and
 what each snapshot changed.
@@ -598,18 +667,174 @@ reading for the wiring (`script/deploy/Stage*.sol`): what is set at genesis and 
 
 Items below are known and do not need to be reported unless you find a materially worse consequence.
 
+### Known issues after the goal audit (this snapshot)
+
+These are the current statements: where a line repeats or changes one of the earlier lists below, this one stands. Each
+names the goal-audit finding it answers (job `92cb2435`).
+
+#### Liquidation and governed changes
+- **Versioned liquidation record** (GLP-1/2/3): a position stays on the version of its type's liquidation record it last
+  took on risk under. A change harsher in any field (a higher mat, chop, skew, yieldFee or dust; a larger non-zero target
+  buffer, or a buffer of 0 = close in full) binds `RISK_GRACE` (7 days) after it is applied, whoever applies it; a change no
+  harsher in any field binds at once. A borrow, a withdraw or any other risk-increasing act rebinds the position to the
+  newest version (also one still inside its grace); a repair (deposit, repay) keeps the old one. A mixed change waits as a
+  whole (the Safe can split it). Not versioned, by design: `cut` and `chip` (they split the penalty; the borrower gives up
+  the same collateral, and the payer bounds its receipt with `minPaid`) and every borrow-side number (`line`, `rateFloor`,
+  `cap`, `pegFloor`): a skew raise reaches BORROWING at once and liquidation after the grace.
+- **liquidate(id, minPaid, maxRepaid)**: on the caller path the payer receives at least `minPaid` collateral and repays at
+  most `maxRepaid` imdUSD, or the call reverts. The standing bid does not read them (the caller pays nothing there, `paid`
+  is 0). `liquidate(id)` / `bite(id)` remain and are unguarded. Keepers and the site use the three-argument form, by
+  private send.
+- **A yieldFee raise is retroactive after its grace**: the harvest that runs after the raise binds charges the new fee on
+  ALL yield since the position's last harvest, earned before the raise too. The keeper harvests the type inside the 7-day
+  grace (operator rule); a position nobody harvests pays the new fee on its older yield.
+- **SeatJoin's reward credit reads the stored yieldFee** (not the bound record): a raise reaches seat reward credit at once.
+  Not a liquidation read.
+- **House `lift` is instant**: a raised rate floor (48 h timelock) moves house positions under it to the floor at once:
+  faster interest from then on, no debt added and no health change at that moment. In the core only a borrow moves a
+  position under the floor to it (no premium, the cooldown untouched).
+- **The house `lowerEdgePremium`** (the governor's instant act) does not accrue the types first; it only lowers.
+- **House grace and `maxLull`** (GLP-6): a running grace ends at the end stored at the mark; a lowered `maxLull` reaches
+  only later marks.
+
+#### Treasury, brake, fee base and the hub
+- **Treasury imdUSD payout guard** (CBS-1, core and house): `retireReserve`, `payNote` and the Safe's timelocked payout of
+  imdUSD revert `BadDebtOutstanding` while any bad debt is booked, and the payout reverts `NotesShort` (the retire is cut)
+  past the fee notes' outstanding face. Core `coverBadDebt` is anyone's and covers what the balance allows at once, so
+  booked bad debt holds the payout only while the Treasury has no imdUSD. In the house, bad debt on an edge type stays
+  booked during an in-kind first-loss wait, so house Treasury imdUSD payouts wait with it.
+- **The fee base has a third gas-only route** (BFB-1, stated): the Morpho lender's allocator (`MorphoLender.withdraw`
+  burns, `supply` mints) can split a round trip over two transactions for gas, up to the lender's principal and each
+  market's idle liquidity, at most its hub row cap. It lowers `feeBase()` (brakes sooner, redemption fees higher) for 1-2 h
+  and never raises it. The allocator is our keeper key or the Safe, and the keeper never cycles a row (operator rule).
+- **A later zero supply is a fee-base record** (BFB-2): after launch, a supply of 0 standing at a transaction's start
+  (every unit has left a spoke chain) is kept like any other low: until a mint has stood across a bucket boundary
+  `feeBase()` reads 0, so the brake allows no unbacked supply and a redemption pays the capped fee. Only a chain's first
+  mint or burn ever opens the launch window.
+- **The hub's low-water mark falls by gross outflow** (hub F1, liveness only, stated): the mark never rises, so an
+  unfrozen spoke's `reportLoss` -> `restore` round trip leaves the reserve as it was and the mark lower, for gas; looped,
+  it zeroes the mark and every matured RELEASE_RESERVE / SET_EXOTIC_CAP then reverts `BadConfig`, again after each
+  re-propose. No imdUSD moves. The cure is the Safe's instant `freeze(row)` (a frozen row's restore mints nothing back),
+  then re-propose. Our spokes do not loop it. Wording (hub F2): a spoke's own mint parked before a SET_EXOTIC_CAP is
+  proposed lifts the exotic ceiling by at most its room x `reserveMultiple`.
+- **Redemption while an issuer pauses or blocklists** (core-redeemer F1, stated): the payout is a plain `Join.exit` to the
+  caller, so while the collateral's issuer pauses the token, or blocklists the caller, the whole redemption reverts with the
+  token's error (nothing moves; that type's floor is shut for the pause). Every position of a type pays in the same token.
+- **Harvest order** (core-yield-harvest F2, stated): a visited position whose own harvest pays all its debt is skipped but
+  counts against `maxPositions`: a prior harvest can change how much a small `maxPositions` fills, never the price or fee.
+- **An oracle-sourced RateFeed** (core-yield-harvest F1; Base wstETH): a negative answer is unpriced; a spike inside the
+  growth cap is accepted (headroom accrues while nobody pokes), so the keeper pokes such a feed daily.
+- **`lowerCap` reads no price** (GIA-1): it refuses 0 or a figure under 1/100 of the cap standing; with no cap standing any
+  non-zero figure lands. A figure too low only tightens (borrows and plain withdrawals of indebted positions on that type
+  wait) until SET_CAP lifts it in 48 h. The Safe's files check the unit (operator rule).
+- **The deployer before the seal** (GIA-2, stated; the deployer key is an attacker until sealed): the governor's instant
+  lowers already land before `seal`, but the wirer's genesis setters write the same numbers directly, so the wirer can undo
+  such a lower with no proposal. The Safe treats a pre-seal lower as void and repeats it after the seal.
+
+#### Stable module and peg toll
+- **Path-averaged peg toll** (peg-toll-hook F1; REPLACES every earlier line saying a split push pays about a third of the
+  toll, an overshoot past $1 is tolled on its whole amount, or an exact-output swap pays about 4% less): each slice of a
+  swap pays the rate at the price where the pool traded that slice, so a swap pays the rate's amount-weighted average over
+  its own path, from where the previous swap left the pool. A push split into any number of swaps, in one transaction or
+  over several blocks, pays what one swap would (within rounding), as long as nothing moves the price back between the
+  pieces. A swap that crosses $1 pays only on its slice past the band; an exact-output swap pays the average rate on its
+  input as settled. A single large sell pays LESS than the old end-price rule charged: the -1% wall's 5% applies only to
+  the slice past -1%, so one dump can print below $0.99 for a block. The toll prices pushing; it is not the floor:
+  redemption and the stable module are. Gas: about 7.3-7.5k per initialized tick the swap crosses; anyone can place one-tick
+  positions across the band to raise every tolled sell's gas (a single sell can still cross about 1,000 initialized ticks
+  under EIP-7825's per-transaction cap).
+- **A band closed by SET_BAND emits `BandSet`, not `BandClosed`** (SRBG-1): a `SET_BAND` to a new feed closes the band
+  until a poke after the reopen delay on that feed; watchers read `BandSet` with a new feed as a close.
+- **rebalance after a deposit** (SDC-1): the deposit must be released now (1 ppm) or `rebalance` reverts `Impaired`; a
+  stranger draining the vault's liquidity in front can make one `rebalance` revert, not the leg.
+
+#### House feeds and seats
+- **Swarm-leaf bounds, restated** (HPL-F1, house-swarmfeed F1; the per-epoch anchor design is kept): "within one cap of a
+  value held" is not "within one cap of every value held". Two values a carrying leaf (NHI) holds less than one maxAge
+  apart can differ by two caps, (1 - c)^2 down / (1 + c)^2 up (NHI 0.85 -> 0.5667, mat 1.7 -> 2.0, between reads 86,399 s
+  apart), and the carry ends at exactly maxAge since the stored value last moved. On every other leaf one attestation, in
+  one second, can put the stored value two caps from a value a consumer held (the last of one epoch, the first of the
+  next): size every consumer margin on the two-cap figure. Who: the attester key or a wrong majority, each step within its
+  per-epoch cap.
+- **First-relayer reversal** (house-swarmfeed F2, restated): "a full allowance toward the target per epoch" holds only
+  while no adversary relays in that epoch. A relayer landing first (or last) in every epoch with an in-cap value of its
+  choice holds an honest reversal to (1 + c)(1 - c) = 0.96x per epoch at c = 20% (0.849 after 4 epochs), for as long as it
+  keeps relaying. No on-chain rule meets this and the per-epoch bound against a key at once; the response is the
+  operator's relays and, for a suspected attester compromise, `lowerLine(ilk, 0)`.
+- **SeatFeed bounds** (HS-2, FR-1): every live accepted median is a recorded one or at most 20% under it, in every order of
+  attestations and pokes; a live rise counts only once a `poke` records it (the keeper pokes after every relay; with
+  nothing recorded the type prices at 0). The figure (distinct seats sold) rises at most 25% (+1) over the accepted figure
+  before an attestation time, a ceiling fixed when the time moves, so equal-time replacements cannot ratchet it; the
+  median base can rise through equal-time replacements, never past the highest value attested.
+- **Seat claim window** (HS-3): for `SALE_CLAIM_WINDOW` (2 days) after a forced sale (`take`, `takeFloor`) the seat's
+  arrivals are the borrower's, the buyer's own included.
+
+#### Bridge
+- **Endpoint acts are decided at apply** (BIA-F1, GTP-1): ENDPOINT_SKIP / NILIFY / BURN are checked by EndpointV2 itself
+  when applied; an act the endpoint refuses then (a stranger executed the payload, the DVNs re-verified over the nonce) is
+  a no-op (NILIFY / BURN still void the hash here; read the `Voided` event's kind). An apply needs `ENDPOINT_GAS` (400,000)
+  left before the call (`InfeasibleEndpointAct`), so a stranger cannot starve it into a no-op. Duplicate items in a BATCH
+  apply as no-ops. Cost: a wrong endpoint act sits 48 h in the slot instead of being refused at propose. These acts are
+  clean-ups only: `hold` and `voidPayload` stop a forgery.
+- **Re-proposals land in every order** (BIA-F2): UNVOID takes any hash (on a hash not voided it only marks the payload to
+  queue); RESET_BREAKER is accepted for any trip up to the current one, at apply a stale trip on a re-tripped path reverts
+  and a path no longer tripped (or reset by an earlier item of the same BATCH) is a no-op. What still needs the path PAUSED
+  at proposal (a SET_DELAY shortening, a SET_PATH lowering inLimit, RESET_BREAKER, SKIP, NILIFY) lands in every order only
+  when the batch carries `pause(eid)` before the propose (`pause` drops a matured UNPAUSE first): the Safe's batches do.
+- **DROP closes any held nonce** (hold-drop F1): a DROP (RELEASE with hash 0) on a nonce held at least once closes it to
+  every payload, whatever the hold bound; the next honest message at that nonce runs only after a RELEASE naming it (48 h).
+  Execution is unordered, so a closed nonce never blocks later ones. A DROP on a nonce never held refuses nothing and that
+  nonce can never be held after.
+- **One pending slot** (GTP-2, by design): `pause(eid)` drops the whole pending proposal, items for other paths included,
+  and `MarketCalendar2.closeDay` drops a pending SET_DAYS whole, its other days included: re-propose the rest.
+- **`_setLimit`'s bound across a lower** (corrected comment): the rule L x (1 + 4 days / W) <= B on both sides does NOT bound
+  what one breaker window admits across a lower that raises the rate (a shorter window): 63,636 / 7 d -> 1,030 / 1 h gives
+  63,636 + 1,030 x 96 = 162,516 > 100,000. No trip follows only because an inbound lower needs a PAUSED path and its
+  reopening a separate UNPAUSE: at least 96 h closed, so no 4-day breaker window holds traffic from both sides.
+- **A receive library's config after its grace** (residual): SET_CONFIG on an old receive library after its grace is not
+  an incident path and is not checked against LzPaths.
+
+#### Morpho lender and stocks
+- **Unpriced after a multiplier change** (SMF-1): after any recorded change (released or forced) nothing prices until the
+  feed prints a round after `syncedAt` (`NotYet`): a market waits for the next 0.5% move or the 24 h heartbeat (measured
+  over 5 months: about 3.6 h per SGOV dividend). A round the feed prints after `sync` still in the old unit is trusted. A
+  late `sync` also discards new-unit rounds printed before it: the keeper syncs promptly.
+- **SESSION_WAIT** (SOS-1): SESSION_ROUNDS (CRCL, MSTR) binds only in the first 30 minutes of a session; after it the
+  SESSION_ROUNDS-off rule applies, so a quiet tape is bounded by the heartbeat.
+- **The StockLiquidator float shares the F7 loss** (SL-1, stated; a keeper rule, no contract change): the keeper passes
+  `maxRepaid` at most the seized stock's value at min(the feed's latest answer, its reference price) and sends nothing while
+  the two differ by more than the market's JUMP or no reference is set. Under F7 (two consecutive wrong rounds within JUMP
+  price any level) the float shares the loss up to that gate: a wrong level within JUMP of the reference, or any level
+  while the reference is wrong too. Without the keeper rule an operator call at an F7 price pays the F7 price. With no
+  configured reference the keeper uses the previous session's last answer, so on a gap day past JUMP the float holds all
+  session (Morpho's own liquidators remain).
+- **`MorphoLender.refuse(id)`** (GLP-4): the Safe's instant stop drops a matching pending APPROVE, freezes a listed row and
+  drops its pending RAISE_CAP; it never reverts.
+- **SET_OFFSETS names what it keeps** (GLP-5): the proposal carries `keptOffsets()`, checked at propose and at apply. A
+  proposal made while a stored future entry's day falls inside its 48 h timelock can never apply: re-propose after that day
+  (liveness only; DST entries are sparse).
+- **Calendar wording** (stock-calendar F2): `MarketCalendar2` NatSpec states the offset rule as built; F1 (`openTime`
+  counted an overlap twice) is fixed.
+
+#### Signatures and sizes
+- **Signatures bind the transfer epoch** (TA-1): `PermitOperator`, `BorrowFor` and `OpenFor` carry `epochOf[id]` (last
+  field; the all-positions grant `id == 0` signs epoch 0). Every off-chain signer (the site, any SDK) reads `epochOf` first.
+- **Sizes under solc** (0.8.38, via-IR): ImdBridge 23,879 B (697 B under EIP-170), StableModule 24,404 B (172 B), house
+  Ledger 23,625 B (951 B), house ParametersRules 23,829 B (747 B), SeatJoin 20,473 B (4,103 B), PegHook 11,025 B (13,551 B).
+
 ### Known issues after the seventh public audit (wave 7) and the internal review that followed
 
-These are the current statements: where a line repeats or changes one of the earlier lists below, this one stands. Lines
+Current, except where the goal-audit list above changes them: where a line repeats or changes one of the earlier lists
+below, this one stands. Lines
 from wave 7 cite the claim of the wave-7 objective that carries them (panel, claim).
 
 #### Hub and core brake
 - **Reserve low-water mark** (claim 1-C1): SET_EXOTIC_CAP and RELEASE_RESERVE are judged at apply on the lowest reserve since
   the first of them was proposed. A spoke's OWN mint parked in the reserve from BEFORE the propose until the apply still lifts
-  the exotic ceiling, bounded by the spoke's room (parked after the propose it lifts nothing). The mark is the reserve at the
+  the exotic ceiling, by at most the spoke's room x `reserveMultiple` (parked after the propose it lifts nothing). The mark is the reserve at the
   propose less EVERY outflow since (a release, a cover), so imdUSD parked inside the applying transaction hides nothing (wave 7);
   an honest inflow after the propose never counts, so a matured apply may revert after a cover (re-propose). The keeper does
-  not read `reserveLow`.
+  not read `reserveLow`. The mark never rises: see "The hub's low-water mark falls by gross outflow" (goal audit).
 - **An exotic spoke's own loss can move a non-exotic loss under the exotic margin** (1-C10): an exotic spoke that pays its own
   fresh mint into the reserve and then reports it as its own loss makes the reserve cover a non-exotic row's loss first (the
   reserve order) and leaves an exotic loss the core's exotic margin forgives: the core brake reads up to min(exoticMargin, the
@@ -623,12 +848,13 @@ from wave 7 cite the claim of the wave-7 objective that carries them (panel, cla
   bucket edge; a fall counts from the next transaction (inside the burning transaction the base is still the supply at its
   start); a burn and re-mint inside one transaction leaves no trace. A round trip split over TWO transactions (one block)
   lowers the brake's and the Redeemer's base for 1-2 h; its cost is one upfront fee (7 days at the type's average rate; a
-  repay is free) or the stable module's exit and mint fees, and GAS ONLY through two fee-free routes: the Migrator (`toV1` then
-  `toV2`, up to its outstanding) and a bridge path whose fee is 0 (send then claim, up to the path's limits; pinned on the real
-  ImdBridge + ImdUSD: the fall equals the round trip and a send above the path's outbound room is refused,
-  AuditW7JudgeBridgeFeeBase.t.sol). A record of 0 reads as no record: with no genesis mint (seed 0),
-  for the first 1-2 h of each chain's launch (Base and Robinhood Chain: from the first bridge claim) `feeBase()` equals
-  `circulating()`, so a fresh mint counts at once.
+  repay is free) or the stable module's exit and mint fees, and GAS ONLY through three fee-free routes: the Migrator (`toV1`
+  then `toV2`, up to its outstanding), a bridge path whose fee is 0 (send then claim, up to the path's limits; pinned on the
+  real ImdBridge + ImdUSD: the fall equals the round trip and a send above the path's outbound room is refused,
+  AuditW7JudgeBridgeFeeBase.t.sol) and the Morpho lender's allocator (goal audit BFB-1, below). With no genesis mint (seed
+  0) the chain's first mint or burn ever stores no record: for the first 1-2 h of each chain's launch (Base and Robinhood
+  Chain: from the first bridge claim) `feeBase()` equals `circulating()`, so a fresh mint counts at once. A later supply of
+  0 IS a record (goal audit BFB-2, fixed in this snapshot; it used to reopen the launch window every time).
 - **Savings uptake** (1-READERS): the savers' share of interest divides by `circulating()` (the supply at the transaction's
   start), not `feeBase()`: a burn one transaction earlier raises that share for the next accrual, capped by the savings share.
 - **UNFREEZE after a reserve-paid loss** (1-C3): refused at propose while `covered != 0`: repayReserve or RELEASE_COVERED
@@ -660,7 +886,8 @@ from wave 7 cite the claim of the wave-7 objective that carries them (panel, cla
 - **rebalance guards the vault, not only the leg** (wave-7 judge M1, P4; fixed in this snapshot): it never deposits into a
   vault that holds part of the reserve and releases nothing now, or that reads more than 1 ppm under what was put in
   (`booked`), even while the leg's owned value keeps R >= minted. The withdraw branch stays open; a short vault is not halted
-  by this (the Safe lowers the share, or abandons it).
+  by this (the Safe lowers the share, or abandons it). Completed in the goal-audit snapshot (SDC-1): the vault is also read
+  AFTER the deposit, with nothing booked too, and must release the deposit now (1 ppm), else `Impaired`.
 - **abandonVault names the vault it drops** (wave-7 judge M2; fixed in this snapshot): `abandonVault(index, adapter)` does
   nothing (no revert) when the leg's adapter is no longer the one named, so a matured SET_YIELD applied by anyone in front of
   the Safe's act cannot make it drop the sound successor.
@@ -731,18 +958,21 @@ from wave 7 cite the claim of the wave-7 objective that carries them (panel, cla
   rally past skew) makes the loss report wait (`FirstLossOwed`) for hours to days: edge-sleeve withdrawals locked, the house
   brake on; one such token blocks in-kind payment from every other held token; a stranger can re-push a proof to prolong it at
   the manipulation cost each time. While it waits, edge-sleeve withdrawals, conversions and the standing bid on that token
-  wait too; nothing else does (a request that matured during the wait stays claimable for 2 days after the report lands). The
+  wait too; nothing else does (a request that matured during the wait stays claimable for 2 days after the report lands:
+  since the goal audit only after a report that ended a real wait, and only for requests that wait held, HEFL-1). The
   liquidation itself always settles. A composite price leg too large to compute (a pool pushed to its bound) reads as no value,
   never a revert, so the first loss is paid or waits, never skipped. In kind is paid only up to what a cover collects (the
   house's hub outstanding): bad debt above it is booked interest the report cancels.
-- **Unpriced or unsendable in-kind tokens** (3-C9, kept from wave 6, now a claim): skipped, that part never owed again.
+- **Unpriced or unsendable in-kind tokens** (3-C9; changed by the goal audit, HEFL-2): a held token with NO price now makes
+  the report wait too, unless it is retired or dust at its last good price; an unsendable one is skipped, that part never
+  owed again.
 - **sIMD's one-block hold travels** (wave-6 judge J2): every recipient of a payout from the house Join in a block in which the
   Join received sIMD (a 1-wei `addFor`) cannot redeem sIMD in that block; liquidate with inventory, redeem next block.
 - **Deployer one-shot power** (3-C10): house `Treasury.wireNotes` is refused once the Ledger is wired (the house deploy stage
   refuses a peg quote: no fee notes in the house); between `new Treasury`
   and `wire(ledger)` the launch's prefix check (notes() is a plain getter) is the only catch. `Backstop.addIlk` /
   `disableIlk` and `PricerOracle.setIlk` are the deployer's until `seal`; SwarmFeed's first-value deployer gate is inert on
-  Ethereum (its clock chain is the attestation chain).
+  Ethereum and on Robinhood Chain (its clock chain is the attestation chain; the house deploys on Ethereum only).
 - **Edge sleeve listing rule** (3-C11): only tokens whose transfer calls nobody (day 1: sIMD).
 
 #### Bridge
@@ -765,14 +995,17 @@ from wave 7 cite the claim of the wave-7 objective that carries them (panel, cla
 - **DROP on a never-held nonce** (5-C3): accepted (so a stranger's lzReceive cannot revert the Safe's incident batch); that
   nonce can never be held after, and a later message there runs as a claim. A DROP over a DROP closes the nonce until a
   RELEASE names the honest payload (5-C4). In the wave-7 snapshot a DROP on a CLOSED nonce (hash 1) or on one RELEASED to a
-  named payload reopened it to every other payload (a toggle: wave-7 judge M1); fixed in this snapshot: a DROP on any ended record
-  closes it, so the documented [hold, propose(DROP)] answer is safe to send for every new replay.
+  named payload reopened it to every other payload (a toggle: wave-7 judge M1); fixed in the wave-7 fixes: a DROP on any ended
+  record closes it. Since the goal audit (hold-drop F1) a DROP closes ANY nonce held at least once, whatever hash the hold
+  bound (junk stored over a replay before the Safe's hold included), so [hold, propose(DROP)] is safe to send for every new
+  replay; the honest message at that nonce then needs a RELEASE naming it (48 h).
 - **hold binds NIL** (wave-7 judge L5, fixed in this snapshot): compromised DVNs could store NIL over their own waiting replay
   in front of the Safe's hold (a silent no-op) and the replay back behind it; `hold` now binds whatever is stored, NIL
   included. Cost: a nonce the Safe itself nilified and then held runs its honest message only after a RELEASE naming it.
 - **Re-proposals inside an incident batch** (wave-7 judge L3, L4, fixed in this snapshot): UNCANCEL of any existing claim and
   UNPAUSE of an open path are accepted and apply as no-ops, so a stranger applying the matured original in front no longer
-  reverts the Safe's [cancelClaim, pause, propose(UNCANCEL)] or [hold, pause, propose(UNPAUSE(other path))].
+  reverts the Safe's [cancelClaim, pause, propose(UNCANCEL)] or [hold, pause, propose(UNPAUSE(other path))]. The goal audit
+  extends this to every re-proposal (see "Bridge" in the goal-audit list).
 - **Counters** (5-C5, judge note): `trips` and `version` are uint32 with checked increments: P5 holds up to 2^32 - 1 governor
   acts per path, not for "no count".
 - **The no-action bound is tighter than 4C + B at the launch values** (5-C9, specialists' answer): the breaker counts only what
@@ -807,7 +1040,8 @@ from wave 7 cite the claim of the wave-7 objective that carries them (panel, cla
   JUMP of each other.
 - **F3**: with SESSION_ROUNDS off, a LOWER pre-market print within JUMP of the round before it can set the opening price.
 - **F4, gaps**: a gap waits for the open. A real move past JUMP printed in one round is unpriced until the feed prints a round
-  within JUMP of it: on a flat tape after the move, liquidations wait up to the 24 h heartbeat of open-market time.
+  within JUMP of it: on a flat tape after the move, liquidations wait up to the 24 h heartbeat of open-market time (with
+  SESSION_ROUNDS too: after SESSION_WAIT the SESSION_ROUNDS-off rule applies, goal audit SOS-1).
 - **F5**: a dead feed (more than 49 h of open-market time), a proxy phase change (its first round), any issuer action or an
   answer outside [MIN_ANSWER, MAX_ANSWER] is unpriced.
 - **F6**: at a fast open the price is the lower of the last two rounds: up to one round under the market.
@@ -820,7 +1054,8 @@ from wave 7 cite the claim of the wave-7 objective that carries them (panel, cla
   silence included, so a view fails closed before anyone pokes). Base deploys no stock market.
 - **Multiplier step** (split or dividend): frozen from the block a change is scheduled until `sync` records it; a step of at
   most SMALL_STEP (1%) against the step base is released by `sync`; a larger one stays frozen until the Safe's 48 h
-  forceRelease (bound to that freeze). Quick small steps add up against the base.
+  forceRelease (bound to that freeze). Quick small steps add up against the base. After any recorded change nothing prices
+  until the feed prints a round after it (`NotYet`, goal audit SMF-1).
 - **Calendar**: seeded to 2028, then fails open. `closeDay` (the Safe, instant) closes a weekday from today to 3 days ahead
   only while its regular session has NOT STARTED (refused at and after the open); a closed day unprices every stock market at
   once, so repeated `closeDay` before each open holds borrows and liquidations off (an accepted Safe power). It drops a
@@ -838,7 +1073,8 @@ from wave 7 cite the claim of the wave-7 objective that carries them (panel, cla
   `liquidate` runs only on a market the lender approved (`NotOurMarket`) and `take` hands out only an approved market's
   collateral token, never imdUSD (`NotCollateral`): the float leaves only by the Safe's `recover`, to the Treasury. A stolen
   operator key can still turn the float into seized stock by liquidating positions that are really liquidatable on our
-  markets and take that stock: the float is kept at most a third of the largest market cap (operator rule).
+  markets and take that stock: the float is kept at most a third of the largest market cap (operator rule). Under F7 the
+  float shares the loss up to the keeper's reference gate (goal audit SL-1, in the goal-audit list).
 
 #### Core, hub and stable module (the internal review after wave 7)
 - **A collateral issuer blocklisting the Treasury** (REPLACES "If Circle blacklists the Treasury, liquidations of USDC types
@@ -867,8 +1103,7 @@ from wave 7 cite the claim of the wave-7 objective that carries them (panel, cla
 - **A one-block dip of a listed vault** (latent): anyone's `poke` at such a dip books a hub loss and halts the leg for 48 h or
   more; the value comes back at the next poke's restore, the halt does not. sUSDS (the only day-1 vault) cannot dip; a vault
   whose `previewRedeem` can fall without a real loss is not listed (governance rule).
-- **Sizes under solc**: ImdBridge 24,568 B (8 B under EIP-170), StableModule 24,185 B (391 B): a change to either first frees
-  bytes.
+- **Sizes under solc** (REPLACED by the goal-audit list's sizes): ImdBridge then 8 B under EIP-170, StableModule 391 B.
 - **Still open as recorded earlier**: a liquidation's pay against mainnet gas at the smallest positions; lifetime row slots
   (16 hub rows, 24 lender markets); `assets()` of the stable module reads an unreadable vault as 0.
 - **Redemption in front of a Chainlink update** (core redemption): redemption pays at the Chainlink price, so a redeemer in
@@ -1061,9 +1296,9 @@ Hub and core:
 
 Stable module and toll:
 
-- The three wave-1 toll lows are accepted (job `561e7d5b-d64f-4233-9443-9761bd51546c`): a push split into pieces pays
-  about a third of the toll; a swap that ends past $1 pays on its whole amount; exact-output swaps pay about 4% less at
-  the cap.
+- The three wave-1 toll lows (job `561e7d5b-d64f-4233-9443-9761bd51546c`) are REPLACED by the path-averaged toll (goal
+  audit, "Path-averaged peg toll" above): a split push pays what one swap pays; a swap that ends past $1 pays only on its
+  slice past the band; an exact-output swap pays the path's average rate on its input as settled.
 - An unreadable feed round (a new phase's first round, `updatedAt` 0) ends the round history the reopen delay reads.
 - An unreadable vault makes a leg's reserve and `assets()` read idle only, with no flag.
 - A listed adapter is trusted code: it may hold up to 80% of a leg's reserve.
@@ -1133,7 +1368,8 @@ has been run.
 - `PegHook`'s quote feed and max age are immutable; a v4 protocol fee at or above the keeper margin would make small
   keeper trades revert.
 - `RateFeed`'s growth cap is measured from the last poke, so headroom accrues while nobody pokes. (Stock types' RateFeeds
-  are uncapped since wave 5b.)
+  are uncapped since wave 5b.) A negative oracle answer is unpriced (goal audit core-yield-harvest F1); a spike inside
+  the cap is accepted: the keeper pokes an oracle-sourced RateFeed (Base wstETH) daily.
 - The sIMD price legs bound ETH/USD staleness differently, which can briefly read unpriced.
 - Swarm feeds admit two attestations with equal `issuedAt` in either order (bounded by the cap; under clamping the later
   relay is the target).
@@ -1177,8 +1413,10 @@ redemption payout and `agree` only; `borrowable` and `low` do not read it.
   and 20% per epoch, and repeated pairs from a stolen key walk further until someone pauses. Measured at the 24,333 line:
   a -40% pair makes a book that is healthy at the market liquidatable, costing borrowers about $18k with about $15.7k to
   the caller; a +40% pair pays an attacker nothing. **Re-measure before any raise of the sIMD line.**
-- **The guard.** `liquidate(id, minSeized)` and `bite(id, minSeized)` revert `SeizedTooLow` if a price update lands ahead of
-  the caller. The standing bid path ignores it, and the unguarded forms remain.
+- **The guard** (REPLACED by the goal audit): `liquidate(id, minPaid, maxRepaid)` and `bite(id, minPaid, maxRepaid)`
+  revert `PaidTooLow` / `RepaidTooHigh` if anything landing ahead of the caller (a price update, a matured governed change)
+  shrinks what the payer receives or grows what it repays. The standing bid path ignores them, and the unguarded
+  one-argument forms remain.
 - **Pushing the live pool inside a transaction.** The standing bid buys only while the live pool is not below `low` by more
   than `skew`. With a fresh pair stale-high, one transaction can push the pool up into `skew` of the pair and force the bid
   above the market. A push down past `skew` instead sends the liquidation to the caller, who takes the penalty's value;
@@ -1246,8 +1484,8 @@ redemption payout and `agree` only; `borrowable` and `low` do not read it.
 
 **Rates and governance**
 
-- **Operator rate + 1 wei.** SET_RATE is the owner's grant of trust. An operator's rate change of any size (even 1 wei,
-  or none) restarts the 7-day cooldown, and the owner's next change then pays the premium (9.6 imdUSD on 10k measured).
+- **Operator rate + 1 wei.** SET_RATE is the owner's grant of trust. An operator's rate change of any size (even 1 wei;
+  a same-rate call changes nothing since the goal audit, CLP-1) restarts the 7-day cooldown, and the owner's next change then pays the premium (9.6 imdUSD on 10k measured).
   Grant it only to a manager you trust.
 - A hostile `RateManager` key can front-run a member's own `setRate`, `leave` or `setLimits` with a free re-rate, so the
   member's change pays the cooldown premium.
@@ -1262,8 +1500,8 @@ redemption payout and `agree` only; `borrowable` and `low` do not read it.
   collection median, so the buyer pays the median-based price for any seat; trait premiums are not priced.
 - **Peg TWAP one-block push.** One block with a pushed peg-pool price holds the Allocator's LP actions (spot more than 10
   ticks off the TWAP, keeper and rule-driven alike) and can hold `LoopVault.lever` for about 30 minutes. Griefing only.
-- **Peg toll pricing.** The toll is priced on the swap's end price: splitting a push into several swaps pays about a third
-  of the toll; a swap that overshoots $1 is tolled on its whole amount; exact-output swaps pay about 4% less at the cap.
+- **Peg toll pricing** (REPLACED: the toll is priced on the swap's path since the goal audit; see "Path-averaged peg
+  toll").
 - **Backstop conversion moment.** A matured deposit bucket converts at the asset value of the first call after it matures
   (00:00 UTC of day + 2); anyone may call `realize` first.
 - **Rate floor 0 + `borrowFor`.** `borrowFor` passes rate 0; on a type with `rateFloor` 0 a borrow on a position whose debt
@@ -1354,7 +1592,8 @@ asked to refute or bound more tightly.
   can be complete: every `SET_SEAT_CLAIM` proposal must be reviewed against its target (Trust model).
 - **Remote clock.** k validly signed, future-dated windows can still step a remote feed's clock k x `PARENT_SLACK`
   (bounded by the slow projection's `most`); each needs the attester's signature. Not reachable in the beta (mainnet
-  feeds take the same-chain branch).
+  feeds take the same-chain branch). Since the goal audit a remote leaf stores a window ahead of its clock as ending at the
+  clock (proven-pool F1), so such a window no longer locks later honest ones out.
 - **Seat clock between ticks.** A stretch at a 0 figure that begins and ends between two ticks is counted as priced; the
   clock loses up to the time since the last tick when the type falls to 0 (the operator ticks a running auction hourly).
 - **BATCH later item.** The propose dry run skips a waiting item, so a later item that only the waiting item (once it can
@@ -1396,8 +1635,8 @@ Bridge:
   live inbound limit. (changed before wave 5: the 2 x limit rule was replaced by the inbound delay's bounds; `tighten`
   does not lower a limit, so lowering one still needs a paused path.)
 - **A library that rejects `setConfig`** (for example LayerZero's BlockedMessageLib) passes the proposal check and
-  reverts at application; no value moves. An endpoint act (burn, skip) accepted at proposal can still revert at
-  application if the endpoint state changed in the 48 h.
+  reverts at application; no value moves. An endpoint act (burn, skip, nilify) the endpoint refuses at application is a
+  no-op since the goal audit (it used to revert the batch).
 - **20 confirmations from 4663 are seconds** of one sequencer's soft confirmations; a deeper reorg after the DVNs sign
   leaves a mint on Ethereum whose burn is gone, bounded by Ethereum's inbound limit from 4663 (since the inbound delay,
   a transfer above the instant cap waits the delay first).
@@ -1560,7 +1799,7 @@ Bridge:
   on a set path (outbound-only changes included; changed before wave 5b, it was only a peer change or a raised inbound
   limit), the path's instant allowance restarts EMPTY and refills at C per day: honest transfers above the refill queue
   for D (12 h) and need a claim, for up to a day after the change. A cap raise restarts the allowance empty rather than
-  adding only its headroom. UNPAUSE is refused on an open path (`PathOpen`).
+  adding only its headroom. UNPAUSE on an open path is a no-op (since wave 7; it was refused, `PathOpen`).
 - **Held and voided payloads always queue (since wave 5b).** A payload the Safe held (at its expiry or RELEASE) or
   voided and then UNVOIDed never mints at once: it queues for D, honest ones too. A hold is therefore a DELAY, not a
   void: the claim a held forgery becomes must be cancelled within D. A hold placed by mistake costs the user D plus a
@@ -1649,6 +1888,10 @@ Stock tokens:
   silence alert (critical well before 6 days) is; on a volatile ticker (MSTR, CRCL, TSLA) an unalerted dead feed could
   miss a move beyond the mat's buffer. `CL_MAX_AGE` (25 h) stays for the non-stock feeds (the peg quote feed and the
   other Chainlink nodes).
+
+### What changed since the goal-audit snapshot (ff1c192)
+
+See "Goal-audit fixes" at the top.
 
 ### What changed since the wave-7 snapshot (ab136ba)
 

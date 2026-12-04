@@ -30,7 +30,8 @@ interface IPulseGrace {
 ///   4. the latest round is the first of its proxy phase (uint64(id) <= 1)         -> revert NoPrevious
 ///      round id - 1 unreadable, undated or dated after t0                         -> revert BadRound
 ///      a1 < MIN_ANSWER or a1 > MAX_ANSWER                                         -> revert BadAnswer
-///   5. SESSION_ROUNDS and t1 < today's regular open (both rounds not of this session) -> revert NotYet
+///   5. t0 <= syncedAt (no round since the last recorded multiplier change), or SESSION_ROUNDS, t1 < today's regular open
+///      and less than SESSION_WAIT since it (the session has not printed two rounds yet)  -> revert NotYet
 ///   6. |a0 - a1| > a1 x JUMP                                                      -> revert Jump
 ///   7. price = min(a0, a1) x SCALE
 /// CLAIMS (the audit's F1-F8, corrected by later reviews; F7 is the answer floor, F8 the sequencer grace).
@@ -45,10 +46,14 @@ interface IPulseGrace {
 ///  - F2 never above the latest answer, and never above the round before it: a single wrong HIGH round never prices; raising
 ///    the price needs two consecutive wrong rounds within JUMP of each other.
 ///  - F3 on a market with SESSION_ROUNDS off, a LOWER pre-market print within JUMP of the round before it can set the opening
-///    price (a higher one is capped by min); with it on, nothing prices until two rounds of the session exist.
+///    price (a higher one is capped by min); with it on, nothing prices in the first SESSION_WAIT (30 min) of a session until
+///    two rounds of the session exist. After SESSION_WAIT the off rule applies (goal audit SOS-1): a feed that prints on a 0.5%
+///    move and has not printed twice in 30 min of the regular session has its latest round within 0.5% of the market, so a
+///    pre-market or older round can then price, within JUMP and never above the latest answer (F1's lender-safe class).
 ///  - F4 nothing prices outside the regular session: a gap waits for the open. A REAL move past JUMP printed in one round is
 ///    unpriced until the feed prints a round within JUMP of it (another 0.5% move or the heartbeat): on a flat tape after the
-///    move, liquidations wait up to the 24 h heartbeat of open-market time.
+///    move, liquidations wait up to the 24 h heartbeat of open-market time (on a SESSION_ROUNDS market up to SESSION_WAIT of
+///    the session the heartbeat round lands in, or the next one's, longer).
 ///  - F5 a dead feed, a proxy phase change (its first round), any issuer action or an answer outside [MIN_ANSWER, MAX_ANSWER]
 ///    is unpriced (fails closed).
 ///  - F6 at a fast open the price is the lower of the last two rounds: up to one round under the market.
@@ -71,10 +76,18 @@ interface IPulseGrace {
 ///
 /// MULTIPLIER (split or dividend). Frozen from the block a change is scheduled until `sync` records it. A change of at
 /// most SMALL_STEP measured against the step base is released by `sync` itself. The step base is the multiplier recorded
-/// before the last change while that change is younger than STEP_SETTLE of open-market time (the feed's 24 h heartbeat
-/// runs in open-market time, so by then it has printed under the change), else the last recorded multiplier: quick small
-/// steps add up against the base and a large total still freezes. A larger step stays frozen until the Safe's forced
-/// release: `proposeForce` (governor) + 48 h + `forceRelease` (anyone), usable only while that freeze stands.
+/// before the last change while that change is younger than STEP_SETTLE of open-market time, else the last recorded
+/// multiplier: quick small steps add up against the base and a large total still freezes. A larger step stays frozen until
+/// the Safe's forced release: `proposeForce` (governor) + 48 h + `forceRelease` (anyone), usable only while that freeze
+/// stands. THE PRICE NEVER USES A ROUND OLDER THAN THE LAST RECORDED CHANGE AS ITS LATEST (goal audit SMF-1): after any
+/// recorded change (released or forced) nothing prices until the feed prints a round after `syncedAt` (NotYet), so the latest
+/// answer is printed under the current multiplier and the price, min(a0, a1) <= a0, is never above the token's value at it,
+/// however many steps a stalled feed sits through (it is unpriced instead: the base moving on time alone no longer matters to
+/// the price, only to which changes need the Safe). The round before it may predate the change: it can only lower the price,
+/// within JUMP (F1's class). Cost: after a change the market waits for the feed's next round (a 0.5% move or the 24 h
+/// heartbeat). Residual: a round the DON prints after `sync` still in the old unit (its own lag) is trusted.
+/// `sync` never reverts on a readable settled multiplier (goal audit SMF-2: the step saturates instead of overflowing), so a
+/// freeze always reaches `pendingRelease` and the Safe's forced release.
 contract StockOracle is IOracle {
     /// @notice 2 = design S (min of the last two rounds, regular session only). MorphoLender approves only this version.
     uint256 public constant VERSION = 2;
@@ -89,6 +102,9 @@ contract StockOracle is IOracle {
     uint256 public constant FORCE_EXPIRY = 14 days;
     /// @notice The widest JUMP the constructor accepts (bps).
     uint256 public constant MAX_JUMP = 2_000;
+    /// @notice On a SESSION_ROUNDS market, how long into the regular session two rounds of the session are required (goal
+    /// audit SOS-1: after it the market prices by the SESSION_ROUNDS-off rule, so a quiet tape is bounded by the heartbeat).
+    uint256 public constant SESSION_WAIT = 30 minutes;
 
     uint256 internal constant BPS = 10_000;
     uint256 internal constant WAD = 1e18;
@@ -127,7 +143,7 @@ contract StockOracle is IOracle {
     uint32 public forceId;
     /// @notice When a proposed forced release can be executed (0: none).
     uint64 public forceEta;
-    /// @notice When `sync` last recorded a multiplier change (0: never).
+    /// @notice When `sync` last recorded a multiplier change (0: never). `price` needs a latest round printed after it.
     uint64 public syncedAt;
     /// @notice The token's multiplier as last recorded by `sync` (at construction: the one then live).
     uint256 public seenMultiplier;
@@ -219,7 +235,7 @@ contract StockOracle is IOracle {
         if (!ok || t1 == 0 || t1 > t0) revert BadRound();
         if (ans1 <= 0 || uint256(ans1) < MIN_ANSWER || uint256(ans1) > MAX_ANSWER) revert BadAnswer();
         uint256 a1 = uint256(ans1);
-        if (SESSION_ROUNDS && t1 < open) revert NotYet();
+        if (t0 <= syncedAt || (SESSION_ROUNDS && t1 < open && block.timestamp < open + SESSION_WAIT)) revert NotYet();
         if ((a0 > a1 ? a0 - a1 : a1 - a0) * BPS > a1 * JUMP) revert Jump();
         return (a0 < a1 ? a0 : a1) * SCALE;
     }
@@ -254,11 +270,12 @@ contract StockOracle is IOracle {
         seenMultiplier = current;
         syncedAt = uint64(block.timestamp);
         uint256 base = baseMultiplier;
-        // rounded up; to a multiplier of 0 is a step of 100%, from one of 0 is a step with no bound (never a revert: a
-        // sync that cannot run would leave the market frozen with no exit)
-        uint256 step = base == 0
+        // rounded up; to a multiplier of 0 is a step of 100%, from one of 0 is a step with no bound, and one too large to
+        // compute saturates (never a revert: a sync that cannot run would leave the market frozen with no exit; SMF-2)
+        uint256 diff = current > base ? current - base : base - current;
+        uint256 step = base == 0 || diff > (type(uint256).max - base) / WAD
             ? type(uint256).max / WAD
-            : ((current > base ? current - base : base - current) * WAD + base - 1) / base;
+            : (diff * WAD + base - 1) / base;
         if (!pendingRelease && step <= SMALL_STEP) {
             emit MultiplierSeen(current, step, false);
             return;

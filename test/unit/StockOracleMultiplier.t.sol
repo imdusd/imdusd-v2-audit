@@ -8,8 +8,10 @@ import {StockOracle} from "../../src/stocks/StockOracle.sol";
 /// median-close oracle except the release by a continuous answer, which design S deleted (: a split waits for the
 /// Safe's 48 h forced release).
 ///  O8a from the block a change is scheduled until it is recorded AND released, the oracle is unpriced;
-///  O8b a step of at most SMALL_STEP from the step base is released by `sync` and misprices by at most the step; quick small
-///      steps add up against the base (it moves to a recorded change only after STEP_SETTLE of open-market time);
+///  O8b a step of at most SMALL_STEP from the step base is released by `sync`; quick small steps add up against the base (it
+///      moves to a recorded change only after STEP_SETTLE of open-market time); nothing prices until the feed prints a round
+///      after the recorded change (goal audit SMF-1), so the latest answer is the current multiplier's and the price is
+///      never above the value;
 ///  O8c a larger step stays frozen until the forced release;
 ///  O8d the oracle never multiplies by the multiplier;
 ///  O8e the forced release is the governor's, takes 48 h, and exists only while that freeze stands;
@@ -43,30 +45,33 @@ contract StockOracleMultiplierTest is StockOracleBase {
         o.sync();
         assertFalse(o.pendingRelease(), "a small step is released by sync");
         assertEq(o.seenMultiplier(), 1.002267e18);
+        _unpriced(o, StockOracle.NotYet.selector); // SMF-1: the latest round predates the recorded change
+        _print(monOpen + 10 minutes + 563 + 1 minutes, P);
         assertEq(_priced(o), uint256(P), "O8d: the feed answer, never multiplied by the multiplier");
         _unpriced(oS, StockOracle.Frozen.selector); // each oracle records it for itself
         oS.sync();
-        _print(monOpen + 20 minutes, P);
+        _print(monOpen + 22 minutes, P);
         assertEq(_priced(oS), uint256(P));
         oS.sync(); // idempotent
         assertEq(oS.freezeId(), 0);
     }
 
-    /// O8b: the error of a small step is the step: the price is the feed's, within the step of the true value whichever leg
-    /// the feed has caught up with.
-    function testFuzz_O8_smallStepMispricesByAtMostTheStep(uint256 step, bool feedCaughtUp) public {
+    /// O8b: after a small step nothing prices until the feed prints under it (SMF-1); then the price is the feed's, never
+    /// above the true value and within the step of it whichever leg the feed has caught up with (one leg: min keeps the old).
+    function testFuzz_O8_smallStepMispricesByAtMostTheStep(uint256 step, uint8 legs, bool up) public {
         step = bound(step, 1, 0.01e18);
+        legs = uint8(bound(legs, 0, 2));
         _at(monOpen + 10 minutes);
-        _schedule(1e18 + step, 0);
+        uint256 m = up ? 1e18 + step : 1e18 - step;
+        _schedule(m, 0);
         o.sync();
         assertFalse(o.pendingRelease());
-        uint256 truth = uint256(P) * (1e18 + step) / 1e18; // the token is now worth the old price x the new multiplier
-        if (feedCaughtUp) {
-            _print(monOpen + 11 minutes, int256(truth));
-            _print(monOpen + 12 minutes, int256(truth));
-        }
+        uint256 truth = uint256(P) * m / 1e18; // the token is now worth the old price x the new multiplier
+        for (uint256 i; i < legs; ++i) _print(monOpen + 11 minutes + i * 1 minutes, int256(truth));
+        if (legs == 0) return _unpriced(o, StockOracle.NotYet.selector);
         uint256 v = _priced(o);
-        assertLe((truth > v ? truth - v : v - truth) * 1e18, step * v + 1e18, "within the step of the true value");
+        assertLe(v, truth, "never above the value");
+        assertLe((truth - v) * 1e18, step * v + 1e18, "within the step of the true value");
     }
 
     function test_O8_stepJustAboveSmallIsStrict() public {

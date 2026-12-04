@@ -57,6 +57,10 @@ ROWS = [
     ("S12 any oracle governor", L, "o.governor() != governor || ", "", "test_approveBindsGovernorCalendarAndTheJumpRule"),
     ("S12 any calendar", L, " || o.calendar() != calendar", "", "test_approveBindsGovernorCalendarAndTheJumpRule"),
     ("S12 no JUMP rule", L, "if (p.lltv * lif / 1e18 * 1e4 >= (1e4 - o.JUMP()) * 1e18) revert BadMarket();", "", "test_approveBindsGovernorCalendarAndTheJumpRule|testFuzz_jumpRuleIsTheExactBound"),
+    ("GLP-4 refuse leaves a pending APPROVE", L, "            if (Id.unwrap(_id(p)) == Id.unwrap(id)) _clear(APPROVE);", "            if (Id.unwrap(_id(p)) == Id.unwrap(id)) {}", "testFuzz_GLP4_refuseIsOrderIndependent"),
+    ("GLP-4 refuse leaves a listed row's cap", L, "                _rows[i - 1].cap = 0;\n", "", "testFuzz_GLP4_refuseIsOrderIndependent"),
+    ("GLP-4 refuse leaves the pending raise", L, "            _clear(uint8(RAISE_CAP + i - 1));\n", "", "test_GLP4_refuseDropsTheRaiseAndIgnoresUnknownIds"),
+    ("GLP-4 refuse by anyone", L, "    function refuse(Id id) external onlyGovernor {", "    function refuse(Id id) external {", "test_GLP4_refuseDropsTheRaiseAndIgnoresUnknownIds"),
     ("W7 L3 interest is never harvested (liveness)", L, "            idle = idle > owed ? idle - owed : 0;", "            idle = 0; owed;", "test_L3_interestBeyondTheOwedIdleIsStillHarvested"),
 ]
 

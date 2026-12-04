@@ -8,11 +8,17 @@ in a worktree no other build is using:
 import os, sys
 
 HB = "src/house/backstop/Backstop.sol"
+SF = "src/house/feeds/SeatFeed.sol"
+SJ = "src/house/seats/SeatJoin.sol"
+HN = "src/house/PositionNFT.sol"
 ROWS = [
     # ---- first loss: the wait, the window, FR1
-    ("FR1 a zero-loss report ends the wait (owedEndedAt)", HB, "        if (bad != 0) owedEndedAt = uint64(block.timestamp);", "        owedEndedAt = uint64(block.timestamp);", 'testFuzz_FR_L6_zeroLossReportsNeverExtendOrRevive|test_FR_L6_lapsedRequestRevivedByAZeroLossReport'),
-    ("FR1 a report never ends the wait", HB, "        if (bad != 0) owedEndedAt = uint64(block.timestamp);", "", 'testFuzz_FR_L6_realWaitStillKeepsTheRequest|test_L6_aMaturedRequestDoesNotLapseDuringTheWait'),
-    ("W7 L6 no claim window over the wait", HB, "        if (ended >= uint256(r.at) + QUEUE && ended + CLAIM_WINDOW > end) end = ended + CLAIM_WINDOW;\n", "", 'test_L6_aMaturedRequestDoesNotLapseDuringTheWait|testFuzz_FR_L6_realWaitStillKeepsTheRequest'),
+    ("FR1 a zero-loss report ends the wait (owedEndedAt)", HB, "        if (bad != 0) {\n            uint256 since", "        if (true) {\n            uint256 since", 'testFuzz_FR_L6_zeroLossReportsNeverExtendOrRevive|test_FR_L6_lapsedRequestRevivedByAZeroLossReport'),
+    ("FR1 a report never ends the wait", HB, "                owedEndedAt = uint64(block.timestamp);\n", "", 'testFuzz_FR_L6_realWaitStillKeepsTheRequest|test_L6_aMaturedRequestDoesNotLapseDuringTheWait'),
+    ("HEFL-1 a same-block report ends a wait", HB, "            if (since < block.timestamp) {", "            if (since <= block.timestamp) {", 'testFuzz_HEFL1_lapsedRequestNotRevivedBySameTxReport|test_HEFL1_sameTxReportDoesNotExtendALiveWindow'),
+    ("HEFL-1 a request lapsed before the wait is revived", HB, " && owedStartedAt < end && ended + CLAIM_WINDOW > end)", " && ended + CLAIM_WINDOW > end)", 'test_HEFL1_onlyRequestsTheWaitHeldGetTheWindow'),
+    ("HEFL-1 the wait start is not recorded", HB, "                if (owedEndedAt < since) owedStartedAt = uint64(since);\n", "                if (owedEndedAt < since) {}\n", 'test_HEFL1_onlyRequestsTheWaitHeldGetTheWindow|testFuzz_FR_L6_realWaitStillKeepsTheRequest|test_L6_aMaturedRequestDoesNotLapseDuringTheWait'),
+    ("W7 L6 no claim window over the wait", HB, "        if (ended >= uint256(r.at) + QUEUE && owedStartedAt < end && ended + CLAIM_WINDOW > end) end = ended + CLAIM_WINDOW;\n", "", 'test_L6_aMaturedRequestDoesNotLapseDuringTheWait|testFuzz_FR_L6_realWaitStillKeepsTheRequest|test_HEFL1_onlyRequestsTheWaitHeldGetTheWindow'),
     # EQUIVALENT, not a row: dropping `ended >= r.at + QUEUE &&` (ended + CLAIM_WINDOW > r.at + QUEUE + CLAIM_WINDOW already
     # implies it). Mutated instead: the window over the wait is a full CLAIM_WINDOW.
     ("W7 L6 the window over the wait is half a window", HB, ") end = ended + CLAIM_WINDOW;", ") end = ended + CLAIM_WINDOW / 2;", "testFuzz_FR_L6_realWaitStillKeepsTheRequest"),
@@ -22,7 +28,11 @@ ROWS = [
     # EQUIVALENT, not a row: wave-6 D1's re-read (`rest = bad - covered` instead) differs only by bad debt the cover
     # CANCELLED, which happens only when the cover reached the hub outstanding; collectable() is then 0 and L5 caps the
     # in-kind rest to it either way (the L5 row below is the binding line).
-    ("J0 a held, refused token is skipped", HB, "            if (!ok && low != 0) revert FirstLossOwed();\n", "", 'test_pushedProofSkipsTheInKindFirstLoss'),
+    ("J0 a held, refused token is skipped", HB, "            if (!ok || low == 0) {\n                if (_stillRetired(t)", "            if (!ok && low != 0) continue;\n            if (!ok || low == 0) {\n                if (_stillRetired(t)", 'test_pushedProofSkipsTheInKindFirstLoss'),
+    ("HEFL-2 an unpriced held token is skipped", HB, "                revert FirstLossOwed();\n            }", "                continue;\n            }", 'test_HEFL2_unpricedWaitsUntilRetired|testFuzz_HEFL2_waitSurvivesAStaleLeg|test_deadFeedWaitsUnlessRetired'),
+    ("HEFL-2 a retired token still waits", HB, "                if (_stillRetired(t) || Math.mulDiv(c, lastHigh[t], 1e18) < DUST_VALUE) continue;", "                if (Math.mulDiv(c, lastHigh[t], 1e18) < DUST_VALUE) continue;", 'test_HEFL2_unpricedWaitsUntilRetired'),
+    ("HEFL-2 dust waits too", HB, "                if (_stillRetired(t) || Math.mulDiv(c, lastHigh[t], 1e18) < DUST_VALUE) continue;", "                if (_stillRetired(t)) continue;", 'test_HEFL2_dustIsSkipped'),
+    ("CBS-2 house dust reference refreshed only when a bucket converts", HB, "            if (good && high != 0) lastHigh[tokens[i]] = high;\n        }\n        uint256 h = openHead;", "            if (good && high != 0 && openHead != openDays.length && openDays[openHead] + 2 <= today) lastHigh[tokens[i]] = high;\n        }\n        uint256 h = openHead;", 'test_CBS2_depositRefreshesLastHigh'),
     ("in kind rounds the give down", HB, "uint256 give = Math.mulDiv(rest, 1e18, low, Math.Rounding.Ceil);", "uint256 give = Math.mulDiv(rest, 1e18, low);", 'test_inKindCoversTheRestAtTheLowAndStopsOncePaid'),
     ("in kind keeps the books' collateral", HB, "            coll[t] = c - give;\n", "", 'invariant_claimsEqualAssets'),
     ("in kind pays every token in full", HB, "            rest = value < rest ? rest - value : 0;", "            value;", 'test_inKindCoversTheRestAtTheLowAndStopsOncePaid'),
@@ -43,6 +53,36 @@ ROWS = [
     ("sale past the limit", HB, "        if (amount > level) revert SaleLimit();\n", "", 'test_sellRateLimited'),
     ("sale at any price (no slippage floor)", HB, "if (got < minOut || got < floorOut) revert SaleShort();", "if (got < minOut) revert SaleShort();", 'test_sellRespectsLimitAndPrice'),
     ("sale by anyone", HB, "if (msg.sender != seller || seller == address(0)) revert Unauthorized();", "if (seller == address(0)) revert Unauthorized();", 'test_sellRespectsLimitAndPrice'),
+    # Goal audit fixes (house): HS-2 SeatFeed fall cap against the live value, HS-3 the forced-sale claim window, TA-1 the
+    # signature epoch (house PositionNFT). Not Backstop rows: this list is the house's.
+    ("GoalE HS-2 an unrecorded rise is read at once", SF, "        uint256 v = _capped(m, t == c.at && c.base > x ? c.base : x); // what a poke would record (`_record`)\n        return v < x ? v : x;",
+     "        uint256 v = _capped(m, t == c.at && c.base > x ? c.base : x); // what a poke would record (`_record`)\n        return v;",
+     "test_HS2_unpokedRiseThenFallIsCapped|test_HS2_recordedRiseThenUnpokedFallIsCapped|testFuzz_HS2_capHoldsInEveryOrder"),
+    ("GoalE HS-2 an unrecorded figure rise is read at once", SF, "        uint256 v = _cappedFigure(f, t == c.at && c.figureBase > x ? c.figureBase : x, c.figureCeil);\n        return v < x ? v : x;",
+     "        uint256 v = _cappedFigure(f, t == c.at && c.figureBase > x ? c.figureBase : x, c.figureCeil);\n        return v;",
+     "test_HS2_figureUnpokedRiseThenFallIsCapped|testFuzz_HS2_capHoldsInEveryOrder"),
+    ("GoalE HS-2 an equal-time replacement keeps the old base", SF, "            else (c.base, c.figureBase) = (c.base > x ? c.base : uint128(x), c.figureBase > fx ? c.figureBase : fx);",
+     "            else (c.base, c.figureBase) = (c.base, c.figureBase);", "test_HS2_equalTimeReplacementOfARecordedRiseIsCapped"),
+    ("GoalE HS-2 an equal-time replacement steps (ratchet)", SF, "            else (c.base, c.figureBase) = (c.base > x ? c.base : uint128(x), c.figureBase > fx ? c.figureBase : fx);",
+     "            else (c.base, c.figureBase) = (uint128(x), fx);", "test_fallCap_sameAttestationNeverStepsFurther"),
+    # A review (FR-1): the figure's rise ceiling is fixed per attestation time (equal-time replacements cannot ratchet it).
+    ("FR-1 the figure rise is not held under the time's ceiling", SF, "        uint256 highest = Math.min(base * (10_000 + MAX_FIGURE_RISE_BPS) / 10_000 + 1, ceil);",
+     "        uint256 highest = base * (10_000 + MAX_FIGURE_RISE_BPS) / 10_000 + 1; ceil;",
+     "test_FR1_equalTimeReplacementsNeverRatchetTheFigureUp|testFuzz_FR1_figureRiseAndFallCapsInEveryOrder"),
+    ("FR-1 a new time keeps the old ceiling", SF, "(uint128(x), fx, _figureCeil(fx), t);", "(uint128(x), fx, c.figureCeil, t);",
+     "test_FR1_equalTimeReplacementsNeverRatchetTheFigureUp"),
+    ("GoalE HS-3 take opens no claim window", SJ, "            _sold(tokenId, owner);\n            _unlist(tokenId, owner);", "            _unlist(tokenId, owner);",
+     "test_HS3_pendingClaimStaysTheBorrowersAfterTake"),
+    ("GoalE HS-3 takeFloor opens no claim window", SJ, "            _sold(tokenId, owner);\n            _assign(tokenId, owner, treasury);", "            _assign(tokenId, owner, treasury);",
+     "test_HS3_pendingClaimStaysTheBorrowersAfterTakeFloor|test_treasuryKeepsSeatAtFloor"),
+    ("GoalE HS-3 the window includes its end", SJ, "address who = block.timestamp < sold.until ?", "address who = block.timestamp <= sold.until ?",
+     "test_HS3_afterTheWindowCreditFollowsTheHolder"),
+    ("GoalE TA-1 house permit binds no epoch", HN, "keccak256(abi.encode(PERMIT_TYPEHASH, owner, id, operator, mask, _useNonce(owner), deadline, epochOf[id]));",
+     "keccak256(abi.encode(PERMIT_TYPEHASH, owner, id, operator, mask, _useNonce(owner), deadline, 0));", "test_TA1_preSalePermitDoesNotRevive"),
+    ("GoalE TA-1 house BorrowFor binds no epoch", HN, "_useNonce(owner), deadline, epochOf[id])\n", "_useNonce(owner), deadline, 0)\n",
+     "test_TA1_preSaleBorrowForDoesNotRevive"),
+    ("GoalE TA-1 house OpenFor binds no epoch", HN, "                epochOf[IPositionLedger(ledger).positionId(owner, ilk, salt)]\n", "                0\n",
+     "test_TA1_preSaleOpenForDoesNotRevive"),
 ]
 
 HOUSE_MATCH = "{test/house/unit/*,test/house/invariant/*,test/house/unit/panel/*}"

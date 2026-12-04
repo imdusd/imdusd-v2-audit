@@ -78,7 +78,30 @@ contract Pricer {
         params = params_;
     }
 
-    function quote(bytes32 ilk) external view returns (Quote memory q) {
+    /// @notice The type's quote at its stored (newest) skew: borrowing, withdrawals, rate changes, redemption, the harvest.
+    function quote(bytes32 ilk) external view returns (Quote memory) {
+        return quoteAt(ilk, params.storedRisk(ilk).skew);
+    }
+
+    /// @notice The quote a LIQUIDATION of a position on risk version `version` reads (goal audit GLP-1):
+    /// the skew is the one its bound record carries (`Parameters.boundRisk`), so a matured skew raise applied by anyone
+    /// reaches an open position's liquidation price only after RISK_GRACE, like mat and chop. The borrow side (`quote`) moves
+    /// at once: a raised skew can only let more borrowing through, never condemn a position.
+    function liqQuote(bytes32 ilk, uint256 version) external view returns (Quote memory) {
+        return quoteAt(ilk, params.boundRisk(ilk, version).skew);
+    }
+
+    /// @notice The NHI schedule's grace now, NOT capped by `Parameters.maxLull` (0 on a type with no NHI). The Liquidator caps
+    /// a running grace by it (a market signal), while the governed cap is applied once, at the mark (goal audit GLP-6).
+    function nhiLull(bytes32 ilk) external view returns (uint256) {
+        IFeed f = params.config(ilk).nhi;
+        if (address(f) == address(0)) return 0;
+        (uint256 nhi,) = f.latestValue();
+        return _lull(nhi);
+    }
+
+    /// @notice The quote with `skew` in place of the stored one (the legs' agreement tests are the only readers of skew).
+    function quoteAt(bytes32 ilk, uint256 skew) public view returns (Quote memory q) {
         ParametersBase.Config memory c = params.config(ilk);
         ParametersBase.Risk memory r = params.storedRisk(ilk);
         if (c.token == address(0)) return q;
@@ -100,7 +123,7 @@ contract Pricer {
         uint256 s = m;
         if (!same) (s,) = c.spot.latestValue();
         bool spotOk = same || (s != 0 && !c.spot.isStale());
-        bool agree = spotOk && Math.mulDiv(m > s ? m - s : s - m, 1e18, m) <= r.skew;
+        bool agree = spotOk && Math.mulDiv(m > s ? m - s : s - m, 1e18, m) <= skew;
         // A clamped leg prices but does not agree (design C). Read only when the values agree, so a disagreeing pair pays nothing.
         if (agree) agree = FeedTraits.converged(c.median) && (same || FeedTraits.converged(c.spot));
         if (agree) {
@@ -128,7 +151,7 @@ contract Pricer {
         uint256 ceiling = params.cap(ilk);
         q.borrow = ceiling != 0 && ceiling < q.low ? ceiling : q.low;
         if (address(c.liveSpot) != address(0)) {
-            _applyLive(q, c.liveSpot, r.skew);
+            _applyLive(q, c.liveSpot, skew);
         } else if (spotOk && s > m) {
             q.payout = s; // L3: no live leg, so the fresh higher oracle leg sets the payout even past `skew`
         }

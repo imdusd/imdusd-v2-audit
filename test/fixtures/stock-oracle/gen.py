@@ -30,6 +30,7 @@ MAX_ANSWER = 10**13
 MAX_AGE = 49 * 3600
 STEP_SETTLE = 24 * 3600
 SMALL_STEP = 10**16
+SESSION_WAIT = 30 * 60  # goal audit SOS-1
 M = (1 << 256) - 1
 MULT = 1000003
 # the design report: (SESSION_ROUNDS, JUMP bps)
@@ -91,8 +92,8 @@ def mult_at(t, ts):
     return m
 
 
-def price(vs, ts, n, x, frozen, sr, jump):
-    """StockOracle.price() at x with rounds 1..n shown: (value, why)."""
+def price(vs, ts, n, x, frozen, sr, jump, synced_at=0):
+    """StockOracle.price() at x with rounds 1..n shown, the last multiplier change recorded at synced_at: (value, why)."""
     valid = lambda a: 0 < a <= MAX_ANSWER
     if frozen:
         return 0, 'frozen'
@@ -109,7 +110,9 @@ def price(vs, ts, n, x, frozen, sr, jump):
     a1, t1 = vs[n - 2], ts[n - 2]
     if not valid(a1):
         return 0, 'answer'
-    if sr and t1 < opn:
+    # goal audit SMF-1: the latest round must postdate the last recorded multiplier change; SOS-1: SESSION_ROUNDS binds
+    # only in the first SESSION_WAIT of the session
+    if t0 <= synced_at or (sr and t1 < opn and x < opn + SESSION_WAIT):
         return 0, 'notyet'
     if abs(a0 - a1) * 10000 > a1 * jump:
         return 0, 'jump'
@@ -161,7 +164,7 @@ def run(t):
                 out['syncs'] += 1
             else:
                 frozen = True
-        p, why = price(vs, ts, n, x, frozen, sr, JUMP)
+        p, why = price(vs, ts, n, x, frozen, sr, JUMP, synced_at)
         reg, opn = session(x)
         out['evals'] += 1
         out['priced'] += p != 0
@@ -175,7 +178,7 @@ def run(t):
                 out['judged_min'] += 1
                 out['judged_priced'] += p != 0
                 for j in (300, 500, 1000):
-                    out['refusals'][str(j)] += price(vs, ts, n, x, frozen, sr, j)[1] == 'jump'
+                    out['refusals'][str(j)] += price(vs, ts, n, x, frozen, sr, j, synced_at)[1] == 'jump'
                 k = bisect.bisect_right(k1, x) - 1
                 if p and k >= 0 and x - k1[k] <= 120:
                     r = p * 10**6 * 10**18 // round(m1[k1[k]][1] * 1e8 * mult_at(t, x)) - 10**6

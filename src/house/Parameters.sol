@@ -96,7 +96,10 @@ contract Parameters is ParametersBase {
         if (!exists(ilk)) revert UnknownIlk();
         // A review (FR5; the deployer is an attacker until sealed): the same bound as SET_OTHER_IMD, so a wrong genesis
         // value cannot make depthLine(), _depthNeed() and every SET_OTHER_IMD apply (`otherImdLines * (1e18 + chop)`) panic
-        if (k > MAX_DEPTH_K || otherChop > 1e18 || otherLines > type(uint128).max) revert OutOfBounds();
+        // goal audit GPA-1 / HPL-F2: the posted depth too (depthK x depth must not overflow in depthRule / depthLine)
+        if (k > MAX_DEPTH_K || otherChop > 1e18 || otherLines > type(uint128).max || depth > type(uint128).max) {
+            revert OutOfBounds();
+        }
         (depthIlk, depthK, depthCap, otherImdLines, otherImdChop) = (ilk, k, depth, otherLines, otherChop);
         emit DepthRuleSet(ilk, k, depth);
         emit OtherImdSet(otherLines, otherChop);
@@ -157,6 +160,7 @@ contract Parameters is ParametersBase {
         if (!exists(ilk)) revert UnknownIlk();
         if (buffer > MAX_TARGET_BUFFER) revert OutOfBounds();
         targetBuffer[ilk] = buffer;
+        _versions[ilk][_versions[ilk].length - 1].buffer = buffer; // genesis: the type's newest version carries it
         emit TargetSet(ilk, buffer);
     }
 
@@ -189,14 +193,20 @@ contract Parameters is ParametersBase {
     /// repay-and-withdraw is measured at the borrow price min(low, cap), so a low cap also refuses plain collateral
     /// withdrawals from an indebted position (repay first) until SET_CAP lifts it; repay, deposit, redemption and
     /// liquidation are unaffected.
-    /// Refused below 1/100 of the live low (a unit error, e.g. a per-token figure for an 8-decimal token).
+    /// Refused below 1/100 of the cap standing (a unit error, e.g. a per-token figure for an 8-decimal token).
+    /// Goal audit GIA-1: never gated by a price (the act defends against a wrong one), so with no cap standing any non-zero
+    /// cap lands: a figure too low only tightens (borrows and plain withdrawals of indebted positions wait), and SET_CAP lifts
+    /// it in 48 h (a raise up to the live low is not limited to 2x). The Safe's batch files check the unit (the operator runbook, not public).
     /// A cap at or above the one standing (set by a matured tightening a stranger applied first, or
     /// already there) is a no-op, never a revert; the pending SET_CAP it would fight is dropped either way.
     function lowerCap(bytes32 ilk, uint256 cap_) external onlyGovernor {
         if (!exists(ilk)) revert UnknownIlk();
-        if (cap_ == 0 || cap_ < _liveLow(ilk) / 100) revert OutOfBounds(); // a unit error, not a tightening
-        _cancelPending(SET_CAP, ilk);
+        // Goal audit GIA-1: the unit guard reads no price (a feed spiking past 100x the true price refused the cap at the true
+        // price, and the pending raise it would have dropped survived): only a lower under 1/100 of the cap standing is a unit
+        // error. With no cap standing any non-zero cap lands.
         uint256 cur = cap[ilk];
+        if (cap_ == 0 || cap_ < cur / 100) revert OutOfBounds();
+        _cancelPending(SET_CAP, ilk);
         if (cur == 0 || cap_ < cur) _setCap(ilk, cap_);
     }
 
@@ -296,6 +306,12 @@ contract Parameters is ParametersBase {
 
     /// @notice End genesis. From here on the wirer has no power; every change is the timelock's, except the governor's
     /// instant risk-reducing acts (the `lower*` functions, `postLowerDepth`, `removeDepthSampler`, `disableSleeveIlk`).
+    /// BEFORE THE SEAL (goal audit GIA-2, stated; the deployer key is an attacker until sealed): the governor's instant acts
+    /// already land, but the wirer's genesis setters write the same numbers directly, so a lower the Safe makes before the
+    /// seal can be undone by the wirer (`setGenesisCap` back to 0 = none, `setGenesisExoticMargin`, `setGenesisChainLine`,
+    /// and in the house `setGenesisDepthRule` / `setGenesisMaxLull`) with no proposal. The deploy window is minutes and the
+    /// launch prefix check holds every sealed value to the plan; the Safe treats a pre-seal lower as void and repeats it
+    /// after the seal (the operator runbook, not public).
     function seal() external {
         if (msg.sender != wirer) revert Unauthorized();
         if (sealed_) revert Sealed(); // one-shot: a second seal would restart every type's redemption base rate
@@ -333,11 +349,21 @@ contract Parameters is ParametersBase {
         return _versions[ilk].length - 1;
     }
 
-    /// @notice The mat and chop that bind a position on version `v` now: its own version, or the newest version whose
-    /// `bindAt` has passed if that is later. `mat` is 0 on an NHI-linked type (the caller uses the live NHI mat).
+    /// @notice The mat and chop that bind a position on version `v` now (`boundRisk`'s, for readers that need only those);
+    /// mat 0 on an NHI-linked type (its mat is the quote's live one).
     function liqRisk(bytes32 ilk, uint256 v) external view returns (uint256 mat, uint256 chop) {
+        LiqRisk memory x = boundRisk(ilk, v);
+        return (x.mat, x.chop);
+    }
+
+    /// @notice The whole liquidation-risk record that binds a position on version `v` now (goal audit GLP-1/2/3): its own
+    /// version, or the newest version whose `bindAt` has passed if that is later; mat 0 on an NHI-linked type. Every
+    /// liquidation read goes through it: the skew of the liquidation price (`Pricer.liqQuote`), mat, chop, the harvest's
+    /// yieldFee, the target buffer and dust.
+    function boundRisk(bytes32 ilk, uint256 v) public view returns (LiqRisk memory x) {
         LiqRisk[] storage vs = _versions[ilk];
         uint256 n = vs.length;
+        if (n == 0) return x; // no such type: all zero (its quote is unpriced)
         uint256 e = v < n ? v : n - 1;
         for (uint256 i = n - 1; i > e; --i) {
             if (vs[i].bindAt <= block.timestamp) {
@@ -345,8 +371,8 @@ contract Parameters is ParametersBase {
                 break;
             }
         }
-        LiqRisk storage x = vs[e];
-        return (address(_config[ilk].nhi) != address(0) ? 0 : x.mat, x.chop);
+        x = vs[e];
+        if (address(_config[ilk].nhi) != address(0)) x.mat = 0;
     }
 
     function storedRisk(bytes32 ilk) external view returns (Risk memory) {

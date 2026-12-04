@@ -1,7 +1,10 @@
 """Mutation check for the bridge's wave-7 panel-5 fixes (no bridge list existed before; this one covers the lines the wave-7
 judge fixes changed, AuditW7JudgeBridge.t.sol + the suites that encode the rules they replaced). Each row applies ONE textual
 change to src/bridge/ImdBridge.sol, runs the bridge suites under Solar, and requires a named test to fail. Restores the file
-after each row (git checkout), so run it only on COMMITTED source, in a worktree no other build is using:
+after each row (git checkout), so run it only on COMMITTED source, in a worktree no other build is using. Goal audit, the bridge fixes
+rewrote the W7 M1 / FR2 rows onto the new RELEASE expression (a DROP closes any held record; the FR2 row "the NIL
+term closes any hold" is now the rule itself, so it is gone) and added the GOAL rows (each fix, its regression test), three of
+them on script/launch/BridgePathCheck.sol:
     python3 -I test/fixtures/bridge/mutants.py
 Fresh fuzz / invariant failure dirs per row (as the stable module's list), so no counterexample is replayed into a later row.
 An internal review: runs through test/fixtures/mutlib.py (a harness error is an ERROR, exit 1, never a kill; every row
@@ -9,12 +12,13 @@ names the test that must fail)."""
 import os, sys
 
 S = "src/bridge/ImdBridge.sol"
+NEWREL = ": r.until != 0 ? (bytes32(uint256(1)), uint64(1)) : (bytes32(0), uint64(2));"
+P = "script/launch/BridgePathCheck.sol"
 ROWS = [
-    ("W7 M1 DROP is a toggle again (only until 2 closes)", S, ": r.until != 0 && (r.until < 3 || r.payloadHash == NIL_PAYLOAD_HASH) ? (bytes32(uint256(1)), uint64(1))", ": r.until == 2 ? (bytes32(uint256(1)), uint64(1))",
+    # The RELEASE expression as fixed by goal audit hold-drop F1 (DROP closes any held record); the W7 M1 / FR2 rows on it.
+    ("W7 M1 DROP is a toggle again (only until 2 closes)", S, NEWREL, ": r.until == 2 ? (bytes32(uint256(1)), uint64(1)) : (r.payloadHash, uint64(2));",
      "test_M1_thirdDropKeepsTheNonceClosed|test_M1_dropAfterReleaseStillRefusesTheReplay|test_M1_strangerApplyInFrontDoesNotReopenTheDroppedNonce"),
-    ("W7 M1 the specialists' incomplete form (hash 1 or until 2)", S, ": r.until != 0 && (r.until < 3 || r.payloadHash == NIL_PAYLOAD_HASH) ? (bytes32(uint256(1)), uint64(1))",
-     ": r.until == 2 || r.payloadHash == bytes32(uint256(1)) ? (bytes32(uint256(1)), uint64(1))", "test_M1_dropAfterReleaseStillRefusesTheReplay"),
-    ("W7 M1 a DROP closes a never-held nonce too", S, ": r.until != 0 && (r.until < 3 || r.payloadHash == NIL_PAYLOAD_HASH) ? (bytes32(uint256(1)), uint64(1))", ": r.until < 3 || r.payloadHash == NIL_PAYLOAD_HASH ? (bytes32(uint256(1)), uint64(1))",
+    ("W7 M1 a DROP closes a never-held nonce too", S, NEWREL, ": true ? (bytes32(uint256(1)), uint64(1)) : (bytes32(0), uint64(2));",
      "test_M1_dropOnANeverHeldNonceLetsTheHonestMessageRun"),
     ("W7 C14 no gate on a shortening", S, "            if (delay < b.delay && !paused[eid]) revert PathOpen(eid);\n", "",
      "test_C14_shorterDelayAtTheForgersMoment"),
@@ -39,10 +43,9 @@ ROWS = [
      "test_capAndBreakerAbove64BitsRefused"),
     ("W7 size: a zero-amount message (ZeroAmount folded into BelowMinimum)", S, "        if (amount < MIN_AMOUNT) revert BelowMinimum(amount, MIN_AMOUNT);\n", "",
      'invariant_noZeroAmountExecutes|test_zeroAmountForgedPacketNeverExecutes'),
-    ("FR2 a DROP over a NIL-bound hold refuses NIL only again", S, "(r.until < 3 || r.payloadHash == NIL_PAYLOAD_HASH)", "r.until < 3",
-     "test_FR_nilHoldThenDropLetsTheReplayIn"),
-    ("FR2 the NIL term closes any hold (a live non-NIL hold DROPped closes too)", S, "(r.until < 3 || r.payloadHash == NIL_PAYLOAD_HASH)", "(r.until < 3 || r.payloadHash != NIL_PAYLOAD_HASH)",
-     'testFuzz_FR_dropNeverLoosensANonce|test_nextHonestMessageAtTheDroppedNonceRuns'),
+    ("FR2 a DROP over a NIL-bound hold refuses NIL only again", S, NEWREL,
+     ": r.until != 0 && r.payloadHash != NIL_PAYLOAD_HASH ? (bytes32(uint256(1)), uint64(1)) : (r.payloadHash, uint64(2));",
+     "test_FR_nilHoldThenDropLetsTheReplayIn|test_nilFront_dropCloses"),
     ("FR2 size: send's zero/below-minimum refusal dropped (ZeroAmount folded into it)", S, "        if (delivered < MIN_AMOUNT) revert BelowMinimum(delivered, MIN_AMOUNT);\n", "",
      "test_reviewF7_zeroAmountSendRefused"),
     # an internal review: the bridge's safety case (rate limit, breaker windows, chain line, instant cap and delay,
@@ -58,6 +61,13 @@ ROWS = [
     ("S12 breaker: a tripped path still claims", S, "        if (b.tripped) revert Tripped(srcEid);\n", "", "test_trippedPathRefusesClaims|invariant_breakerHolds"),
     ("S12 instant cap ignored", S, "if (used + amount > capSD * CONVERSION || until != 0 || unvoided[payloadHash]) {", "if (until != 0 || unvoided[payloadHash]) {", "invariant_unblockedPacketWithinTheRate|testFuzz_anyOrderWithinTheRate"),
     ("S12 instant meter refills twice as fast", S, "uint256 decayed = capSD * CONVERSION * (block.timestamp - m.lastUpdated) / INSTANT_WINDOW;", "uint256 decayed = capSD * CONVERSION * 2 * (block.timestamp - m.lastUpdated) / INSTANT_WINDOW;", "testFuzz_anyOrderWithinTheRate|testFuzz_unblockedPacketWithinTheRate"),
+    # (the invariant counterexample replayed as test/unit/BridgeUnblockMeter.t.sol): the two path-level reopenings'
+    # meter restarts (wave 5 M2 / round 3), each killed by a named test
+    ("M2 UNPAUSE keeps the instant allowance", S, "            _meter(eid, instantIn[eid].capSD, true);\n            emit Unpaused(eid);",
+     "            _meter(eid, instantIn[eid].capSD, false);\n            emit Unpaused(eid);", "invariant_unblockedPacketWithinTheRate|testFuzz_unblockedPacketWithinTheRate|testFuzz_reopeningOpensTheInstantAllowanceAtTheRate"),
+    ("M2 a reopening SET_PATH keeps the instant allowance", S, "                _meter(eid, instantIn[eid].capSD, true);\n            }\n            emit PathSet",
+     "                _meter(eid, instantIn[eid].capSD, false);\n            }\n            emit PathSet",
+     "test_reopeningSetPathRestartsTheMeter|test_unblockedForgeryMintsWithinTheRateSinceTheUnblockingAct"),
     ("S12 instant meter starts full, not empty (round 4)", S, "        if (m.lastUpdated == 0) return (capSD * CONVERSION, capSD);", "        if (m.lastUpdated == 0) return (0, capSD);", "test_beforeSetBridgeNothingMints|test_pathBeforeSetBridgeNothingAtOnce"),
     ("S12 delay: a claim before the delay", S, "if (c.state != CLAIM_PENDING || block.timestamp < at) revert NotClaimable(srcEid, guid, at);", "if (c.state != CLAIM_PENDING) revert NotClaimable(srcEid, guid, at);", "test_honestLargeTransferClaimableByAnyoneAfterDelay|test_safeWithinDelayHoldsTheLine"),
     ("S12 delay: a paused path still claims", S, "        if (paused[srcEid]) revert PathPaused(srcEid);\n        if (b.tripped)", "        if (b.tripped)", "test_pauseBlocksClaimsUntilUnpaused"),
@@ -74,6 +84,52 @@ ROWS = [
     ("S12 confirmations: Ethereum's floor for every source", S, "uint64 floor_ = fromEthereum ? MIN_CONFIRMATIONS_FROM_ETHEREUM : MIN_CONFIRMATIONS_FROM_OTHER;", "uint64 floor_ = MIN_CONFIRMATIONS_FROM_ETHEREUM; fromEthereum;", "test_reviewF2_refusesConfirmationsBelowTheSourceFloor"),
     ("S12 SET_BRIDGE twice (one-time rule)", "src/ImdUSD.sol", "        if (checkBridge(bridge_) != address(0)) revert AlreadySet();", "        checkBridge(bridge_);", "test_correctlyWiredBridgeAccepted|test_noOwnerAndOnlyTheTimelockMakesItAMinter"),
     ("S12 chain line: a borrow past the chain's line", "src/LedgerBase.sol", "        if (capped && total > line) revert ChainLineExceeded();", "", "invariant_chainLineHeld|test_chainLineCapsTheSumOfTypes"),
+    # Goal audit, the bridge fixes: each fix's line(s), killed by its regression test.
+    ("GOAL hold-drop F1: a DROP over a live hold refuses only the held hash again (pre-fix)", S, NEWREL,
+     ": r.until != 0 && (r.until < 3 || r.payloadHash == NIL_PAYLOAD_HASH) ? (bytes32(uint256(1)), uint64(1)) : (r.payloadHash, uint64(2));",
+     "test_junkFront_dropCloses|test_oneFront_dropCloses|testFuzz_dropOverAnyHeldHashCloses|test_nextHonestMessageAtTheDroppedNonceNeedsARelease"),
+    ("GOAL BIA-F1: an endpoint refusal reverts the apply again", S, "            (bool ok,) = address(endpoint).call(c);\n", "            (bool ok,) = address(endpoint).call(c);\n            require(ok);\n",
+     "test_GTP1_duplicateEndpointItemsApply|test_infeasibleBurnAppliesAsANoOp|test_infeasibleSkipAppliesAsANoOp"),
+    ("GOAL BIA-F1: the endpoint act's gas floor dropped", S, "            if (gasleft() < ENDPOINT_GAS) revert InfeasibleEndpointAct();\n", "",
+     "test_starvedEndpointActReverts"),
+    ("GOAL BIA-F1: NILIFY / BURN refused by the endpoint no longer void the hash", S, "                voided[h] = true;\n", "",
+     "test_infeasibleBurnAppliesAsANoOp|testFuzz_F1_endpointActBatchLands"),
+    ("GOAL BIA-F1: a live-payload BURN accepted on an open path", S, "            if (!paused[eid] && (kind == ENDPOINT_NILIFY || h != NIL_PAYLOAD_HASH)) revert PathOpen(eid);\n", "",
+     "test_reviewF3_timelockedBurnAndSkipOnlyOnAPausedPath"),
+    ("GOAL BIA-F1: propose checks SKIP against endpoint state again", S, "            (, uint32 eid) = abi.decode(payload, (uint8, uint32));\n            if (eid == 0 || eid == localEid) revert BadPayload();\n            if (!paused[eid]) revert PathOpen(eid);\n",
+     "            (, uint32 eid, bytes32 sender, uint64 nonce) = abi.decode(payload, (uint8, uint32, bytes32, uint64));\n            if (eid == 0 || eid == localEid) revert BadPayload();\n            if (!paused[eid]) revert PathOpen(eid);\n            if (nonce != endpoint.inboundNonce(address(this), eid, sender) + 1) revert InfeasibleEndpointAct();\n",
+     "testFuzz_F1_endpointActBatchLands|test_infeasibleSkipAppliesAsANoOp"),
+    ("GOAL BIA-F2: a stale reset refused at proposal again", S, " && msg.sig != this.propose.selector)) revert BadPayload();", ")) revert BadPayload();",
+     "testFuzz_F2_resetReproposalLands|test_noInstantReset"),
+    ("GOAL BIA-F2: a reset of a future trip accepted (parked)", S, "if (trip > b.trips || (b.tripped", "if ((b.tripped",
+     "test_noInstantReset"),
+    ("GOAL BIA-F2: the apply resets whatever trip stands", S, "            if (!b.tripped || b.trips != trip) return;\n", "            if (!b.tripped) return;\n",
+     "test_F2_resetInABatchNeverReleasesATripTheBatchMade"),
+    ("GOAL BIA-F2: UNVOID refused unless voided again", S, "            // any hash (goal audit BIA-F2): see UNVOID\n",
+     "            (, bytes32 h0) = abi.decode(payload, (uint8, bytes32));\n            if (!voided[h0]) revert BadPayload();\n",
+     "test_F2_unvoidReproposalLands|testFuzz_reproposalAfterAStrangerApplyLands"),
+    ("GOAL BIA class: re-pinning the send library calls the endpoint (LZ_SameValue)", S, "            if (lib == sendLibrary[eid]) return; // already pinned: a no-op (see _check)\n", "",
+     "test_samePinAppliesAsANoOp"),
+    ("GOAL BIA class: re-pinning the receive library calls the endpoint (LZ_SameValue)", S, "            if (lib == receiveLibrary[eid]) return; // already pinned: a no-op, grace untouched (see _check)\n", "",
+     "test_samePinAppliesAsANoOp|test_reproposedPinAfterAStrangerApplyLands"),
+    ("GOAL BIA class: GraceRunning refused at proposal again", S, "if (block.number < receiveGraceUntil[eid] && msg.sig != this.propose.selector)", "if (block.number < receiveGraceUntil[eid])",
+     "test_unpauseRefusedWhileTheOldLibraryVerifies"),
+    ("GOAL BIA class: GraceRunning never checked", S, "if (block.number < receiveGraceUntil[eid] && msg.sig != this.propose.selector)", "if (false)",
+     "test_unpauseRefusedWhileTheOldLibraryVerifies"),
+    ("GOAL lzpaths F2: B2's check skips limits and windows", P, "        require(ol == out_ && il == in_ && ow == l.window && iw == l.window, \"simulated: limits and windows = LzPaths\");\n", "",
+     "test_F2_refusesTheProofsOffSpecPath|test_F2_refusesEachOffSpecValue"),
+    ("GOAL lzpaths F2: B2's check skips the receive ULN config", P, "        _uln(ep.getConfig(address(b), c.receiveUln, eid, 2), r.confirmations, c, \"simulated: receive ULN config = LzPaths\");\n", "",
+     "test_F2_refusesEachOffSpecValue"),
+    ("GOAL lzpaths F2: B2's check reads the local chain's confirmations inbound", P, "c.receiveUln, eid, 2), r.confirmations, c,", "c.receiveUln, eid, 2), c.confirmations, c,",
+     "test_F2_acceptsTheLaunchBatchEverySide|test_F2_refusesEachOffSpecValue"),
+    ("GOAL lzpaths F2: B2's check skips the executor", P, "        require(x.maxMessageSize == LzPaths.MAX_MESSAGE_SIZE && x.executor == c.executor, \"simulated: executor = LzPaths\");\n", "",
+     "test_F2_refusesEachOffSpecValue"),
+    # A review of the goal-audit fixes (info items): ENDPOINT_SKIP decoded in full at propose; file B2's path
+    # check compares the claim cutoff and the receive-library grace the BATCH writes.
+    ("FR-info ENDPOINT_SKIP decodes only (kind, eid) at propose", S, "            (, uint32 eid,,) = abi.decode(payload, (uint8, uint32, bytes32, uint64));\n            if (eid == 0 || eid == localEid) revert BadPayload();\n            if (!paused[eid]) revert PathOpen(eid);",
+     "            (, uint32 eid) = abi.decode(payload, (uint8, uint32));\n            if (eid == 0 || eid == localEid) revert BadPayload();\n            if (!paused[eid]) revert PathOpen(eid);", "test_malformedSkipRefusedAtPropose"),
+    ("FR-info path check ignores the claim cutoff", P, "        require(cutoff == 0, \"simulated: no claim cutoff\");\n", "        cutoff;\n", "test_F2_refusesEachOffSpecValue"),
+    ("FR-info path check ignores the receive-library grace", P, "        require(graceEnd == 0, \"simulated: no receive-library grace\");\n", "        graceEnd;\n", "test_F2_refusesEachOffSpecValue"),
 ]
 SUITES = ("{test/unit/{AuditW5Bridge*,AuditW5SetBridge,AuditD1Bridge*,AuditW4Bridge*,AuditW6Bridge*,AuditW6JudgeBridge*,AuditW7JudgeBridge,"
           "Bridge*,LzPaths,LzAggregate,ThreePaths},test/invariant/BridgeInvariants}.t.sol")

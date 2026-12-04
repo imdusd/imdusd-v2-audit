@@ -278,8 +278,10 @@ contract PanelParamsTest is System {
     /// lowerCap refuses a cap below 1/100 of the live low (a unit error); a cap at or above it is still instant.
     function test_panelM9_lowerCapRefusesAUnitError() public {
         vm.prank(governor);
+        params.lowerCap(ETH, 2_000e18); // the first cap: any non-zero figure (goal audit GIA-1: the guard reads no price)
+        vm.prank(governor);
         vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.lowerCap(ETH, 19e18); // < $2,000 / 100
+        params.lowerCap(ETH, 19e18); // < the $2,000 cap standing / 100
         vm.prank(governor);
         params.lowerCap(ETH, 20e18);
         assertEq(params.cap(ETH), 20e18);

@@ -112,7 +112,7 @@ contract PositionsTest is System {
         returns (bytes memory)
     {
         return _sign(
-            key, keccak256(abi.encode(nft.PERMIT_TYPEHASH(), owner, id, operator, mask, nft.nonces(owner), deadline))
+            key, keccak256(abi.encode(nft.PERMIT_TYPEHASH(), owner, id, operator, mask, nft.nonces(owner), deadline, nft.epochOf(id)))
         );
     }
 
@@ -136,7 +136,8 @@ contract PositionsTest is System {
                     a.maxUpfrontFee,
                     a.to,
                     nft.nonces(owner),
-                    deadline
+                    deadline,
+                    nft.epochOf(ledger.positionId(owner, ilk, salt))
                 )
             )
         );
@@ -150,7 +151,7 @@ contract PositionsTest is System {
         return _sign(
             key,
             keccak256(
-                abi.encode(nft.BORROW_TYPEHASH(), owner, id, amount, to, type(uint256).max, nft.nonces(owner), deadline)
+                abi.encode(nft.BORROW_TYPEHASH(), owner, id, amount, to, type(uint256).max, nft.nonces(owner), deadline, nft.epochOf(id))
             )
         );
     }

@@ -76,7 +76,8 @@ contract Liquidator is TransientReentrancyGuard {
     event HeldByGrace(uint256 indexed id, bytes32 indexed ilk);
     event StandingBid(uint256 indexed id, bytes32 indexed ilk, address indexed sleeve, uint256 repaid, uint256 received);
 
-    error SeizedTooLow(uint256 seized, uint256 minSeized);
+    error PaidTooLow(uint256 paid, uint256 minPaid);
+    error RepaidTooHigh(uint256 repaid, uint256 maxRepaid);
     error CoverGasShort();
     error BidGasShort();
     error NotSelf();
@@ -99,15 +100,22 @@ contract Liquidator is TransientReentrancyGuard {
         emit Barked(id, ilk, msg.sender);
     }
 
-    /// @notice Close a marked position. The caller pays its debt and takes the collateral.
-    function bite(uint256 id) public returns (uint256, uint256, uint256) {
-        return bite(id, 0);
+    /// @notice Close a marked position. The caller pays its debt and takes the collateral. Unguarded: see the three-argument form.
+    function bite(uint256 id) public returns (uint256 repaid, uint256 seized, uint256 bad) {
+        (repaid, seized, bad,) = bite(id, 0, type(uint256).max);
     }
 
-    /// @notice `bite`, reverting on the caller path if the position would give up less collateral than `minSeized`. A price
-    /// update landing ahead of a caller lifts the price he pays. Keepers and the site always use this form, by private send. A
-    /// standing bid does not read it: the caller pays nothing there (and earns only the chip, if it is also the marker).
-    function bite(uint256 id, uint256 minSeized) public nonReentrant returns (uint256 repaid, uint256 seized, uint256 bad) {
+    /// @notice `bite`, reverting on the caller path unless the payer leg receives at least `minPaid` of collateral and repays at
+    /// most `maxRepaid` imdUSD (goal audit GLP-3). These are the two numbers a caller risks: a price update
+    /// or a matured governed change landing in front of it (a cut or chip raise shrinks what the payer receives at the same
+    /// seizure; a size change moves what it repays) can only make the call revert, never execute differently from its quote by
+    /// more than the caller allowed. Keepers and the site always use this form, by private send. A standing bid does not read
+    /// it: the caller pays nothing there (and earns only the chip, if it is also the marker); `paid` is 0 then.
+    function bite(uint256 id, uint256 minPaid, uint256 maxRepaid)
+        public
+        nonReentrant
+        returns (uint256 repaid, uint256 seized, uint256 bad, uint256 paid)
+    {
         Mark memory m = marks[id];
         if (m.at == 0) revert NotMarked();
         bytes32 ilk = ledger.ilkOf(id);
@@ -115,7 +123,7 @@ contract Liquidator is TransientReentrancyGuard {
         if (_expired(ilk, id, m.at)) revert MarkExpired();
         if (_poke()) {
             emit HeldByGrace(id, ilk);
-            return (0, 0, 0);
+            return (0, 0, 0, 0);
         }
         delete marks[id];
         // STANDING BID: a sleeve that covers the type and can pay what this liquidation repays buys the
@@ -123,7 +131,8 @@ contract Liquidator is TransientReentrancyGuard {
         // the sleeve's. Otherwise the caller pays, as before. The kick is the marker's chip: a `bite` caller who did not mark
         // earns nothing, but `liquidate` on a type with no grace (every beta type) marks first, so its caller IS the marker.
         // only while the type's legs agree. Apart past `skew`, `low` is the (possibly lagging) median, and a
-        // forced bid there would overpay; a caller may still choose to pay it.
+        // forced bid there would overpay; a caller may still choose to pay it. `q` is the position's liquidation quote (its
+        // bound skew, goal audit GLP-1).
         address sleeve = params.blueBackstop();
         if (sleeve != address(0) && q.agree) {
             uint256 need = ledger.liquidationNeed(id, q.low);
@@ -139,15 +148,16 @@ contract Liquidator is TransientReentrancyGuard {
                     if (r_ != 0 || s_ != 0) {
                         emit StandingBid(id, ilk, sleeve, r_, received);
                         _cover(ilk, b_);
-                        return (r_, s_, b_);
+                        return (r_, s_, b_, 0);
                     }
                 } catch {
                     if (gasleft() < g / 32) revert BidGasShort();
                 }
             }
         }
-        (repaid, seized, bad) = ledger.liquidatePosition(id, q.low, msg.sender, m.marker);
-        if (seized < minSeized) revert SeizedTooLow(seized, minSeized);
+        (repaid, seized, bad, paid) = ledger.liquidatePosition(id, q.low, msg.sender, m.marker);
+        if (paid < minPaid) revert PaidTooLow(paid, minPaid);
+        if (repaid > maxRepaid) revert RepaidTooHigh(repaid, maxRepaid);
         _cover(ilk, bad);
     }
 
@@ -162,7 +172,7 @@ contract Liquidator is TransientReentrancyGuard {
         if (msg.sender != address(this)) revert NotSelf();
         IBackstop(sleeve).openBid(ilk);
         if (IBackstop(sleeve).bidRoom(ilk) >= need) {
-            (repaid, seized, bad) = ledger.liquidatePosition(id, price, sleeve, marker);
+            (repaid, seized, bad,) = ledger.liquidatePosition(id, price, sleeve, marker);
             (, received) = IBackstop(sleeve).closeBid(ilk, repaid);
         } else {
             IBackstop(sleeve).closeBid(ilk, 0); // not enough room: release the sleeve, the caller pays
@@ -179,16 +189,19 @@ contract Liquidator is TransientReentrancyGuard {
         try ITreasuryCover(ledger.treasury()).coverBadDebt(ilk) {} catch {}
     }
 
-    /// @notice Mark and bite in one call, for types with no grace (or once a grace has already run).
-    function liquidate(uint256 id) external returns (uint256, uint256, uint256) {
-        return liquidate(id, 0);
+    /// @notice Mark and bite in one call, for types with no grace (or once a grace has already run). Unguarded.
+    function liquidate(uint256 id) external returns (uint256 repaid, uint256 seized, uint256 bad) {
+        (repaid, seized, bad,) = liquidate(id, 0, type(uint256).max);
     }
 
-    /// @notice `liquidate` with the guard on `bite`.
-    function liquidate(uint256 id, uint256 minSeized) public returns (uint256, uint256, uint256) {
+    /// @notice `liquidate` with the caller's bounds on `bite` (`minPaid`, `maxRepaid`).
+    function liquidate(uint256 id, uint256 minPaid, uint256 maxRepaid)
+        public
+        returns (uint256, uint256, uint256, uint256)
+    {
         Mark memory m = marks[id];
         if (m.at == 0 || _expired(ledger.ilkOf(id), id, m.at)) bark(id);
-        return bite(id, minSeized);
+        return bite(id, minPaid, maxRepaid);
     }
 
     /// @notice Record whether the type is priced now, so unpriced time does not age its marks. Permissionless;
@@ -224,8 +237,10 @@ contract Liquidator is TransientReentrancyGuard {
         return IPulseView(address(pulse)).inGrace();
     }
 
+    /// @dev The position's liquidation quote (its bound skew: goal audit GLP-1), the clock ticked, and unhealthy at its bound
+    /// record (`Ledger.healthy`), or a revert.
     function _requireUnhealthy(bytes32 ilk, uint256 id) private returns (Pricer.Quote memory q) {
-        q = pricer.quote(ilk);
+        q = pricer.liqQuote(ilk, ledger.position(id).version);
         _tick(ilk, q.priced);
         if (!q.priced) revert NotPriced();
         (bool ok,) = ledger.healthy(id);

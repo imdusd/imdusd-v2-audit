@@ -97,7 +97,9 @@ abstract contract SwarmNhiPolicy is SwarmFeed {
     /// @dev ONE CAP PER WINDOW OF TIME, NOT PER EPOCH (fixed before audit wave 5). Epochs abut, so one cap per epoch still let an
     /// attestation at an epoch's last second and another at the next one's first move NHI two caps one second apart
     /// (0.85 -> 0.68 -> 0.544, mat 1.7 -> 2.0). Carrying the previous anchor keeps every window of one day within one cap
-    /// of a value NHI held in the day before it (SwarmFeed._carryNow; test/unit/AuditW5NhiWindow.t.sol).
+    /// of A value NHI held in the day before it (SwarmFeed._carryNow; test/unit/AuditW5NhiWindow.t.sol). Not of every value:
+    /// two values held under a day apart can still differ by two caps, (1 - c)^2 / (1 + c)^2 (0.85 -> 0.5667, mat 1.7 -> 2.0;
+    /// goal audit HPL-F1, restated), and the carry ends at exactly maxAge since the last move.
     function _carriesAnchor() internal pure override returns (bool) {
         return true;
     }

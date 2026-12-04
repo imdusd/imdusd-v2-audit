@@ -181,6 +181,9 @@ abstract contract LedgerBase is TransientReentrancyGuard {
     /// Σ debt + Σ badDebt + reserveBacked == hub outstanding of this spoke + bookedEdge + bookedTreasury.
     uint256 public bookedEdge;
     uint256 public bookedTreasury;
+    /// @notice When a type's booked bad debt last rose from zero (goal audit HEFL-1): the edge sleeve's first-loss wait began
+    /// then if it was not reported in the same block. Read by `Backstop.coverBadDebt` inside the report.
+    mapping(bytes32 ilk => uint256) public badSince;
 
     /// @dev Set by Ledger.reportLoss around the bad-debt cover (read by the edge sleeve and the Treasury, and by the settlement
     /// module, which shares this transient storage through delegatecall).
@@ -410,11 +413,12 @@ abstract contract LedgerBase is TransientReentrancyGuard {
 
     /// @dev Pay `debt` down from yield accrued since `p.yieldMark` (see the contract docstring). Returns
     /// the new debt. Does not write `p.debt`; the caller records it. Skips when unpriced.
+    /// The fee is the position's BOUND yieldFee (goal audit GLP-2): a matured raise reaches an open position's yield only once
+    /// its version binds (RISK_GRACE later); every touch before that settles the yield at the old fee.
     function _harvest(
         bytes32 ilk,
         uint256 id,
         ParametersBase.Config memory c,
-        ParametersBase.Risk memory r,
         Pricer.Quote memory q,
         IlkState storage s,
         Position storage p,
@@ -429,7 +433,8 @@ abstract contract LedgerBase is TransientReentrancyGuard {
             return debt;
         }
         if (!q.priced) return debt; // keep the mark: harvest later at a trustworthy price
-        (uint256 taken, uint256 credit) = _yieldTake(p.collateral, mark, rateNow, q.low, r.yieldFee, debt);
+        (uint256 taken, uint256 credit) =
+            _yieldTake(p.collateral, mark, rateNow, q.low, params.boundRisk(ilk, p.version).yieldFee, debt);
         p.yieldMark = uint192(rateNow);
         if (credit == 0) return debt;
         p.collateral -= taken.toUint128();
@@ -546,11 +551,16 @@ abstract contract LedgerBase is TransientReentrancyGuard {
         return need;
     }
 
-    /// @dev The mat and chop that bind `p` for liquidation now: its version's, or a newer bound version's;
-    /// `liveMat` (the quote's) on an NHI-linked type.
-    function _liq(bytes32 ilk, Position storage p, uint256 liveMat) internal view returns (uint256 mat, uint256 chop) {
-        (mat, chop) = params.liqRisk(ilk, p.version);
-        if (mat == 0) mat = liveMat;
+    /// @dev What a liquidation of `p` reads (goal audit GLP-1/2/3): the record its version binds now (mat, chop,
+    /// skew, yieldFee, buffer, dust; the quote's live mat on an NHI-linked type) and the quote at that record's skew.
+    function _liqQuote(bytes32 ilk, Position storage p)
+        internal
+        view
+        returns (ParametersBase.LiqRisk memory lr, Pricer.Quote memory q)
+    {
+        lr = params.boundRisk(ilk, p.version);
+        q = pricer.quoteAt(ilk, lr.skew);
+        if (lr.mat == 0) lr.mat = uint64(q.mat);
     }
 
     function _healthy(uint256 collateral, uint256 debt, uint256 price, uint256 mat) internal pure returns (bool) {

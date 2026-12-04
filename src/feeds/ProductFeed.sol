@@ -2,6 +2,8 @@
 pragma solidity 0.8.38;
 
 import {IFeed} from "../interfaces/IFeed.sol";
+import {FeedTraits} from "../house/feeds/FeedTraits.sol";
+import {IFeed as HFeed} from "../house/interfaces/IFeed.sol";
 
 /// @notice `a * b / 1e18`: chains a price with a ratio or a cross rate.
 /// @dev Uses: WBTC = BTC/USD (per 1e18 raw at 8 decimals) x WBTC/BTC ratio; IMD in USD = v1's
@@ -22,12 +24,22 @@ contract ProductFeed is IFeed {
     function latestValue() external view returns (uint256 value, uint64 updatedAt) {
         (uint256 va, uint64 ta) = a.latestValue();
         (uint256 vb, uint64 tb) = b.latestValue();
-        if (va == 0 || vb == 0) return (0, 0);
+        // Goal audit core-pricer-feeds F1 (the house twin's wave-7 L1 rule): a product too large to compute reads as no value
+        // (fail closed, as a leaf reads an absurd answer), never a Panic that reaches a caller without try/catch.
+        if (va == 0 || vb == 0 || va > type(uint256).max / vb) return (0, 0);
         return (va * vb / 1e18, ta < tb ? ta : tb);
     }
 
     function isStale() external view returns (bool) {
         return a.isStale() || b.isStale();
+    }
+
+    /// @notice Goal audit proven-pool F3: a core composite ANSWERS the trait, so the house's `FeedTraits.attesterFree` (free =
+    /// proven, or no `converged()` answer) never reads it as attester-free whatever is below it: a house ProductFeed over a core
+    /// composite of a swarm leaf read proven. Converged = every input holds what its source attested (an input without the
+    /// trait counts as converged, as in the house composites). The core Pricer reads no trait.
+    function converged() external view returns (bool) {
+        return FeedTraits.converged(HFeed(address(a))) && FeedTraits.converged(HFeed(address(b)));
     }
 
     function maxAge() external view returns (uint256) {

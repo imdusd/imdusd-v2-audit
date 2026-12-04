@@ -570,14 +570,20 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
     function _convert() internal {
         _clearRetired();
         uint256 today = block.timestamp / 1 days;
-        uint256 h = openHead;
-        uint256 n = openDays.length;
-        if (h == n || openDays[h] + 2 > today) return;
+        // The dust rule's reference (M4), refreshed on EVERY conversion step, before any bucket has to have matured (goal
+        // audit CBS-2: refreshed only when a bucket converted, a holding bought as dust and re-priced since read at its old
+        // price once its feed died, so the next bucket converted without it). Residual: a re-price with no conversion step
+        // (deposit, cancel, realize, request, bid) between it and the feed's death still reads the older price, so a holding
+        // under DUST_VALUE at that price counts as 0: at most DUST_VALUE x (price at death / lastHigh) moves, shared by the
+        // converting buckets.
         for (uint256 i; i < tokens.length; ++i) {
             if (coll[tokens[i]] == 0) continue;
             (, uint256 high, bool good) = oracle.priceOf(tokens[i]);
-            if (good && high != 0) lastHigh[tokens[i]] = high; // the dust rule's reference
+            if (good && high != 0) lastHigh[tokens[i]] = high;
         }
+        uint256 h = openHead;
+        uint256 n = openDays.length;
+        if (h == n || openDays[h] + 2 > today) return;
         (uint256 value, bool ok) = nav();
         if (!ok) return;
         while (h < n) {

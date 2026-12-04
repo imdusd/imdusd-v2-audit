@@ -172,7 +172,6 @@ contract Ledger is LedgerBase {
     function harvest(bytes32 ilk, uint256[] calldata ids) external nonReentrant {
         ParametersBase.Config memory c = _config(ilk);
         if (c.yieldRate == address(0)) revert NotYieldBearing();
-        ParametersBase.Risk memory r = params.storedRisk(ilk);
         Pricer.Quote memory q = _quote(ilk);
         IlkState storage s = ilkState[ilk];
         _accrue(ilk, s);
@@ -181,7 +180,7 @@ contract Ledger is LedgerBase {
             Position storage p = _positions[ids[i]];
             uint256 debt = _debtOf(p);
             uint256 oldDebt = p.debt;
-            uint256 newDebt = _harvest(ilk, ids[i], c, r, q, s, p, debt);
+            uint256 newDebt = _harvest(ilk, ids[i], c, q, s, p, debt);
             if (newDebt != debt) {
                 _record(s, p, oldDebt, p.rate, newDebt, p.rate);
                 if (c.redeemable) _relist(ilk, ids[i], oldDebt != 0, newDebt != 0, false, 0, 0);
@@ -222,7 +221,7 @@ contract Ledger is LedgerBase {
         // harvest, which may pay the debt off entirely.
         uint256 oldDebt = p.debt;
         uint64 oldRate = p.rate;
-        uint256 debt = _harvest(ilk, id, c, r, q, s, p, _debtOf(p));
+        uint256 debt = _harvest(ilk, id, c, q, s, p, _debtOf(p));
         bool hadDebt = debt != 0;
 
         // collateral in
@@ -476,7 +475,10 @@ contract Ledger is LedgerBase {
     }
 
     /// @notice Liquidator: close this position (LedgerSettlement.liquidatePosition).
-    function liquidatePosition(uint256, uint256, address, address, bool) external returns (uint256, uint256, uint256) {
+    function liquidatePosition(uint256, uint256, address, address, bool)
+        external
+        returns (uint256, uint256, uint256, uint256)
+    {
         _settle();
     }
 
@@ -536,43 +538,33 @@ contract Ledger is LedgerBase {
 
     /// @notice The debt one liquidation of `id` at `price` would repay now: the whole debt on a type that closes
     /// in full, or what restores `mat + targetBuffer`. 0 if already at the target. Measured after the pending harvest, which
-    /// the liquidation runs first.
+    /// the liquidation runs first, with the position's bound record (buffer and dust included: goal audit GLP-3).
     function liquidationNeed(uint256 id, uint256 price) external view returns (uint256) {
-        (, ParametersBase.Risk memory r, bool auction, uint256 mat, uint256 chop, uint256 collateral, uint256 debt) =
-            _liqView(id);
-        uint256 buffer = auction ? 0 : params.targetBuffer(ilkOf(id));
-        return _liquidationNeed(collateral, debt, price, mat, chop, buffer, r.dust);
+        (, ParametersBase.LiqRisk memory lr, bool auction, uint256 collateral, uint256 debt) = _liqView(id);
+        return _liquidationNeed(collateral, debt, price, lr.mat, lr.chop, auction ? 0 : lr.buffer, lr.dust);
     }
 
-    /// @notice Liquidation health, at the position's bound risk version, after the pending harvest (which the
-    /// liquidation runs first; every borrower touch runs it before its own health check too).
+    /// @notice Liquidation health, at the position's bound risk record (mat, the skew of its price, the yieldFee
+    /// of its pending harvest), after that harvest (which the liquidation runs first; every borrower touch runs it before its
+    /// own health check too).
     function healthy(uint256 id) external view returns (bool ok, bool priced) {
-        (Pricer.Quote memory q,,, uint256 mat,, uint256 collateral, uint256 debt) = _liqView(id);
-        return (_healthy(collateral, debt, q.low, mat), q.priced);
+        (Pricer.Quote memory q, ParametersBase.LiqRisk memory lr,, uint256 collateral, uint256 debt) = _liqView(id);
+        return (_healthy(collateral, debt, q.low, lr.mat), q.priced);
     }
 
-    /// @dev What liquidation reads for `id`: the quote, risk, bound mat/chop, and the position after its pending harvest.
+    /// @dev What liquidation reads for `id`: the bound record, the quote at its skew, and the position after its pending
+    /// harvest at its yieldFee.
     function _liqView(uint256 id)
         private
         view
-        returns (
-            Pricer.Quote memory q,
-            ParametersBase.Risk memory r,
-            bool auction,
-            uint256 mat,
-            uint256 chop,
-            uint256 collateral,
-            uint256 debt
-        )
+        returns (Pricer.Quote memory q, ParametersBase.LiqRisk memory lr, bool auction, uint256 collateral, uint256 debt)
     {
         bytes32 ilk = ilkOf(id);
         Position storage p = _positions[id];
         ParametersBase.Config memory c = params.config(ilk);
-        q = pricer.quote(ilk);
-        r = params.storedRisk(ilk);
+        (lr, q) = _liqQuote(ilk, p);
         auction = c.auction;
-        (mat, chop) = _liq(ilk, p, q.mat);
-        (collateral, debt) = _afterHarvest(c, r.yieldFee, q, p);
+        (collateral, debt) = _afterHarvest(c, lr.yieldFee, q, p);
     }
 
 }

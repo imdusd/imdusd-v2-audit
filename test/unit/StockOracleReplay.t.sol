@@ -343,13 +343,15 @@ contract StockOracleReplayTest is Test {
         (uint256 sched, uint256 eff, uint256 next) = run.eventAt(4); // Sun 2026-11-01 20:01 -> 20:10
         assertEq(next, 1009470411670283410);
         (,, uint256 before) = run.eventAt(3);
-        // bring the token to the multiplier before the step (set-up only: the earlier steps are not this test's subject)
-        run.priceAt(sched - 2 days);
+        // bring the token to the multiplier before the step (set-up only: the earlier steps are not this test's subject),
+        // early enough that the release lands and the feed prints after the recorded change before Thursday's session
+        // (goal audit SMF-1: nothing prices on a round older than the last recorded change)
+        run.priceAt(NOV02_OPEN - 7 days);
         run.token().scheduleMultiplier(before, 0);
         o.sync();
         vm.prank(address(0x5AFE));
         o.proposeForce();
-        vm.warp(sched - 2 days + 48 hours);
+        vm.warp(NOV02_OPEN - 7 days + 48 hours);
         o.forceRelease();
         assertGt(run.priceAt(NOV02_OPEN - 4 days + 1 hours), 0, "Thu 10-29 11:30 is priced");
         // the step

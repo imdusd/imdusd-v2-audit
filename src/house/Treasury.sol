@@ -82,6 +82,7 @@ contract Treasury is Governed {
     error EdgeBidOpen();
     error EdgeCoverFailed();
     error BadDebtOutstanding();
+    error NotesShort();
     error AlreadyWired();
 
     event Paid(address indexed asset, address indexed to, uint256 amount);
@@ -214,9 +215,16 @@ contract Treasury is Governed {
         abi.decode(payload, (address, address, uint256));
     }
 
-    /// @dev payload = (asset, to, amount)
+    /// @dev payload = (asset, to, amount). imdUSD (goal audit CBS-1): the payout is a spend like `retireReserve` and `payNote`,
+    /// and anyone picks the block it lands in, so it is refused while bad debt is booked here (`BadDebtOutstanding`: cover
+    /// keeps first call on this balance) and past the fee notes' outstanding face (`NotesShort`; the house has no notes, so 0).
     function _apply(bytes memory payload) internal override {
         (address asset, address to, uint256 amount) = abi.decode(payload, (address, address, uint256));
+        if (asset == address(token)) {
+            if (ledger.totalBadDebt() != 0) revert BadDebtOutstanding();
+            uint256 keep = notes == address(0) ? 0 : INoteBook(notes).outstanding();
+            if (token.balanceOf(address(this)) < amount + keep) revert NotesShort();
+        }
         IERC20(asset).safeTransfer(to, amount);
         emit Paid(asset, to, amount);
     }

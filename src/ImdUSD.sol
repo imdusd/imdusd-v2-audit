@@ -56,7 +56,7 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
     /// @notice The redemption fee base's window (audit wave 3): `feeBase` is at most the lowest supply in the current and the
     /// previous FEE_BASE_WINDOW bucket, so debt counts in a redemption's fee only once it has stood for 1-2 hours.
     uint256 public constant FEE_BASE_WINDOW = 1 hours;
-    /// @dev bucket (32 bits, timestamp / FEE_BASE_WINDOW) | the lowest supply standing at the START of a transaction that
+    /// @dev bucket (32 bits, timestamp / FEE_BASE_WINDOW) | 1 + the lowest supply standing at the START of a transaction that
     /// minted or burned in that bucket (112) | the same for the bucket before it (112). Written only by a transaction's first
     /// mint or burn (the fee-base rule: a dip inside one transaction leaves no trace; a supply added inside the bucket never raises
     /// the record).
@@ -205,24 +205,33 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
     /// Residual (claim, the fee-base rule): a round trip split over TWO transactions (burn in tx1, re-mint in tx2, bundleable in one
     /// block) is a fall that stood at tx2's start, so it lowers this figure (brakes sooner, raises redemption fees) for the
     /// rest of that bucket and the next (1-2 h). It costs the griefer one upfront fee (a repay is free) or the stable module's
-    /// exit and mint fees, and the capital; through the two FEE-FREE routes (wave-7 panel 1 judge L3, L4) it costs gas only:
-    /// the Migrator (`toV1` then `toV2`, up to `Migrator.outstanding`) and the bridge (`send` then a claim or an inbound
-    /// delivery, up to a path's limits, while the path's `feeBps` is 0). Safety over liveness: no rule built only from supply history tells "one holder
+    /// exit and mint fees, and the capital; through the three FEE-FREE routes (wave-7 panel 1 judge L3, L4; goal audit BFB-1)
+    /// it costs gas only: the Migrator (`toV1` then `toV2`, up to `Migrator.outstanding`), the bridge (`send` then a claim or
+    /// an inbound delivery, up to a path's limits, while the path's `feeBps` is 0) and the Morpho lender's allocator
+    /// (`MorphoLender.withdraw` burns, `supply` mints: up to the lender's principal and each market's idle liquidity, at most
+    /// its hub row cap; the allocator is our keeper key, which never cycles it: the operator runbook, not public). Each lowers this figure (brakes
+    /// sooner, redemption fees higher) for 1-2 h and never raises it. Safety over liveness: no rule built only from supply history tells "one holder
     /// burns and re-mints" from "the market burns and a stranger mints".
     /// Bound, not a guarantee: debt held through the window is indistinguishable from any other debt, so the cost of a
     /// dilution is its upfront fee (7 days at the type's average rate) plus holding it 1-2 h across blocks with its price
-    /// risk. A record of 0 reads as no record: until two buckets after the first mint (no genesis mint: the first 1-2 h of a
-    /// chain's launch) it is `circulating()` and a fresh mint counts at once (a review before wave 7).
+    /// risk.
+    /// LAUNCH (a review before wave 7, kept): the chain's first mint or burn ever (no genesis mint) stores NO record,
+    /// so until two buckets after it (the first 1-2 h of a chain's launch) this is `circulating()` and a fresh mint counts at
+    /// once: the redemption fee is not pinned at its cap while the chain opens.
+    /// A LATER ZERO IS A RECORD (goal audit BFB-2): every other low is stored as supply + 1, so a supply of 0 standing at a
+    /// transaction's start after launch (every unit has left a spoke chain) is kept like any other low: a mint after it
+    /// counts here only once it has stood across a bucket boundary, and until then this reads 0 (the brake allows no unbacked
+    /// supply, a redemption pays the capped fee). It used to read as no record, so the launch window reopened every time.
     function feeBase() external view returns (uint256) {
         uint256 c = circulating();
         uint256 rec = _lows;
         uint256 b = block.timestamp / FEE_BASE_WINDOW;
         uint256 rb = rec >> 224;
-        uint256 m;
+        uint256 m; // 1 + the lowest supply; 0 = no record
         if (rb == b) m = Math.min((rec >> 112) & LOW_MASK, rec & LOW_MASK);
-        else if (rb + 1 == b) m = Math.min((rec >> 112) & LOW_MASK, totalSupply());
-        else m = totalSupply();
-        return m == 0 || m > c ? c : m;
+        else if (rb + 1 == b) m = Math.min((rec >> 112) & LOW_MASK, totalSupply() + 1);
+        else m = totalSupply() + 1;
+        return m == 0 || m - 1 > c ? c : m - 1;
     }
 
     uint256 private constant LOW_MASK = (1 << 112) - 1;
@@ -256,7 +265,9 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
         uint256 rec = _lows;
         uint256 b = block.timestamp / FEE_BASE_WINDOW;
         uint256 rb = rec >> 224;
-        uint256 at = Math.min(pre, LOW_MASK);
+        // supply + 1 (BFB-2); 0 = no record, written only while nothing was ever recorded and the start supply is 0 (the
+        // chain's first mint ever: the launch window, R1c)
+        uint256 at = rec == 0 && pre == 0 ? 0 : Math.min(pre, LOW_MASK - 1) + 1;
         if (rb == b && rec != 0) {
             if (at < ((rec >> 112) & LOW_MASK)) _lows = (rec & ~(LOW_MASK << 112)) | (at << 112);
             return;

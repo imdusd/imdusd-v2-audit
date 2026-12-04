@@ -277,12 +277,14 @@ contract SleeveListingTest is System {
         _addTwoLegType(two, spot);
         (uint256 m,) = params.config(two).median.latestValue();
         vm.mockCallRevert(address(spot), abi.encodeWithSelector(IFeed.latestValue.selector), "spot down");
+        // goal audit GIA-1: the unit guard reads no price, so a leg down (or a spike) never refuses the Safe's cap; with no cap
+        // standing any non-zero figure lands, and a later lower is held to 1/100 of the one standing
+        vm.prank(governor);
+        params.lowerCap(two, m / 100 - 1);
+        assertEq(params.cap(two), m / 100 - 1);
         vm.prank(governor);
         vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.lowerCap(two, m / 100 - 1);
-        vm.prank(governor);
-        params.lowerCap(two, m / 100);
-        assertEq(params.cap(two), m / 100);
+        params.lowerCap(two, (m / 100 - 1) / 100 - 1);
     }
 
     function _addTwoLegType(bytes32 ilk, MockFeed spot) private {

@@ -63,11 +63,11 @@ contract PanelPositionsTest is System {
     }
 
     function _borrowSig(uint256 id, uint256 amount, address to, uint256 nonce, uint256 dl) internal view returns (bytes memory) {
-        return _sign(keccak256(abi.encode(nft.BORROW_TYPEHASH(), alice, id, amount, to, type(uint256).max, nonce, dl)));
+        return _sign(keccak256(abi.encode(nft.BORROW_TYPEHASH(), alice, id, amount, to, type(uint256).max, nonce, dl, nft.epochOf(id))));
     }
 
     function _permitSig(uint256 id, address op, uint8 mask, uint256 nonce, uint256 dl) internal view returns (bytes memory) {
-        return _sign(keccak256(abi.encode(nft.PERMIT_TYPEHASH(), alice, id, op, mask, nonce, dl)));
+        return _sign(keccak256(abi.encode(nft.PERMIT_TYPEHASH(), alice, id, op, mask, nonce, dl, nft.epochOf(id))));
     }
 
     // ------------------------------------------------------------ bumpNonce cancels the queue

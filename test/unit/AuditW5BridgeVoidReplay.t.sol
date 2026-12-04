@@ -52,9 +52,11 @@ contract AuditW5BridgeVoidReplayTest is W5Bridge {
         assertEq(rhTok.balanceOf(alice), 100e18);
     }
 
-    /// Since a review before wave 5b: after the drop, the honest peer's NEXT message lands at the forged nonce (the honest DVNs overwrite the
-    /// stored hash): it runs with no second RELEASE (as a claim: the nonce was held), and the forged replay still never does.
-    function test_nextHonestMessageAtTheDroppedNonceRuns() public {
+    /// Round 4, as changed by goal audit hold-drop F1: after the drop the nonce is CLOSED, so the honest peer's NEXT message
+    /// that lands at the forged nonce (the honest DVNs overwrite the stored hash) waits for a RELEASE naming it, then runs as
+    /// a claim (the nonce was held); the forged replay never does. (It used to run with no second RELEASE: the DROP refused
+    /// only the held hash, which is what let a junk-bound hold + DROP run the replay.)
+    function test_nextHonestMessageAtTheDroppedNonceNeedsARelease() public {
         (Origin memory h, bytes32 guid, bytes memory m, Origin memory f) = _twins();
         this.run(h, guid, m); // the twin runs at once
         vm.prank(safe);
@@ -62,7 +64,9 @@ contract AuditW5BridgeVoidReplayTest is W5Bridge {
         _governRh(abi.encode(uint8(12), HOME, f.sender, f.nonce, bytes32(0)));
         uint256 j = _send(alice, 200e18); // the honest next send takes nonce f.nonce, verified over the replay
         assertEq(homeEp.originOf(j).nonce, f.nonce);
-        assertTrue(homeEp.deliver(j), "the next honest message at the dropped nonce waits for a second RELEASE");
+        assertFalse(homeEp.deliver(j), "closed: waits for a RELEASE naming it");
+        _governRh(abi.encode(uint8(12), HOME, f.sender, f.nonce, homeEp.payloadHashOf(j)));
+        assertTrue(homeEp.deliver(j), "released by name");
         assertEq(rh.queued(), 200e18, "as a claim (the nonce was held)");
         assertFalse(rhEp.verify(f, address(rh), keccak256(abi.encodePacked(guid, m))), "an executed nonce cannot be verified again");
         assertEq(rhTok.balanceOf(alice), 100e18);

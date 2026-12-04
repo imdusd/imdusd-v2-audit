@@ -559,11 +559,12 @@ contract SeatsTest is SeatSystem {
         reward.mint(address(acct), 30e18);
         acct.sync(address(reward));
         assertEq(seatJoin.owed(1, address(reward), alice), 30e18, "the earner's, not the next depositor's");
-        // bob pledges the seat he bought; what lands now is his.
+        // bob pledges the seat he bought; what lands after the sale's claim window (goal audit HS-3) is his.
         vm.prank(bob);
         nft.setApprovalForAll(address(seatJoin), true);
         vm.prank(bob);
         assertEq(seatJoin.deposit(1), address(acct));
+        _skip(seatJoin.SALE_CLAIM_WINDOW());
         reward.mint(address(acct), 10e18);
         acct.sync(address(reward));
         assertEq(seatJoin.owed(1, address(reward), bob), 10e18);
@@ -714,6 +715,7 @@ contract SeatsTest is SeatSystem {
         _skip(31 days);
         _refresh();
         median.set(2e18);
+        seatFeed.poke(); // goal audit HS-2: a rise is read once recorded
         assertEq(seatFeed.trend(), 1e18);
         (uint256 v,) = seatFeed.latestValue();
         assertEq(v, 4_000e18);
@@ -776,7 +778,7 @@ contract SeatsTest is SeatSystem {
 
     function test_fallCap_constant() public view {
         assertEq(seatFeed.MAX_FALL_PER_UPDATE_BPS(), 2000);
-        (uint128 base, uint128 raw, uint64 at,,) = seatFeed.cap();
+        (uint128 base, uint128 raw, uint64 at,,,) = seatFeed.cap();
         assertEq(base, 2e18, "anchored at deployment");
         assertEq(raw, 2e18);
         assertEq(at, uint64(block.timestamp));
@@ -817,7 +819,7 @@ contract SeatsTest is SeatSystem {
         seatFeed.poke();
         seatFeed.poke();
         assertEq(seatFeed.acceptedMedian(), 1.6e18);
-        (uint128 base, uint128 raw,,,) = seatFeed.cap();
+        (uint128 base, uint128 raw,,,,) = seatFeed.cap();
         assertEq(base, 2e18);
         assertEq(raw, 0.5e18, "the replacement is what the next update steps from");
         _attest(0.5e18);
@@ -840,12 +842,16 @@ contract SeatsTest is SeatSystem {
         assertEq(seatFeed.acceptedMedian(), 1.28e18, "one step from the recorded 1.6");
     }
 
-    function test_fallCap_risesPassImmediately() public {
+    /// Goal audit HS-2: a rise passes uncapped once a poke records it (an unrecorded rise waits: one replaced unread by a
+    /// fall would leave the cap blind to the value live before the fall).
+    function test_fallCap_risesPassOnceRecorded() public {
         _attest(1.2e18);
         assertEq(seatFeed.acceptedMedian(), 1.6e18);
         _attest(3e18);
         assertEq(seatFeed.acceptedMedian(), 3e18, "uncapped rise");
-        median.set(4e18); // even an equal-time replacement rises at once
+        median.set(4e18); // an equal-time replacement rises once recorded
+        assertEq(seatFeed.acceptedMedian(), 3e18, "unrecorded: waits");
+        seatFeed.poke();
         assertEq(seatFeed.acceptedMedian(), 4e18);
     }
 
@@ -885,7 +891,8 @@ contract SeatsTest is SeatSystem {
 
     /// For any attestation series: the accepted value never falls more than 20% per new attestation, equals
     /// the raw value whenever the raw value is within 20% of the previous accepted value, and the view
-    /// before a poke equals the recorded value after it (extra pokes and same-time re-reads change nothing).
+    /// before a poke equals the recorded value after it for a fall and stays at the previous value for a rise (goal audit
+    /// HS-2: a rise is read once recorded; extra pokes and same-time re-reads change nothing).
     function testFuzz_fallCap(uint256[10] memory raws, uint256 extraPokes) public {
         uint256 prev = seatFeed.acceptedMedian();
         for (uint256 i; i < raws.length; ++i) {
@@ -896,7 +903,8 @@ contract SeatsTest is SeatSystem {
             seatFeed.poke();
             if ((extraPokes >> i) & 1 == 1) seatFeed.poke();
             uint256 acc = seatFeed.acceptedMedian();
-            assertEq(acc, viewed, "view == recorded");
+            if (raw <= prev) assertEq(acc, viewed, "view == recorded (a fall)");
+            else assertEq(viewed, prev, "an unrecorded rise waits");
             uint256 lowest = prev * 8000 / 10_000;
             assertGe(acc, lowest, "at most 20% per update");
             if (raw >= lowest) assertEq(acc, raw, "raw within the cap passes through");
@@ -1154,6 +1162,13 @@ contract SeatsTest is SeatSystem {
         assertEq(ledger.debtOf(_pid(SEAT, alice)), 0);
         _assertSupply();
         _assertUnits();
+
+        // Goal audit HS-3: for SALE_CLAIM_WINDOW after the forced sale an arrival is still alice's.
+        reward.mint(address(acct), 7e18);
+        acct.sync(address(reward));
+        assertEq(seatJoin.owed(1, address(reward), alice), 7e18, "an arrival inside the window is the borrower's");
+        _skip(seatJoin.SALE_CLAIM_WINDOW());
+        _refresh();
 
         // Its rewards now flow to the Treasury, with no fee.
         reward.mint(address(acct), 20e18);

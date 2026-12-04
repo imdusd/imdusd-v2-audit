@@ -8,6 +8,7 @@ import {Parameters} from "../../src/Parameters.sol";
 import {LzChains, LzPaths} from "../LzPaths.sol";
 import {EthEntry, RobinhoodEntry, BaseChainEntry} from "./LaunchBase.sol";
 import {SafeBatch} from "./SafeBatch.s.sol";
+import {BridgePathCheck} from "./BridgePathCheck.sol";
 
 /// @notice The Safe's bridge acts on ONE chain, as Safe Transaction Builder files, each SIMULATED FROM THAT CHAIN'S SAFE first and
 /// applied in the simulation after its timelock (nothing is broadcast). SET_BRIDGE is once per chain; the path and open files
@@ -115,14 +116,9 @@ abstract contract BridgeBatch is SafeBatch {
         );
     }
 
+    /// @dev Goal audit lzpaths F2: every value the BATCH writes, compared to LzPaths (BridgePathCheck).
     function _checkPath(ImdBridge b, LzChains.Chain memory r, bytes32 peer32) internal view {
-        require(b.peers(r.eid) == peer32, "simulated: peer");
-        require(b.sendLibrary(r.eid) != address(0) && b.receiveLibrary(r.eid) != address(0), "simulated: libraries pinned");
-        require(b.configured(b.sendLibrary(r.eid), r.eid) && b.configured(b.receiveLibrary(r.eid), r.eid), "simulated: ULN configs set");
-        require(keccak256(b.enforcedOptions(r.eid)) == keccak256(LzPaths.enforcedOptions(r.chainId)), "simulated: enforced options");
-        require(b.availableOut(r.eid) != 0 && b.availableIn(r.eid) != 0, "simulated: limits");
-        require(b.paused(r.eid), "simulated: path paused until SET_BRIDGE, the void sweep and file B3");
-        require(_delayIs(b, r), "simulated: delay settings (instant cap, claim delay, queue breaker)");
+        BridgePathCheck.check(b, _local(), r.chainId, peer32);
     }
 
     /// @dev What the signers read about the path, built from the SIMULATED bridge (its full windows after apply) and the one
@@ -141,13 +137,6 @@ abstract contract BridgeBatch is SafeBatch {
                 vm.toString(uint256(LzChains.byId(_local()).confirmations)), " out / ", vm.toString(uint256(r.confirmations)), " in; 3 required DVNs, optional NIL]"
             )
         );
-    }
-
-    function _delayIs(ImdBridge b, LzChains.Chain memory r) internal view returns (bool) {
-        LzPaths.Link memory l = LzPaths.link(_local(), r.chainId);
-        (,, uint64 capSD) = b.instantIn(r.eid);
-        (,,, uint64 breakerSD, uint32 delay,,) = b.breakers(r.eid);
-        return uint256(capSD) * 1e12 == l.instantCap && delay == l.claimDelay && uint256(breakerSD) * 1e12 == l.queueBreaker;
     }
 
     /// @dev The RAW state of every path of this chain that is not in `r` (no decayed figure: time alone must not move it).

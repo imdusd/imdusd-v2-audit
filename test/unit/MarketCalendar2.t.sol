@@ -326,8 +326,9 @@ contract MarketCalendar2Test is Test {
         uint64[] memory t = new uint64[](2);
         t[0] = _entry(cal.daysFromCivil(2027, 11, 8), 4 hours);
         t[1] = _entry(cal.daysFromCivil(2028, 1, 10), 0);
+        uint256 kept_ = cal.keptOffsets(); // goal audit GLP-5: SET_OFFSETS names the kept entries
         vm.prank(governor);
-        cal.propose(abi.encode(uint8(2), t));
+        cal.propose(abi.encode(uint8(2), kept_, t));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         cal.applyPending();
         assertEq(cal.offsets().length, 2);
@@ -355,8 +356,9 @@ contract MarketCalendar2Test is Test {
         uint64[] memory t = new uint64[](2);
         t[0] = _entry(bound(d1, today - 2, today + 20), offs[o1 % 3]);
         t[1] = _entry(bound(d2, today - 2, today + 40), offs[o2 % 3]);
+        uint256 kept_ = cal.keptOffsets(); // goal audit GLP-5: SET_OFFSETS names the kept entries
         vm.prank(governor);
-        try cal.propose(abi.encode(uint8(2), t)) {
+        try cal.propose(abi.encode(uint8(2), kept_, t)) {
             assertTrue((t[0] >> 32) > today && (t[1] >> 32) > (t[0] >> 32), "accepted only ascending future days");
             vm.warp(now_ + 48 hours);
             uint256 applyDay = vm.getBlockTimestamp() / 1 days;
@@ -381,23 +383,25 @@ contract MarketCalendar2Test is Test {
     function test_K7_badOffsetsRefused_andFutureEntriesReplaced() public {
         uint256 today = vm.getBlockTimestamp() / 1 days;
         uint64[] memory t = new uint64[](1);
+        uint256 kept_ = cal.keptOffsets(); // goal audit GLP-5: SET_OFFSETS names the kept entries
         vm.startPrank(governor);
         t[0] = _entry(today + 10, 3 hours);
         vm.expectRevert();
-        cal.propose(abi.encode(uint8(2), t));
+        cal.propose(abi.encode(uint8(2), kept_, t));
         t[0] = _entry(today, 4 hours);
         vm.expectRevert();
-        cal.propose(abi.encode(uint8(2), t));
+        cal.propose(abi.encode(uint8(2), kept_, t));
         t[0] = _entry(today + 10, 5 hours);
-        cal.propose(abi.encode(uint8(2), t));
+        cal.propose(abi.encode(uint8(2), kept_, t));
         vm.stopPrank();
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         cal.applyPending();
         assertEq(cal.offsetOf(today + 10), 5 hours);
         // a second proposal replaces the entry while it is still in the future
         t[0] = _entry(today + 12, 4 hours);
+        kept_ = cal.keptOffsets(); // goal audit GLP-5: SET_OFFSETS names the kept entries
         vm.prank(governor);
-        cal.propose(abi.encode(uint8(2), t));
+        cal.propose(abi.encode(uint8(2), kept_, t));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         cal.applyPending();
         assertEq(cal.offsets().length, 1);
@@ -406,8 +410,9 @@ contract MarketCalendar2Test is Test {
         // once its day has come, an entry stays
         vm.warp((today + 13) * 1 days);
         uint64[] memory none = new uint64[](0);
+        kept_ = cal.keptOffsets(); // goal audit GLP-5: SET_OFFSETS names the kept entries
         vm.prank(governor);
-        cal.propose(abi.encode(uint8(2), none));
+        cal.propose(abi.encode(uint8(2), kept_, none));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         cal.applyPending();
         assertEq(cal.offsets().length, 1, "a past entry is kept");

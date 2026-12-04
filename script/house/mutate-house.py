@@ -10,6 +10,7 @@ import os, sys
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 os.chdir(ROOT)  # the rows' paths and git checkout are relative to the repo root
 L, LB, LS, Q, P = "src/house/Ledger.sol", "src/house/LedgerBase.sol", "src/house/LedgerSettlement.sol", "src/house/Liquidator.sol", "src/house/ParametersBase.sol"
+PR, PC = "src/house/ParametersRules.sol", "src/house/Pricer.sol"
 ROWS = [
     ("B1/B2 interest minted through the hub", LB, "        bookedTreasury += amount - toEdge;\n    }", "        bookedTreasury += amount - toEdge;\n        _hub().mint(treasury, amount - toEdge);\n    }", 'invariant_B2_onlyABorrowMints|test_B2_onlyABorrowMints'),
     ("B2 the upfront fee minted with the borrow", L, "_hub().mint(to, amount); //", "_hub().mint(to, amount + 1); //", 'invariant_B2_onlyABorrowMints|test_B2_onlyABorrowMints'),
@@ -34,6 +35,24 @@ ROWS = [
     ("B10 lift drops the accrued interest", LS, "        _record(s, p, p.debt, oldRate, _debtOf(p), floor);", "        _record(s, p, p.debt, oldRate, p.debt, floor);", 'testFuzz_B10_liftToTheFloor'),
     ("wire: the flag that never sets", L, "        if (liquidator != address(0) || liquidator_ == address(0)) revert AlreadyWired();", "        if (liquidator_ == address(0)) revert AlreadyWired();", 'test_wireOnceGuardedOnTheLiquidator'),
     ("B4 a redeemable type is listed", P, "        if (c.redeemable) revert BadConfig(); // HOUSE (B4): never a redeemable type\n", "", 'test_B4_noRedeemPathAndNoRedeemableType'),
+    # ---- Goal audit fixes (the grace rule): governed changes reaching live positions
+    ("A-skew raise not harsher (GLP-1h)", PR, "|| n.chop > v.chop || n.skew > v.skew || n.yieldFee", "|| n.chop > v.chop || n.yieldFee", 'testFuzz_GLP1h_skewRaiseIsGracedSevenDays|invariant_I1_noGracedLiquidation|invariant_I2_applyNeverFlipsHealth'),
+    ("A-liquidation health at the stored skew (GLP-1h)", LB, "        q = pricer.quoteAt(ilk, lr.skew);", "        q = pricer.quote(ilk);", 'testFuzz_GLP1h_skewRaiseIsGracedSevenDays|invariant_I1_noGracedLiquidation|invariant_I2_applyNeverFlipsHealth'),
+    ("A-harvest at the stored fee (GLP-2h)", LB, "_yieldTake(p.collateral, mark, rateNow, q.low, params.boundRisk(ilk, p.version).yieldFee, debt);", "_yieldTake(p.collateral, mark, rateNow, q.low, params.storedRisk(ilk).yieldFee, debt);", 'testFuzz_GLP2h_yieldFeeRaiseIsGraced'),
+    ("A-SET_TARGET not versioned (GLP-3h)", PR, "            _version(ilk, _liqOf(ilk, _risk[ilk], 0)); // GLP-3", "            // GLP-3", 'test_GLP3h_targetDropInFrontKeepsTheQuotedSize|test_partialLiquidationRestoresTheTarget'),
+    ("A-minPaid ignored (GLP-3h)", Q, "        if (paid < minPaid) revert PaidTooLow(paid, minPaid);\n", "", 'test_cutRaiseInFrontRevertsOnMinPaid|test_guardRefusesAPriceMovedAhead'),
+    ("A-a lowered maxLull cuts a running grace (GLP-6)", Q, "uint256 until = Math.min(graces[id].end, m.at + pricer.nhiLull(ilk));", "uint256 until = Math.min(graces[id].end, m.at + q.lull);", 'test_GLP6_maxLullLowerKeepsTheRunningGrace'),
+    ("A-an NHI fall no longer shortens a grace (GLP-6)", Q, "uint256 until = Math.min(graces[id].end, m.at + pricer.nhiLull(ilk));", "uint256 until = graces[id].end;", 'test_GLP6_nhiFallStillShortensTheGrace'),
+    ("A-edge premium applied without accruing first", PR, "            _accrueAll();\n            edgePremium = premium;", "            edgePremium = premium;", 'test_edgePremiumApplySettlesInterestAtTheOldPremium'),
+    ("D-core composite answers no trait (proven-pool F3)", "src/feeds/ProductFeed.sol", "    function converged() external view returns (bool) {\n        return FeedTraits.converged(HFeed(address(a))) && FeedTraits.converged(HFeed(address(b)));\n    }", "", 'test_P1_coreCompositeHidesAttester'),
+    # ---- Goal audit fixes: house money guards and the edge first loss
+    ("D-house same-rate setRate restarts the cooldown (CLP-1)", LS, "        } else if (!inCooldown) {\n            p.premiumRate = 0;\n        }", "        } else {\n            if (!inCooldown) p.premiumRate = 0;\n            p.lastRateChange = uint40(block.timestamp);\n        }", 'test_CLP1_houseOperatorSameRateKeepsNoPremium'),
+    ("D-house Treasury payout spends the cover (CBS-1)", "src/house/Treasury.sol", "            if (ledger.totalBadDebt() != 0) revert BadDebtOutstanding();\n            uint256 keep", "            uint256 keep", 'testFuzz_CBS1_housePayoutRefusedWhileBadDebtBooked'),
+    ("D-house SET_DEPTH unbounded (GPA-1)", PR, "            if (depth > type(uint128).max) revert OutOfBounds();\n", "", 'test_GPA1_setDepthPastUint128RefusedAtPropose|test_GPA1_depthK0ThenHugeDepthRefused'),
+    ("D-house genesis depth unbounded (GPA-1 / HPL-F2)", "src/house/Parameters.sol", " || depth > type(uint128).max) {", ") {", 'test_GPA1_genesisDepthBounded'),
+    ("D-house lowerCap guard reads the live price (GIA-1)", "src/house/Parameters.sol", "        if (cap_ == 0 || cap_ < cur / 100) revert OutOfBounds();", "        if (cap_ == 0 || cap_ < _liveLow(ilk) / 100) revert OutOfBounds();", 'testFuzz_P1_houseLowerCapLandsInAnyState'),
+    ("D-house no badSince record (HEFL-1)", LS, "        if (s.badDebt == 0 && bad != 0) badSince[ilk] = block.timestamp; // HEFL-1: when a first-loss wait could begin\n", "", 'testFuzz_HEFL1_lapsedRequestNotRevivedBySameTxReport'),
+    ("D-remote leaf orders windows by the raw toBlock (proven-pool F1)", "src/house/feeds/SwarmFeed.sol", "            if (a.toBlock > clockBlock) order = clockBlock;\n", "", 'testFuzz_P3_remoteFutureWindowLocksOut|test_P3_age365'),
     ("B4 addFor moves collateral out", L, "        a.dCollateral = amount.toInt256();\n        a.viaAsset = viaAsset;", "        a.dCollateral = -amount.toInt256();\n        a.viaAsset = viaAsset;", 'testFuzz_B4_noEntryPointMovesHealthyCollateral|test_anyoneMayAddAndRepay'),
 ]
 

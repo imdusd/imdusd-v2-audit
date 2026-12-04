@@ -164,7 +164,10 @@ contract Redeemer is TransientReentrancyGuard {
         ledger.burnFrom(msg.sender, redeemed);
         if (r.redeemCap != 0) redeemedIn[ilk][block.timestamp / BUCKET] += redeemed;
 
-        uint256 next = decayedBaseRate(ilk) + Math.mulDiv(redeemed, 1e18, supplyBefore) / r.redeemDivisor;
+        // goal audit BFB-2, ported to the frozen side (not a strip change): a zero fee base is the capped rise
+        uint256 next = supplyBefore == 0
+            ? FEE_CAP
+            : decayedBaseRate(ilk) + Math.mulDiv(redeemed, 1e18, supplyBefore) / r.redeemDivisor;
         rates[ilk] = Rate(uint192(Math.min(next, FEE_CAP)), uint64(block.timestamp));
         emit Redemption(ilk, msg.sender, redeemed, fee, collateral);
     }

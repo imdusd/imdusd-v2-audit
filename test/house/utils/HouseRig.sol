@@ -129,7 +129,7 @@ abstract contract HouseRig is System {
     /// a report runs on. `price` per unit; the payer is `payer`.
     function _bookBad(uint256 id, uint256 price, address payer) internal returns (uint256 bad) {
         vm.prank(address(liquidator));
-        (,, bad) = ledger.liquidatePosition(id, price, payer, payer, false);
+        (,, bad,) = ledger.liquidatePosition(id, price, payer, payer, false);
     }
 
     /// @dev The hub's state for the house row, by number (B3): 0 none, 1 cap 0, 2 frozen, 3 the Safe's mark on the

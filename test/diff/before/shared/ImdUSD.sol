@@ -203,9 +203,9 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
         uint256 rb = rec >> 224;
         uint256 m;
         if (rb == b) m = Math.min((rec >> 112) & LOW_MASK, rec & LOW_MASK);
-        else if (rb + 1 == b) m = Math.min((rec >> 112) & LOW_MASK, totalSupply());
-        else m = totalSupply();
-        return m == 0 || m > c ? c : m;
+        else if (rb + 1 == b) m = Math.min((rec >> 112) & LOW_MASK, totalSupply() + 1);
+        else m = totalSupply() + 1;
+        return m == 0 || m - 1 > c ? c : m - 1; // goal audit BFB-2, ported to the frozen side (not a strip change)
     }
 
     uint256 private constant LOW_MASK = (1 << 112) - 1;
@@ -238,7 +238,7 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
         uint256 rec = _lows;
         uint256 b = block.timestamp / FEE_BASE_WINDOW;
         uint256 rb = rec >> 224;
-        uint256 at = Math.min(pre, LOW_MASK);
+        uint256 at = rec == 0 && pre == 0 ? 0 : Math.min(pre, LOW_MASK - 1) + 1; // goal audit BFB-2 (ported)
         if (rb == b && rec != 0) {
             if (at < ((rec >> 112) & LOW_MASK)) _lows = (rec & ~(LOW_MASK << 112)) | (at << 112);
             return;

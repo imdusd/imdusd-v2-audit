@@ -207,7 +207,7 @@ contract BridgeTest is TwoChains {
     }
 
     /// @dev A message larger than the receiving side's whole inbound limit can never land until the Safe raises the limit:
-    /// that is why each side's OUTBOUND limit mirrors the other side's INBOUND (RobinhoodConfig.robinhoodPathOnMainnet).
+    /// that is why each side's OUTBOUND limit mirrors the other side's INBOUND (LzPaths.setPath).
     function test_mirroredLimitsRefuseAnUndeliverableSend() public {
         _open();
         deal(address(home.usd), alice, 60_000e18, true);

@@ -437,7 +437,7 @@ contract RobinhoodMainnetLzTest is RobinhoodFork {
         internal
         returns (uint64 nonce, bytes32 guid, bytes memory message)
     {
-        // no caller options: the path's enforced lzReceive gas (RobinhoodConfig.enforcedOptions) is what the executor gets
+        // no caller options: the path's enforced lzReceive gas (LzPaths.enforcedOptions) is what the executor gets
         SendParam memory p = SendParam(dst, _b32(alice), amount, amount, "", "", "");
         MessagingFee memory fee = b.quoteSend(p, false);
         vm.recordLogs();

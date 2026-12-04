@@ -105,6 +105,16 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     /// apply (a spoke minting from its own room and taking it back out as a covered loss in one transaction) backs nothing.
     /// Written at the first of the two to be proposed and lowered BY every reserve outflow (a cover, RELEASE_RESERVE; wave-7
     /// judge L1), so it is the reserve that stood at the propose less what left since, whatever was parked around it.
+    /// KNOWN, LIVENESS ONLY (goal audit hub F1): the mark falls by GROSS outflow and never rises, so an unfrozen spoke's
+    /// `reportLoss` -> `restore` round trip (the reserve burns x, then mints x back) leaves the reserve as it was but the mark x
+    /// lower, for gas; looped in one transaction it zeroes the mark and every matured RELEASE_RESERVE / SET_EXOTIC_CAP then
+    /// reverts BadConfig, again after each re-propose. No imdUSD moves or is mis-minted. Netting a restore against this window's
+    /// own covers would need a per-row record; the cure is the Safe's instant `freeze(row)` (a frozen row's restore mints
+    /// nothing back, so each further report burns real reserve, bounded by its outstanding), then re-propose. Our spokes do
+    /// not loop it (StableModule.reportLoss is the Safe's; poke and the lender report only real shortfalls).
+    /// CEILING BOUND (goal audit hub F2, wording): a spoke's own mint parked here before a SET_EXOTIC_CAP is proposed counts in
+    /// the reserve at the propose, so it lifts the exotic CEILING by at most room x `reserveMultiple` (the reserve legs count it
+    /// once, bounded by the spoke's room; the cap multiplies it).
     uint256 public reserveLow;
 
     error NotSpoke();

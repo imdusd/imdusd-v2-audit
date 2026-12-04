@@ -72,11 +72,13 @@ contract LedgerSettlement is LedgerBase {
     /// `reserve` (an auction join that sold the position for a reserve asset the Treasury now holds, e.g. USDG): the
     /// debt is not burned; the imdUSD stays in circulation backed by that asset, as `reserveBacked` (the yield burn path
     /// retires it later), exactly as harvested yield repays debt.
+    /// Returns `paid` too: the collateral the payer leg receives (seized less the Treasury's cut and the marker's chip), the
+    /// figure the Liquidator holds to the caller's `minPaid` (goal audit GLP-3).
     function liquidatePosition(uint256 id, uint256 price, address payer, address marker, bool reserve)
         external
         onlyLedger
         nonReentrant // the Ledger's own lock slot (delegatecall)
-        returns (uint256 repaid, uint256 seized, uint256 bad)
+        returns (uint256 repaid, uint256 seized, uint256 bad, uint256 paid)
     {
         _notInReport();
         if (msg.sender != liquidator) revert Unauthorized();
@@ -86,14 +88,14 @@ contract LedgerSettlement is LedgerBase {
         Position storage p = _positions[id];
         IlkState storage s = ilkState[ilk];
         _accrue(ilk, s);
-        Pricer.Quote memory q = pricer.quote(ilk);
+        // Goal audit GLP-1/2/3: the position's bound record sets everything below (the quote's skew, the
+        // harvest's fee, the penalty, the target, the buffer and the dust), not the type's newest numbers.
+        (ParametersBase.LiqRisk memory lr, Pricer.Quote memory q) = _liqQuote(ilk, p);
         // The pending harvest lands first (audit wave 1, panel 1): the Liquidator judged health on the harvested state
         // (Ledger.healthy), so the position is settled in the state it was judged in.
-        uint256 debt = _harvest(ilk, id, c, r, q, s, p, _debtOf(p));
+        uint256 debt = _harvest(ilk, id, c, q, s, p, _debtOf(p));
         if (debt == 0) revert NoDebt();
-        // the position's bound version sets the penalty and the target (mat), not the type's newest.
-        (uint256 vMat, uint256 vChop) = _liq(ilk, p, q.mat);
-        r.chop = uint64(vChop);
+        r.chop = lr.chop;
         // SOLVENCY BEFORE PENALTY. The collateral's worth repays the debt FIRST; the penalty (and the
         // Treasury's and marker's cuts of it) comes only from what is left, and bad debt is booked only when the
         // collateral is worth less than the debt. (Maker's convention, penalty first, booked avoidable bad debt in the
@@ -113,9 +115,8 @@ contract LedgerSettlement is LedgerBase {
             // On a type with a target buffer, repay only what restores mat + buffer (the dust rule and the
             // can't-cover case close in full, inside `_liquidationNeed`).
             uint256 need = debt;
-            uint256 buffer = params.targetBuffer(ilk);
-            if (buffer != 0) {
-                need = _liquidationNeed(p.collateral, debt, price, vMat, r.chop, buffer, r.dust);
+            if (lr.buffer != 0) {
+                need = _liquidationNeed(p.collateral, debt, price, lr.mat, r.chop, lr.buffer, lr.dust);
                 if (need == 0) revert NotUnhealthyAtTarget();
             }
             if (need < debt) {
@@ -141,6 +142,7 @@ contract LedgerSettlement is LedgerBase {
         s.collateral -= seized.toUint128();
         uint256 left = debt - repaid - bad; // non-zero only after a partial liquidation
         s.debt -= (debt - left).toUint128();
+        if (s.badDebt == 0 && bad != 0) badSince[ilk] = block.timestamp; // HEFL-1: when a first-loss wait could begin
         s.badDebt += bad.toUint128();
         totalBadDebt += bad;
         if (left != 0) {
@@ -158,7 +160,8 @@ contract LedgerSettlement is LedgerBase {
         Join join = Join(c.join);
         if (toTreasury != 0) join.exit(treasury, toTreasury);
         if (toMarker != 0) _exitMarker(join, marker, toMarker);
-        join.exit(payer, seized - toTreasury - toMarker);
+        paid = seized - toTreasury - toMarker;
+        join.exit(payer, paid);
         emit Liquidated(id, ilk, repaid, seized, bad);
     }
 
@@ -217,6 +220,7 @@ contract LedgerSettlement is LedgerBase {
         s.collateral -= p.collateral;
         p.collateral = 0;
         s.debt -= debt.toUint128();
+        if (s.badDebt == 0) badSince[ilk] = block.timestamp; // HEFL-1 (debt != 0 here)
         s.badDebt += debt.toUint128();
         totalBadDebt += debt;
         _record(s, p, oldDebt, p.rate, 0, 0); // as a liquidation: the rate is forgotten
@@ -245,7 +249,7 @@ contract LedgerSettlement is LedgerBase {
         _accrue(ilk, s);
         uint256 oldDebt = p.debt;
         uint256 oldRate = p.rate;
-        uint256 debt = _harvest(ilk, id, c, r, q, s, p, _debtOf(p));
+        uint256 debt = _harvest(ilk, id, c, q, s, p, _debtOf(p));
         if (debt == 0) revert NoDebt();
         uint256 premium;
         bool inCooldown = block.timestamp < p.lastRateChange + RATE_COOLDOWN;
@@ -270,9 +274,15 @@ contract LedgerSettlement is LedgerBase {
         // A charged change leaves its old rate for top-ups inside the new cooldown; a free one leaves none. A chain of
         // changes inside one cooldown keeps the rate before the FIRST (audit wave 1: two changes on a dust debt set it to
         // any rate the owner chose, and the top-up premium was paid at that).
-        if (newRate != oldRate) p.premiumRate = inCooldown ? (p.premiumRate != 0 ? p.premiumRate : uint64(oldRate)) : 0;
-        else if (!inCooldown) p.premiumRate = 0; // the clock restarts below: a lapsed premium must not come back with it
-        p.lastRateChange = uint40(block.timestamp);
+        // Goal audit CLP-1: only a CHANGE restarts the cooldown. A same-rate call (no premium, so open to an operator holding
+        // SET_RATE alone) used to restart it and keep `premiumRate`, so the operator kept a charged change's top-up premium
+        // alive on every later borrow of the owner's; now it moves neither the clock nor the premium (a lapsed one is cleared).
+        if (newRate != oldRate) {
+            p.premiumRate = inCooldown ? (p.premiumRate != 0 ? p.premiumRate : uint64(oldRate)) : 0;
+            p.lastRateChange = uint40(block.timestamp);
+        } else if (!inCooldown) {
+            p.premiumRate = 0;
+        }
         _record(s, p, oldDebt, oldRate, debt, newRate);
         if (c.redeemable) _relist(ilk, id, true, true, true, prevHint, nextHint);
         emit RateSet(id, ilk, newRate, premium);

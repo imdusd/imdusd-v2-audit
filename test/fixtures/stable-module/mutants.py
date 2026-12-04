@@ -41,7 +41,9 @@ ROWS = [
     # Wave-6 swarm audit, panel 2 judge findings.
     ("J0 a refusal met by an oversized exit reverts (undoing the halt)", S, "        if (amountIn > maxIn) {\n            if (refused) return 0;", "        if (amountIn > maxIn) {", "test_J0_aRefusalMetByAnExitHaltsTheLegForGood|test_J0_maxRedeemExitMakesTheHaltStick"),
     ("J0 a refusal met by a slipped exit reverts", S, "        if (out == 0 || out < minOut) {\n            if (refused) return 0;", "        if (out == 0 || out < minOut) {", "test_J0_slippedExitAfterARefusalKeepsTheHalt"),
-    ("J1 rebalance deposits into a short or halted leg", S, "            if (l.halted || !_sound(l, s, scale) || (l.booked - s.vault) * 1e6 > l.booked) revert Impaired();\n", "", "test_J1_rebalanceNeverFeedsAVaultThatReadsShort|test_J1_rebalanceNeverFeedsTheVaultOfAHaltedLeg"),
+    ("J1 rebalance deposits into a short or halted leg", S, "            if (l.halted || !_sound(l, s, scale) || (l.booked - s.vault) * 1e6 > l.booked) revert Impaired();\n", "", "test_J1_rebalanceNeverFeedsAVaultThatReadsShort|test_J1_rebalanceNeverFeedsTheVaultOfAHaltedLeg|test_J1_closedLegNeverFeedsASoundVault"),
+    # ^ since SDC-1 (goal audit E) the post-deposit read also refuses a short vault and the halted leg's short vault, so of the
+    # three J1 tests only the closed (halted) leg over a SOUND vault still needs this pre-check: it is the binding kill here.
     ("J1 rebalance deposits into a halted leg", S, "            if (l.halted || !_sound(l, s, scale) ||", "            if (!_sound(l, s, scale) ||", "test_J1_rebalanceNeverFeedsTheVaultOfAHaltedLeg|test_J1_closedLegNeverFeedsASoundVault"),
     ("J2 poke's restore ignores the cap", S, "            if (own > c - m) own = c - m;\n", "", "test_J2_pokeRestoreNeverLiftsMintedOverTheCap|test_J2_pokeRestoreStopsAtTheCapRoom"),
     ("J3 the harvest clock moves before the read", S, "        (bool ok, uint256 v) = _view(l.adapter, IYieldAdapter.assets.selector);\n        if (ok && v > b) {\n            l.harvestedAt = uint40(block.timestamp);", "        l.harvestedAt = uint40(block.timestamp);\n        (bool ok, uint256 v) = _view(l.adapter, IYieldAdapter.assets.selector);\n        if (ok && v > b) {", "test_J3_shortGasHarvestNeverResetsTheClock"),
@@ -61,10 +63,13 @@ ROWS = [
     ("W7 D1 SET_YIELD's apply takes the old vault's read as it comes", S, "                    if (all < l.booked) revert Impaired();\n", "",
      "test_D1_setYieldAtADipIsRefused|testFuzz_D1_oldVaultReadAtApply"),
     # Wave-7 swarm audit, panel 2 judge findings (AuditW7JudgeStable.t.sol).
-    ("W7 M1 rebalance deposits into a vault reading under booked", S, " || (l.booked - s.vault) * 1e6 > l.booked) revert Impaired();", ") revert Impaired();",
-     "test_M1_rebalanceNeverDepositsIntoAVaultReadingUnderBooked"),
-    ("W7 M1 rebalance deposits into a vault releasing nothing", S, "if (l.halted || !_sound(l, s, scale) ||", "if (l.halted || !healthy ||",
-     "test_M1_rebalanceNeverDepositsIntoAVaultReleasingNothing"),
+    # RETIRED (a review of the goal-audit fixes), EQUIVALENT BY REDUNDANCY, not rows: "W7 M1 rebalance deposits
+    # into a vault reading under booked" (drop `|| (l.booked - s.vault) * 1e6 > l.booked` from the pre-check) and "W7 M1 rebalance
+    # deposits into a vault releasing nothing" (`!_sound(..)` -> `!healthy`). SDC-1's read AFTER the deposit refuses the same
+    # vaults (booked then includes the old booking, so a short read fails `(b - s.vault) * 1e6 > b`; a vault releasing nothing
+    # fails `dep > s.vaultLiquid + dep / 1e6`), and both M1 tests still pass with either pre-check removed. The property is now
+    # pinned by the SDC-1 rows "no read-back of what the vault was given" and "a vault releasing anything counts as releasing
+    # the deposit" below. The pre-check stays in the source (cheaper refusal, no transfer out first).
     ("W7 M1 no rounding tolerance (liveness)", S, "(l.booked - s.vault) * 1e6 > l.booked", "l.booked > s.vault", "test_M1_roundingAndTheWithdrawBranchStayOpen"),
     ("W7 M2 abandonVault drops whatever is listed", S, "if (a == address(0) || a != adapter) return;", "if (a == address(0)) return;",
      "test_M2_abandonVaultMeantForTheOldVaultNeverDropsTheSuccessor"),
@@ -87,9 +92,29 @@ ROWS = [
      "test_FR_L6_pendingSetYieldRestoresTheCutShare|testFuzz_FR_L6_noPendingChangeRestoresTheCut"),
     ("FR3 the automatic cut is not announced", S, "            emit YieldSet(i, l.adapter, 0, l.idleBps, l.idleFloor, l.maxYieldBps);\n", "",
      "test_FR_L6_automaticCutEmitsYieldSet"),
+    # Goal audit fixes (GoalEStable.t.sol): SDC-1, SEL-1, SRBG-1.
+    ("GoalE SDC-1 no read of the vault after a deposit", S,
+     "            if (!s.readable || (b - s.vault) * 1e6 > b || dep > s.vaultLiquid + dep / 1e6) revert Impaired();\n", "",
+     "test_SDC1_firstDepositIntoVaultThatCannotPayIsRefused|test_SDC1_successorAppliedThenDepositInSameBlockIsRefused"),
+    ("GoalE SDC-1 a vault releasing anything counts as releasing the deposit", S, "|| dep > s.vaultLiquid + dep / 1e6) revert Impaired();",
+     "|| s.vaultLiquid == 0) revert Impaired();", "test_SDC1_vaultReleasingOneWeiTakesNoMore"),
+    ("GoalE SDC-1 no read-back of what the vault was given", S, "if (!s.readable || (b - s.vault) * 1e6 > b || dep >", "if (!s.readable || dep >",
+     "test_SDC1_vaultReadingUnderTheDepositIsRefused"),
+    ("GoalE SDC-1 no rounding tolerance (liveness: a share rate != 1 rounds a unit)", S, "dep > s.vaultLiquid + dep / 1e6", "dep > s.vaultLiquid",
+     "test_M1_roundingAndTheWithdrawBranchStayOpen|test_P1_lossyPullOnAFeeFreeLegNeverShorts|test_D1_roundingGapIsCuredByDust"),
+    # ^ the rounding unit is pinned by these named tests (each rebalances into a vault whose share rate rounds a unit); GoalEStable's
+    # setUp fails under this mutant too, so its tests (e.g. test_SEL1_quoteAsMinOutPays) report as `setUp`, never by name.
+    ("GoalE SEL-1 the exit priced on the post-pull liquid", S,
+     "                if (!pulled) (liquidWad, refused) = (s.idle * scale, true);\n            }\n        }\n",
+     "                if (!pulled) (s.vaultLiquid, refused) = (0, true);\n            }\n        }\n        liquidWad = ((frozen ? 0 : s.idle) + s.vaultLiquid) * scale;\n",
+     "test_SEL1_quoteAsMinOutPays|test_SEL1_quoteEqRedeemSweep"),
+    ("GoalE SRBG-1 a new feed keeps the band open", S, "            if (feed != l.feed) (l.bandClosed, l.goodSince) = (true, 0);\n", "",
+     "test_SRBG1_setBandToANewFeedClosesUntilTheNewFeedHeldTheDelay"),
+    ("GoalE SRBG-1 any SET_BAND closes the band", S, "            if (feed != l.feed) (l.bandClosed", "            if (true) (l.bandClosed",
+     "test_SRBG1_setBandOnTheSameFeedKeepsTheLegOpen"),
 ]
 
-STABLE_MATCH = "{test/unit/StableModule.t.sol,test/unit/AuditD1Stable.t.sol,test/invariant/StableInvariants.t.sol,test/unit/PegHook.t.sol,test/unit/AuditW6Stable.t.sol,test/unit/AuditW6JudgeStable.t.sol,test/unit/FixReviewD2StableGas.t.sol,test/unit/FramingR1StableExit.t.sol,test/unit/AuditW7JudgeStable.t.sol,test/unit/AuditS12StableViews.t.sol,test/unit/FRStableFrozenViews.t.sol}"
+STABLE_MATCH = "{test/unit/StableModule.t.sol,test/unit/AuditD1Stable.t.sol,test/invariant/StableInvariants.t.sol,test/unit/PegHook.t.sol,test/unit/AuditW6Stable.t.sol,test/unit/AuditW6JudgeStable.t.sol,test/unit/FixReviewD2StableGas.t.sol,test/unit/FramingR1StableExit.t.sol,test/unit/AuditW7JudgeStable.t.sol,test/unit/AuditS12StableViews.t.sol,test/unit/FRStableFrozenViews.t.sol,test/unit/GoalEStable.t.sol}"
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import mutlib  # the shared runner: a harness error is an ERROR (exit 1), never a kill; killed = a named test failed
 mutlib.main("stable-module", ROWS, sys.argv[1:], mutlib.solar(STABLE_MATCH, "solar-d1sm-mut"))

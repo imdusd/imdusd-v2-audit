@@ -152,6 +152,12 @@ interface IMintableBurnable {
 /// INCIDENT ACTS NEVER REVERT ON A STRANGER (a review of the wave-5 fixes): `pause`, `tighten`, `tripBreaker`, `voidPayload`, `cancel`
 /// (nothing pending), `cancelClaim` (claim no longer pending) and `hold` (nonce executed, empty or held before) all land
 /// whatever another account did first, so the Safe may batch them in one MultiSend; read the events to see what each did.
+/// NOR DOES A RE-PROPOSAL (goal audit BIA-F1/F2, the class): no proposal check reads state a stranger can change in front of
+/// the Safe's batch [pause or cancel, propose(X)]: ENDPOINT_* is decided by the endpoint at apply (a refusal is a no-op),
+/// UNVOID takes any hash, RESET_BREAKER any trip up to the current one (stale ones refused at apply only), a library already
+/// pinned is a no-op, GraceRunning is checked at apply, and UNCANCEL / UNPAUSE were already no-ops (wave-7 judge L3/L4). What
+/// still needs the path PAUSED at proposal (SET_DELAY shortening, SET_PATH lowering inLimit, RESET_BREAKER, SKIP, NILIFY)
+/// lands in every order when the batch carries `pause(eid)` before the propose (`pause` drops a matured UNPAUSE first).
 /// BULK CANCEL. A compromised DVN set signs any number of forged messages; cancelling them one by one
 /// costs the Safe a transaction per claim. A per-path cutoff (`breakers.cancelledFrom`, set by `tighten`, instant) cancels
 /// in O(1) every pending claim queued at or after it, and every claim queued later (checked at claim time). Nothing is
@@ -233,19 +239,25 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     uint8 internal constant BATCH = 6; // (bytes[] payloads), none of them a BATCH
     uint8 internal constant SET_FEE = 7; // (eid, bps)
     /// @notice Endpoint channel acts for a PAUSED path: drop a verified inbound payload so it can never execute.
-    /// Validated against EndpointV2's state at proposal and at application (audit wave 4): SKIP only the first nonce with no
-    /// payload; BURN only a stored payload at or below lazyInboundNonce (the head nonce of a paused path is NOT burnable:
-    /// `voidPayload` refuses it here for good instead), and a NIL one also on an open path.
+    /// EndpointV2's own rules decide at application (goal audit BIA-F1; they were mirrored at proposal since wave 4 L1, which
+    /// let a stranger's lzReceive or the DVNs' re-verify revert the Safe's [pause, propose]): SKIP takes only the first nonce
+    /// with no payload; BURN only a stored payload at or below lazyInboundNonce (the head nonce of a paused path is NOT
+    /// burnable: `voidPayload` refuses it here for good instead), a NIL one also on an open path. An act the endpoint refuses
+    /// at application is a no-op (NILIFY / BURN still void the named hash here); read the `Voided` event's kind.
     uint8 internal constant ENDPOINT_SKIP = 8; // (srcEid, sender, nonce): skip a nonce that was never verified
     /// Never needed to stop a forgery (`hold`/`voidPayload` do, keeping the endpoint's proof): clean-ups only.
     uint8 internal constant ENDPOINT_NILIFY = 9; // (srcEid, sender, nonce, payloadHash): void a verified payload (re-verifiable)
     uint8 internal constant ENDPOINT_BURN = 10; // (srcEid, sender, nonce, payloadHash): void it for good
-    /// @notice Lift the bridge's void on a payload hash (audit wave 4): an honest payload voided by mistake.
+    /// @notice Lift the bridge's void on a payload hash (wave 4 M1): an honest payload voided by mistake. Accepted for any
+    /// hash (goal audit BIA-F2: a stranger's apply of the matured UNVOID in front made the Safe's re-proposal revert, and its
+    /// [voidPayload, cancel, propose(UNVOID)] with it); on a hash not voided it only marks the payload to queue (never looser).
     uint8 internal constant UNVOID = 11; // (payloadHash)
     /// @notice End a hold before HOLD_TIME, or let through a payload other than the one held: the held
-    /// nonce then runs only with `payloadHash` (and never anything else), as a claim. `payloadHash` 0 DROPS the held payload
-    /// (a review before wave 5b): it never runs at that nonce, and any other payload verified there later does (the response to a forged
-    /// replay of an honest payload: a void by hash would refuse the honest twin too).
+    /// nonce then runs only with `payloadHash` (and never anything else), as a claim. `payloadHash` 0 DROPS what is held
+    /// (round 4; goal audit hold-drop F1): on any nonce held at least once it CLOSES the nonce to every payload until a
+    /// RELEASE names one (the response to a forged replay of an honest payload: a void by hash would refuse the honest twin
+    /// too). It used to refuse only the held hash, so DVNs that stored junk over their replay before the Safe's hold had the
+    /// junk dropped and the replay run. On a nonce never held it refuses nothing (the nonce was executed before the hold).
     uint8 internal constant RELEASE = 12; // (srcEid, sender, nonce, payloadHash)
     /// @notice Restore a claim the governor cancelled: pending again, claimable at queuedAt + the path's
     /// delay (usually long run). No early release exists: a claim waits its delay or this 48h timelock. Applied only to a
@@ -256,6 +268,10 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// Accepted only on a PAUSED path, at proposal and at application (audit wave 5): nothing queues unseen between the
     /// Safe's last cancelClaim and the reset, and what runs after the reopening counts in the fresh window. Procedure:
     /// pause, cancel the forged claims, propose BATCH[RESET_BREAKER, UNPAUSE] (one 48h wait).
+    /// Goal audit BIA-F2: at proposal it needs only trip <= trips (a stranger who applied the matured reset, or whose forged
+    /// stream tripped the path again, cannot revert the Safe's [pause, cancel, propose]); at application a stale trip (the
+    /// path tripped again since) reverts it, and a reset of a path no longer tripped (or tripped since by an earlier item of
+    /// the same BATCH) is a no-op.
     uint8 internal constant RESET_BREAKER = 14; // (srcEid, trip)
     /// @notice Set a path's inbound delay settings (governable per path, no bound on the cap or the
     /// breaker, the delay within [MIN_DELAY, MAX_DELAY]) and its bulk-cancel cutoff (0 = none): any direction, through the
@@ -270,6 +286,9 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// @notice How long a `hold` refuses a message: long enough for the Safe's signers to meet over a weekend
     /// and void a forgery for good; the honest message then runs by itself. Constant: no act can lengthen a hold.
     uint256 internal constant HOLD_TIME = 72 hours;
+    /// @notice Least gas left before an ENDPOINT_* act's call at apply (goal audit BIA-F1): a refusal there is a no-op, so the
+    /// call must never fail for want of gas a stranger withheld.
+    uint256 internal constant ENDPOINT_GAS = 400_000;
     /// @notice The launch values of a path's delay settings, written at its first SET_PATH so no
     /// open path is ever without a delay; SET_DELAY (48h) and `tighten` (instant) change them per path afterwards.
     /// Instant cap: most imdUSD a path mints at once per INSTANT_WINDOW (decaying), so the largest single message that can
@@ -400,14 +419,14 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// @notice A path whose send or receive library is not pinned with this OApp's own checked ULN config (audit wave 4).
     error Unconfigured(uint32 eid);
     error PayloadVoided(bytes32 payloadHash);
-    /// @notice An ENDPOINT_SKIP/NILIFY/BURN that EndpointV2 would refuse in its current state (audit wave 4).
+    /// @notice An ENDPOINT_* act applied with less than ENDPOINT_GAS left (goal audit BIA-F1: an act EndpointV2 refuses is a
+    /// no-op, so the apply must leave the endpoint enough gas to decide; retry with more gas).
     error InfeasibleEndpointAct();
     /// @notice UNPAUSE in one BATCH with a path, library or config change for the same eid (audit wave 4).
     error UnpauseWithChange(uint32 eid);
     /// @notice UNPAUSE while an old receive library can still verify for the path (audit wave 4).
     error GraceRunning(uint32 eid, uint256 untilBlock);
     error DuplicateInBatch(uint8 kind, uint32 eid);
-    error SameLibrary(uint32 eid, address lib);
     /// @notice The message at (srcEid, nonce) is held until `until` (or for good, if the endpoint's payload changed).
     error OnHold(uint32 srcEid, uint64 nonce, uint256 until);
     /// @notice No pending claim there (none, claimed or cancelled), or not yet claimable (`claimableAt` in the future).
@@ -561,7 +580,8 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
         // a held nonce waits out HOLD_TIME, and then runs only with the payload that was held (or released)
         HoldRecord storage hd = holds[origin.srcEid][origin.sender][origin.nonce];
         uint64 until = hd.until;
-        // a review before wave 5b: until == 2 is a DROP (RELEASE with hash 0): only the held payload is refused there, any other runs
+        // round 4: until == 2 is a DROP on a never-held nonce (RELEASE with hash 0, bound to hash 0): it refuses nothing real;
+        // a DROP on a held nonce closes it instead (1, hash 1: goal audit hold-drop F1)
         if (until != 0 && (until == 2 ? hd.payloadHash == payloadHash : block.timestamp < until || hd.payloadHash != payloadHash)) {
             revert OnHold(origin.srcEid, origin.nonce, until);
         }
@@ -690,6 +710,8 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     }
 
     /// @notice Close a path now (governor only; no guardian). Only the timelock's UNPAUSE reopens it.
+    /// It drops the pending proposal if that is, or its BATCH holds, an UNPAUSE of this path: the WHOLE proposal, items for
+    /// other paths included (goal audit GTP-2, by design: one pending slot, and the Safe's close must win). Re-propose the rest.
     function pause(uint32 eid) external onlyGovernor {
         _drop(UNPAUSE, eid);
         paused[eid] = true;
@@ -720,13 +742,14 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// The void is by hash on every path and nonce (audit wave 5): a forged REPLAY of an honest (guid, message) at another
     /// nonce has the honest message's hash, so voiding it refuses the honest one too. For a replay use the nonce-scoped
     /// DROP instead (a review before wave 5b): `hold(srcEid, forgedNonce)`, then RELEASE that nonce with hash 0: the held payload never
-    /// runs at that nonce, the honest twin at its own nonce is untouched (it runs, at once if it fits), and the honest
-    /// peer's next message at that nonce runs (as a claim) with no further act. A SECOND replay verified over a nonce already
-    /// dropped: RELEASE that nonce with hash 0 again (wave-6 swarm J2): a DROP over a DROP closes the nonce to every payload
-    /// until a RELEASE names the honest one; so does a DROP on a nonce already closed or released to a named payload (wave-7
-    /// judge M1: a DROP never reopens a nonce), and so does a DROP over a hold bound to the endpoint's NIL (a review, FR2:
-    /// a held NIL already refuses every real payload; the DROP keeps it so). The proposal is accepted on a nonce never held (wave-6 swarm J1: a stranger
-    /// executing the replay first cannot revert the Safe's batch [hold, pause, propose(DROP)]). TIMING (round 2 P3): the RELEASE must be
+    /// runs at that nonce, the honest twin at its own nonce is untouched (it runs, at once if it fits). A DROP CLOSES a nonce
+    /// held at least once to every payload until a RELEASE names the honest one (goal audit hold-drop F1: whatever the hold
+    /// bound, the replay, junk or hash 1 the DVNs stored over it in front of the hold, or NIL; whether the hold is live or
+    /// ended, dropped, closed or released before: wave-6 swarm J2, wave-7 judge M1, a review, FR2 were the earlier pieces),
+    /// so the honest peer's own message at that nonce, if it sends one, needs RELEASE(nonce, its hash). Re-sending
+    /// [hold, propose(DROP)] for each new replay is therefore safe. The proposal is accepted on a nonce never held (wave-6
+    /// swarm J1: a stranger executing the replay first cannot revert the Safe's batch [hold, pause, propose(DROP)]); there it
+    /// refuses nothing (the nonce was executed). TIMING (round 2 P3): the RELEASE must be
     /// PROPOSED within 24 h of the hold (72 h hold - 48 h timelock) with the slot free; if the hold ends first, the replay
     /// runs as a CLAIM (a review before wave 5b), to be cancelled within D.
     function voidPayload(bytes32 payloadHash) external onlyGovernor {
@@ -743,8 +766,8 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// reverts. The other instant acts need none: `tighten` bumps the path's settings version, so a SET_DELAY proposed
     /// before is refused at apply; `tripBreaker` bumps the trip number, so a RESET_BREAKER proposed before it names a stale
     /// trip and is refused at apply (wave-6 D2); `hold` is once per nonce ever, so no RELEASE naming a payload can be pending
-    /// for a hold placed later (a DROP, hash 0, may be: wave-6 swarm J1 accepts it on a nonce never held, and it then drops
-    /// whatever the Safe holds there by the time it applies: the Safe's own intent for that nonce). The payload was validated at propose, so it decodes; wave-6 D3: `abi.decode` also accepts offsets that are not
+    /// for a hold placed later (a DROP, hash 0, may be: wave-6 swarm J1 accepts it on a nonce never held, and it then closes
+    /// the nonce if the Safe holds it by the time it applies: the Safe's own intent for that nonce). The payload was validated at propose, so it decodes; wave-6 D3: `abi.decode` also accepts offsets that are not
     /// whole words, which this word-by-word reader cannot follow, so a BATCH laid out that way is read as naming the undo
     /// (dropped: the conservative side; the Safe's tooling encodes canonically).
     function _drop(uint256 kind, uint256 key) private {
@@ -966,8 +989,8 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
             (, uint32 eid, address lib) = abi.decode(payload, (uint8, uint32, address));
             if (lib.code.length == 0 || eid == 0 || eid == localEid) revert BadPayload();
             if (!_configuredAfter(lib, eid, batch)) revert Unconfigured(eid); // P6: never onto a library without our config
-            // audit wave 4: EndpointV2 reverts LZ_SameValue on the pinned library, which would fail the whole BATCH after 48h
-            if (lib == (kind == SET_SEND_LIBRARY ? sendLibrary[eid] : receiveLibrary[eid])) revert SameLibrary(eid, lib);
+            // wave 4 L7 / goal audit BIA (the class): the library already pinned is accepted and its apply is a no-op (EndpointV2
+            // reverts LZ_SameValue on it), so a stranger's apply of a matured pin cannot revert the Safe's re-proposal of it
             if (kind == SET_RECEIVE_LIBRARY) {
                 (,,, uint256 grace) = abi.decode(payload, (uint8, uint32, address, uint256));
                 // audit wave 4: the old library keeps verifying for `grace` blocks: bounded, and only one of ours
@@ -979,30 +1002,16 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
             if (eid == 0 || eid == localEid) revert BadPayload();
             if (bps > MAX_FEE_BPS) revert OutOfBounds();
         } else if (kind == ENDPOINT_SKIP) {
-            (, uint32 eid, bytes32 sender, uint64 nonce) = abi.decode(payload, (uint8, uint32, bytes32, uint64));
+            // the full tuple, as at apply: a malformed payload is refused here, not after 48 h with the whole BATCH (a review)
+            (, uint32 eid,,) = abi.decode(payload, (uint8, uint32, bytes32, uint64));
             if (eid == 0 || eid == localEid) revert BadPayload();
             if (!paused[eid]) revert PathOpen(eid);
-            // EndpointV2 skips only the first nonce with no payload (audit wave 4)
-            if (nonce != endpoint.inboundNonce(address(this), eid, sender) + 1) revert InfeasibleEndpointAct();
         } else if (kind == ENDPOINT_NILIFY || kind == ENDPOINT_BURN) {
-            (, uint32 eid, bytes32 sender, uint64 nonce, bytes32 h) =
-                abi.decode(payload, (uint8, uint32, bytes32, uint64, bytes32));
+            (, uint32 eid,,, bytes32 h) = abi.decode(payload, (uint8, uint32, bytes32, uint64, bytes32));
             if (eid == 0 || eid == localEid) revert BadPayload();
-            // EndpointV2's own rules, checked here so an act it would refuse never takes the pending slot (audit wave 4)
-            bytes32 cur = endpoint.inboundPayloadHash(address(this), eid, sender, nonce);
-            bool atOrBelowLazy = nonce <= endpoint.lazyInboundNonce(address(this), eid, sender);
-            if (cur != h) revert InfeasibleEndpointAct();
-            if (kind == ENDPOINT_NILIFY) {
-                if (atOrBelowLazy && cur == bytes32(0)) revert InfeasibleEndpointAct();
-                if (!paused[eid]) revert PathOpen(eid);
-            } else {
-                if (cur == bytes32(0) || !atOrBelowLazy) revert InfeasibleEndpointAct();
-                // burning an already nilified (NIL) nonce removes nothing executable: allowed with the path open
-                if (!paused[eid] && cur != NIL_PAYLOAD_HASH) revert PathOpen(eid);
-            }
+            if (!paused[eid] && (kind == ENDPOINT_NILIFY || h != NIL_PAYLOAD_HASH)) revert PathOpen(eid);
         } else if (kind == UNVOID) {
-            (, bytes32 h) = abi.decode(payload, (uint8, bytes32));
-            if (!voided[h]) revert BadPayload();
+            // any hash (goal audit BIA-F2): see UNVOID
         } else if (kind == RELEASE) {
             (, uint32 eid, bytes32 sender, uint64 nonce, bytes32 h) =
                 abi.decode(payload, (uint8, uint32, bytes32, uint64, bytes32));
@@ -1017,9 +1026,10 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
             if (claims[eid][guid].state == 0) revert BadPayload();
         } else if (kind == RESET_BREAKER) {
             (, uint32 eid, uint256 trip) = abi.decode(payload, (uint8, uint32, uint256));
-            // checked again at application: only the trip it names, and only while that trip stands
+            // checked again at application: never a trip after the proposal; a stale one (tripped since) refused at application
+            // only (goal audit BIA-F2: see RESET_BREAKER); the apply resets only the trip named, if it still stands
             Breaker storage b = breakers[eid];
-            if (!b.tripped || trip != b.trips) revert BadPayload();
+            if (trip > b.trips || (b.tripped && trip != b.trips && msg.sig != this.propose.selector)) revert BadPayload();
             // audit wave 5: only on a PAUSED path, so nothing can queue between the Safe's last look and the reset (a claim
             // queued in the reset's block would be released uncounted); reopen in the same BATCH (UNPAUSE) or after
             if (!paused[eid]) revert PathOpen(eid);
@@ -1041,7 +1051,9 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
             (, uint32 eid) = abi.decode(payload, (uint8, uint32));
             // round 2 P3 / wave-7 judge L4: on an open path the apply is a no-op (it would empty the allowance and reopen nothing);
             // accepted here, so a stranger applying a matured reopening in front cannot revert the Safe's [hold, pause, propose].
-            if (block.number < receiveGraceUntil[eid]) revert GraceRunning(eid, receiveGraceUntil[eid]);
+            // goal audit BIA (the class): checked at apply only, so a stranger's apply of a matured receive-library move in
+            // front cannot revert the Safe's batch that proposes the UNPAUSE (the proposal then waits for the grace to end)
+            if (block.number < receiveGraceUntil[eid] && msg.sig != this.propose.selector) revert GraceRunning(eid, receiveGraceUntil[eid]);
             for (uint256 i; i < batch.length; ++i) {
                 if (_changesPath(batch[i], eid)) revert UnpauseWithChange(eid);
             }
@@ -1157,10 +1169,12 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
             }
         } else if (kind == SET_SEND_LIBRARY) {
             (, uint32 eid, address lib) = abi.decode(payload, (uint8, uint32, address));
+            if (lib == sendLibrary[eid]) return; // already pinned: a no-op (see _check)
             sendLibrary[eid] = lib;
             endpoint.setSendLibrary(address(this), eid, lib);
         } else if (kind == SET_RECEIVE_LIBRARY) {
             (, uint32 eid, address lib, uint256 grace) = abi.decode(payload, (uint8, uint32, address, uint256));
+            if (lib == receiveLibrary[eid]) return; // already pinned: a no-op, grace untouched (see _check)
             (receiveGraceLibrary[eid], receiveGraceUntil[eid]) = grace == 0 ? (address(0), 0) : (receiveLibrary[eid], block.number + grace);
             receiveLibrary[eid] = lib;
             endpoint.setReceiveLibrary(address(this), eid, lib, grace);
@@ -1168,17 +1182,25 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
             (, uint32 eid, uint256 bps) = abi.decode(payload, (uint8, uint32, uint256));
             feeBps[eid] = uint16(bps);
             emit FeeSet(eid, bps);
-        } else if (kind == ENDPOINT_SKIP) {
+        } else if (kind == ENDPOINT_SKIP || kind == ENDPOINT_NILIFY || kind == ENDPOINT_BURN) {
+            // Goal audit BIA-F1 / GTP-1: the endpoint's own rules decide, at apply. An act EndpointV2 refuses now (a stranger
+            // executed the packet, the DVNs verified over the nonce, or an earlier item of the same BATCH already did it) is a
+            // no-op, never a revert: propose reads no endpoint state, so nobody can make the Safe's [pause, propose(ENDPOINT_*)]
+            // revert, and a BATCH that passed propose never fails at apply on one of these. NILIFY / BURN void the named hash
+            // here whatever the endpoint did (the Safe's intent: that payload never runs). The gas floor keeps a stranger from
+            // starving the endpoint call into a silent no-op (the call gets >= 63/64 of it, far above any endpoint act).
             (, uint32 eid, bytes32 sender, uint64 nonce) = abi.decode(payload, (uint8, uint32, bytes32, uint64));
-            endpoint.skip(address(this), eid, sender, nonce);
-            emit Voided(kind, eid, sender, nonce, bytes32(0));
-        } else if (kind == ENDPOINT_NILIFY || kind == ENDPOINT_BURN) {
-            (, uint32 eid, bytes32 sender, uint64 nonce, bytes32 h) =
-                abi.decode(payload, (uint8, uint32, bytes32, uint64, bytes32));
-            if (kind == ENDPOINT_NILIFY) endpoint.nilify(address(this), eid, sender, nonce, h);
-            else endpoint.burn(address(this), eid, sender, nonce, h);
-            voided[h] = true;
-            emit Voided(kind, eid, sender, nonce, h);
+            bytes32 h;
+            bytes memory c = abi.encodeCall(endpoint.skip, (address(this), eid, sender, nonce));
+            if (kind != ENDPOINT_SKIP) {
+                (,,,, h) = abi.decode(payload, (uint8, uint32, bytes32, uint64, bytes32));
+                c = abi.encodeWithSelector(kind == ENDPOINT_NILIFY ? endpoint.nilify.selector : endpoint.burn.selector, address(this), eid, sender, nonce, h);
+                voided[h] = true;
+            }
+            if (gasleft() < ENDPOINT_GAS) revert InfeasibleEndpointAct();
+            (bool ok,) = address(endpoint).call(c);
+            // kind 0 = refused here only (as `voidPayload`): the endpoint refused the act, the hash is voided all the same
+            if (ok || kind != ENDPOINT_SKIP) emit Voided(ok ? kind : 0, eid, sender, nonce, h);
         } else if (kind == UNVOID) {
             (, bytes32 h) = abi.decode(payload, (uint8, bytes32));
             voided[h] = false;
@@ -1187,18 +1209,17 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
         } else if (kind == RELEASE) {
             (, uint32 eid, bytes32 sender, uint64 nonce, bytes32 h) =
                 abi.decode(payload, (uint8, uint32, bytes32, uint64, bytes32));
-            // ended (1, never 0: the nonce stays "held once") and bound to the released payload; h == 0 DROPS the held one
-            // (a review before wave 5b: 2 = only the payload that was held is refused at that nonce, for good; any other runs, as a claim)
-            // Wave-6 swarm J2: a DROP over a DROP (a second replay verified over a nonce already dropped) CLOSES the nonce:
-            // bound to hash 1, which no payload has, so nothing runs there until a RELEASE names the honest payload.
-            // Wave-7 judge M1: a DROP on any ENDED record (until 1: closed, or released to a named payload) closes it too, so a
-            // DROP never loosens a nonce (it was a toggle: a third DROP, or a DROP after RELEASE(h), reopened it to the replay).
-            // A review (FR2, L5 x M1): a DROP over a NIL-bound hold closes the nonce too: the held NIL already refused every
-            // real payload, and (NIL, 2) would refuse NIL only, letting the replay the Safe meant to drop run as a claim.
+            // ended (1, never 0: the nonce stays "held once") and bound to the released payload; h == 0 DROPS: on any record
+            // ever held it CLOSES the nonce (bound to hash 1, which no payload has; nothing runs there until a RELEASE names
+            // one). Goal audit hold-drop F1 (incomplete fix of wave-7 FR2 / L5): DROP used to write (held hash, 2), refusing only
+            // the held hash, so DVNs that stored junk (or hash 1) over their replay in front of the Safe's hold, and the replay
+            // back behind it, had the junk dropped and the replay run at the dropped nonce. Wave-6 J2, wave-7 M1 and FR2 closed
+            // the ended, dropped and NIL-bound cases of the same rule. On a nonce never held (until 0: executed before the hold,
+            // wave-6 J1) the DROP writes (0, 2): it refuses nothing, and no hold can be placed there afterwards.
             HoldRecord storage r = holds[eid][sender][nonce];
             (r.payloadHash, r.until) = h != bytes32(0)
                 ? (h, uint64(1))
-                : r.until != 0 && (r.until < 3 || r.payloadHash == NIL_PAYLOAD_HASH) ? (bytes32(uint256(1)), uint64(1)) : (r.payloadHash, uint64(2));
+                : r.until != 0 ? (bytes32(uint256(1)), uint64(1)) : (bytes32(0), uint64(2));
             emit HoldReleased(eid, sender, nonce, h);
         } else if (kind == UNCANCEL) {
             (, uint32 eid, bytes32 guid) = abi.decode(payload, (uint8, uint32, bytes32));
@@ -1212,7 +1233,9 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
             }
         } else if (kind == RESET_BREAKER) {
             (, uint32 eid, uint256 trip) = abi.decode(payload, (uint8, uint32, uint256));
-            breakers[eid].tripped = false;
+            Breaker storage b = breakers[eid];
+            if (!b.tripped || b.trips != trip) return;
+            b.tripped = false;
             breakerBuckets[eid] = 1 << 255;
             emit BreakerReset(eid, trip);
         } else if (kind == SET_DELAY) {
@@ -1273,10 +1296,14 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// scales what is in flight by new/old: the FRACTION of the window used is kept, so a full window stays full
     /// for one window at the new rate instead of old/new windows (a 50x cut used to shut the path for 50 days). RAISING it on
     /// a path set before (a reopening from 0 too) restarts the window FULL, refilling at the new rate (wave-6 swarm J0, P2 /
-    /// C8): what one breaker window admits across the change is then at most L_old + max(L_old / W_old, L_new / W_new) x
+    /// C8): what one breaker window admits across a RAISE is then at most L_old + max(L_old / W_old, L_new / W_new) x
     /// 4 days, under B whenever both pairs keep L x (1 + 4 days / W) <= B (kept absolute, a raise that lengthened the window
     /// let in-limit traffic trip the path). The same limit with a new window keeps the amount: L + max(rates) x 4 days is
-    /// then one of the two rules. A path's first limit starts empty in flight. CLOSING (limit 0) keeps it unscaled and, at rate 0, it
+    /// then one of the two rules. That bound does NOT hold across a LOWER that raises the rate (a shorter window; goal audit
+    /// bridge-limiter P1-bound-text): 63,636 / 7 d -> 1,030 / 1 h keeps the rule on both sides, yet 63,636 + 1,030 x 96 =
+    /// 162,516 > 100,000. No trip follows only because an inbound lower needs a PAUSED path (wave 4 L6, `_check`) and its
+    /// reopening a separate UNPAUSE (it may not share the BATCH): >= 96 h closed (48 h SET_PATH, then 48 h UNPAUSE), so no
+    /// 4-UTC-day breaker window holds traffic from both sides of a lower. A path's first limit starts empty in flight. CLOSING (limit 0) keeps it unscaled and, at rate 0, it
     /// does not decay, so a reopening starts where the path closed (audit wave 4); with one SET_PATH per eid in a BATCH, a
     /// proposal frees at most what its own raise openly adds.
     function _setLimit(Limit storage l, uint256 limit, uint256 window) private {

@@ -66,7 +66,7 @@ contract PanelP04RegressionTest is System {
     {
         return _sign(
             aliceKey,
-            keccak256(abi.encode(nft.BORROW_TYPEHASH(), alice, id, amount, to, type(uint256).max, nonce, deadline))
+            keccak256(abi.encode(nft.BORROW_TYPEHASH(), alice, id, amount, to, type(uint256).max, nonce, deadline, nft.epochOf(id)))
         );
     }
 
@@ -75,7 +75,7 @@ contract PanelP04RegressionTest is System {
         view
         returns (bytes memory)
     {
-        return _sign(aliceKey, keccak256(abi.encode(nft.PERMIT_TYPEHASH(), alice, id, operator, mask, nonce, deadline)));
+        return _sign(aliceKey, keccak256(abi.encode(nft.PERMIT_TYPEHASH(), alice, id, operator, mask, nonce, deadline, nft.epochOf(id))));
     }
 
     // ------------------------------------------------------------ bumpNonce cancels ONE signature, not all

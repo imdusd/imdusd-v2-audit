@@ -659,14 +659,21 @@ contract AuditW4BridgeEndpointForkTest is Test {
     // ---------------------------------------------------------------- endpoint acts (burn / skip), same pin
 
     /// LOW: BURN / SKIP of the head nonce of a paused path cannot apply on EndpointV2; the bridge must not accept them.
-    function test_fork_P3_infeasibleEndpointActsRefused() public {
+    /// Goal audit BIA-F1 (was "refused at proposal", wave 4 L1): on the REAL EndpointV2 an act it refuses is accepted at
+    /// proposal and a no-op at apply (the proposal applies, the slot frees, nothing at the endpoint moves; BURN still voids the
+    /// named hash here), so a stranger's lzReceive or the DVNs' re-verify can never revert the Safe's [pause, propose].
+    function test_fork_P3_infeasibleEndpointActsAreNoOps() public {
         _launch();
         Pkt memory f = _pkt(1, attacker, 20_000e18); // over the limit: waits at the head
         _verify(f, _dvns(0xC000), 20);
         vm.prank(safe);
         bridge.pause(RH);
-        assertFalse(_tryGovern(abi.encode(uint8(10), RH, peer, uint64(1), f.hash)), "head-nonce burn accepted");
-        assertFalse(_tryGovern(abi.encode(uint8(8), RH, peer, uint64(1))), "skip of a verified nonce accepted");
+        assertTrue(_tryGovern(abi.encode(uint8(10), RH, peer, uint64(1), f.hash)), "head-nonce burn: accepted, applies");
+        assertEq(_stored(1), f.hash, "head-nonce burn moved nothing at the endpoint");
+        assertTrue(bridge.voided(f.hash), "voided here all the same");
+        assertTrue(_tryGovern(abi.encode(uint8(8), RH, peer, uint64(1))), "skip of a verified nonce: accepted, applies");
+        assertEq(EP.lazyInboundNonce(address(bridge), RH, peer), 0, "not skipped");
+        assertEq(bridge.pendingEta(), 0);
     }
 
     /// The durable endpoint clean-up: a nilified nonce (timelocked ENDPOINT_NILIFY) passed by a later one is burned, path open.
@@ -687,7 +694,8 @@ contract AuditW4BridgeEndpointForkTest is Test {
         assertFalse(EP.verifiable(Origin(RH, peer, 1), address(bridge)), "burned nonce verifiable");
     }
 
-    /// LOW: re-pinning the current library: EndpointV2 reverts LZ_SameValue, so the bridge must refuse it at proposal.
+    /// LOW: re-pinning the current library: EndpointV2 reverts LZ_SameValue; since the goal audit (BIA class) the bridge accepts
+    /// it and its apply is a no-op (it never reaches the endpoint).
     function test_fork_samePinAcceptedImpliesApplied() public {
         _launch();
         _tryGovern(abi.encode(uint8(3), RH, SEND_ULN)); // asserts "accepted => applies"

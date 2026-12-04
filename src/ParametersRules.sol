@@ -11,6 +11,10 @@ interface IBatchCheck {
     function checkBatch(bytes[] calldata items) external;
 }
 
+interface ILedgerAccrue {
+    function accrue(bytes32 ilk) external;
+}
+
 contract ParametersRules is ParametersBase {
     address private immutable self;
     uint256 internal constant SLEEVE_MAX_TOKENS = 10; // Backstop.MAX_TOKENS
@@ -115,13 +119,13 @@ contract ParametersRules is ParametersBase {
             revert UnknownKind();
         }
     }
-    /// @dev When a new liquidation-risk version binds. It binds NOW only if, per field (chop and
-    /// mat), it is no harsher than the version in force (the newest whose
-    /// bindAt has passed) AND every pending version after it. Otherwise it binds at max(now + RISK_GRACE, the latest
-    /// pending bindAt), so bindAt never decreases and a softening cannot jump ahead of a pending raise. Each pending version
-    /// the new one is no harsher than is postponed to the same bindAt (old positions then go straight from the version in
-    /// force to the new one, never through the superseded harsher one; a postponement only delays a stricter rule).
-    function _bindAt(bytes32 ilk, Risk memory r) private returns (uint256 at) {
+    /// @dev When a new liquidation-risk version `n` binds. It binds NOW only if, per field (every
+    /// field of LiqRisk, `_harsher`), it is no harsher than the version in force (the newest whose bindAt has passed) AND
+    /// every pending version after it. Otherwise it binds at max(now + RISK_GRACE, the latest pending bindAt), so bindAt never
+    /// decreases and a softening cannot jump ahead of a pending raise. Each pending version the new one is no harsher than is
+    /// postponed to the same bindAt (old positions then go straight from the version in force to the new one, never through
+    /// the superseded harsher one; a postponement only delays a stricter rule).
+    function _bindAt(bytes32 ilk, LiqRisk memory n) private returns (uint256 at) {
         LiqRisk[] storage vs = _versions[ilk];
         uint256 i = vs.length;
         uint256 first = i; // the oldest pending version
@@ -129,7 +133,7 @@ contract ParametersRules is ParametersBase {
         at = block.timestamp;
         while (i > 0) {
             LiqRisk storage v = vs[--i];
-            if (r.chop > v.chop || r.mat > v.mat) harsher = true;
+            if (_harsher(n, v)) harsher = true;
             if (v.bindAt <= block.timestamp) break; // the version in force: compared, then stop
             first = i;
             if (v.bindAt > at) at = v.bindAt;
@@ -138,19 +142,48 @@ contract ParametersRules is ParametersBase {
         if (at < block.timestamp + RISK_GRACE) at = block.timestamp + RISK_GRACE;
         for (i = first; i < vs.length; ++i) {
             LiqRisk storage v = vs[i];
-            if (r.chop <= v.chop && r.mat <= v.mat) {
+            if (!_harsher(n, v)) {
                 v.bindAt = uint64(at);
                 emit RiskVersioned(ilk, i, v.mat, v.chop, at);
             }
         }
     }
 
+    /// @dev Whether `n` is harsher than `v` for an open position in any field a liquidation reads (goal audit GLP-1/2/3): a
+    /// higher mat (a higher bar), chop (a larger penalty), skew (agreeing legs set `low` to the lower one), yieldFee (less
+    /// harvest credit before health is measured) or dust (more full closes), or a buffer that takes more (0 = close in full is
+    /// the most; otherwise the larger buffer).
+    function _harsher(LiqRisk memory n, LiqRisk storage v) private view returns (bool) {
+        uint256 vb = v.buffer;
+        return n.mat > v.mat || n.chop > v.chop || n.skew > v.skew || n.yieldFee > v.yieldFee || n.dust > v.dust
+            || (vb != 0 && (n.buffer == 0 || n.buffer > vb));
+    }
+
+    /// @dev Push a new version of `ilk`'s liquidation risk if `n` differs from the newest in any field (the newest always
+    /// carries the stored Risk and targetBuffer).
+    function _version(bytes32 ilk, LiqRisk memory n) private {
+        LiqRisk storage v = _versions[ilk][_versions[ilk].length - 1];
+        if (
+            n.mat != v.mat || n.chop != v.chop || n.skew != v.skew || n.yieldFee != v.yieldFee || n.buffer != v.buffer
+                || n.dust != v.dust
+        ) {
+            n.bindAt = uint64(_bindAt(ilk, n));
+            _pushVersion(ilk, n);
+        }
+    }
+
+    /// @dev Settle every type's interest at the split in force before a change to the split lands (goal audit: the applier
+    /// must not pick which side of a SET_SAVINGS_SHARE the interest since the last accrual falls on).
+    function _accrueAll() private {
+        uint256 n = ilks.length;
+        for (uint256 i; i < n; ++i) ILedgerAccrue(ledger).accrue(ilks[i]);
+    }
+
     function _apply(bytes memory payload) internal override {
         uint8 kind = abi.decode(payload, (uint8));
         if (kind == SET_RISK) {
             (, bytes32 ilk, Risk memory r) = abi.decode(payload, (uint8, bytes32, Risk));
-            Risk memory o = _risk[ilk];
-            if (r.mat != o.mat || r.chop != o.chop) _pushVersion(ilk, r.mat, r.chop, _bindAt(ilk, r));
+            _version(ilk, _liqOf(ilk, r, 0));
             _risk[ilk] = r;
             emit RiskSet(ilk, r);
         } else if (kind == ADD_ILK) {
@@ -158,6 +191,7 @@ contract ParametersRules is ParametersBase {
             _addIlk(ilk, c, r);
         } else if (kind == SET_SAVINGS_SHARE) {
             (, uint64 share) = abi.decode(payload, (uint8, uint64));
+            _accrueAll();
             savingsShare = share;
             emit SavingsSet(savings, share);
         } else if (kind == SET_BRIDGE) {
@@ -177,6 +211,7 @@ contract ParametersRules is ParametersBase {
         } else if (kind == SET_TARGET) {
             (, bytes32 ilk, uint64 buffer) = abi.decode(payload, (uint8, bytes32, uint64));
             targetBuffer[ilk] = buffer;
+            _version(ilk, _liqOf(ilk, _risk[ilk], 0)); // GLP-3: a liquidation-size change is versioned like mat and chop
             emit TargetSet(ilk, buffer);
         } else if (kind == ADD_SLEEVE_ILK) {
             (, bytes32 ilk) = abi.decode(payload, (uint8, bytes32));

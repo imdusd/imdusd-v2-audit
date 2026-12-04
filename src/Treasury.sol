@@ -43,6 +43,12 @@ interface INoteBook {
 /// contract (fixed once by the wirer). It never mints: a note is repaid from interest already minted here, so
 /// the supply equation is untouched. A short balance reverts the redemption (fail closed) until the Safe funds
 /// it; nothing here is earmarked for notes, so bad-debt cover keeps first call on the balance.
+///
+/// ONE RULE FOR EVERY imdUSD SPEND (goal audit CBS-1): Treasury imdUSD leaves only to cover bad debt (`coverBadDebt`, the
+/// burn), or while no bad debt is booked: `retireReserve`, `payNote` and the Safe's timelocked payout (`_apply`, applied by
+/// ANYONE at a moment of their choosing inside its 14 days) all revert `BadDebtOutstanding` while `ledger.totalBadDebt() != 0`;
+/// `retireReserve` and the payout also leave the fee notes' outstanding face (the payout reverts `NotesShort` past it, the
+/// retire is cut to the rest). `coverBadDebt` is the only spend with neither guard: it is the cover itself.
 contract Treasury is Governed {
     using SafeERC20 for IERC20;
 
@@ -67,6 +73,7 @@ contract Treasury is Governed {
 
     error Unauthorized();
     error BadDebtOutstanding();
+    error NotesShort();
     error AlreadyWired();
 
     event Paid(address indexed asset, address indexed to, uint256 amount);
@@ -184,12 +191,26 @@ contract Treasury is Governed {
     /// (`Ledger.payOwed`), so a Treasury the token's issuer has blocklisted is still paid, where the Safe chose, after the same
     /// 48 h. A Join is never a token this contract holds, so the two readings cannot meet. Anyone may instead push the whole
     /// amount here (`Ledger.payOwed` called by anyone) once the token sends here again.
+    /// imdUSD (goal audit CBS-1): the payout is a spend like `retireReserve` and `payNote`, and anyone picks the block it lands
+    /// in, so it is refused while bad debt is booked (`BadDebtOutstanding`: cover keeps first call on this balance) and past the
+    /// fee notes' outstanding face (`NotesShort`). The Safe re-proposes, or cancels, once the loss is covered.
     function _apply(bytes memory payload) internal override {
         (address asset, address to, uint256 amount) = abi.decode(payload, (address, address, uint256));
         (bool ok, bytes memory owed) =
             address(ledger).staticcall(abi.encodeCall(ILedgerOwed.owedToTreasury, (asset))); // unwired: empty, not owed
-        if (ok && owed.length >= 32 && abi.decode(owed, (uint256)) != 0) ILedgerOwed(address(ledger)).payOwed(asset, to, amount);
-        else IERC20(asset).safeTransfer(to, amount);
+        if (ok && owed.length >= 32 && abi.decode(owed, (uint256)) != 0) {
+            ILedgerOwed(address(ledger)).payOwed(asset, to, amount);
+        } else {
+            if (asset == address(token)) _spendable(amount);
+            IERC20(asset).safeTransfer(to, amount);
+        }
         emit Paid(asset, to, amount);
+    }
+
+    /// @dev `amount` of imdUSD may leave other than as cover: no bad debt booked, and the notes' outstanding face stays.
+    function _spendable(uint256 amount) private view {
+        if (ledger.totalBadDebt() != 0) revert BadDebtOutstanding();
+        uint256 keep = notes == address(0) ? 0 : INoteBook(notes).outstanding();
+        if (token.balanceOf(address(this)) < amount + keep) revert NotesShort();
     }
 }

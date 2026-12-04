@@ -412,10 +412,10 @@ contract AuditW7JudgeBridgeTest is Test {
     }
 
     /// Fuzz (lessons 13/14): whatever came before it at that nonce (stored real / NIL hashes, holds, RELEASEs, earlier DROPs,
-    /// in any order, applied by anyone), a DROP (1) never lets the replay run at a nonce that carries a hold record (the replay
-    /// is never released by name here), and (2) never lets any payload run that the nonce refused without the DROP, except
-    /// over a LIVE hold bound to a real hash: there the round-4 DROP lets the honest peer's next message in, as a claim, by
-    /// design. A NIL-bound hold is not such a hold (FR2).
+    /// in any order, applied by anyone), a DROP (1) never lets ANY payload run at a nonce that carries a hold record (goal
+    /// audit hold-drop F1: it closes the nonce; the round-4 exception for a live hold bound to a real hash, which let the
+    /// honest peer's next message in, is gone, since the DVNs choose what the hold binds), and (2) never lets any payload run
+    /// that the nonce refused without the DROP.
     function testFuzz_FR_dropNeverLoosensANonce(uint256 ops, uint8 nOps, uint8 probeSel) public {
         _govern(_launch(A, PEER_A));
         (bytes32 g0, bytes memory m0) = (keccak256("honest first"), _msg(address(0xCAFE), 10e18));
@@ -449,8 +449,8 @@ contract AuditW7JudgeBridgeTest is Test {
         _pass(4 days);
         ep.verify(address(bridge), A, PEER_A, 7, g, m);
         bool ranWith = _try(A, PEER_A, 7, g, m);
-        if (probeSel % 2 == 0 && ub != 0) assertFalse(ranWith, "a DROP let the replay run at a held nonce");
-        bool liveRealHold = ub >= 3 && hb != bytes32(type(uint256).max);
-        if (!liveRealHold) assertTrue(!ranWith || ranWithout, "a DROP let a payload run that the nonce refused without it");
+        hb;
+        if (ub != 0) assertFalse(ranWith, "a DROP left a held nonce open");
+        assertTrue(!ranWith || ranWithout, "a DROP let a payload run that the nonce refused without it");
     }
 }

@@ -441,7 +441,7 @@ contract StockOracleTest is StockOracleBase {
         if (n == 1) return (0, StockOracle.NoPrevious.selector);
         Rd memory p = r[n - 2];
         if (p.a <= 0 || uint256(p.a) > MAX_ANSWER) return (0, StockOracle.BadAnswer.selector);
-        if (sr && p.t < open) return (0, StockOracle.NotYet.selector);
+        if (sr && p.t < open && x < open + 30 minutes) return (0, StockOracle.NotYet.selector); // SESSION_WAIT (SOS-1)
         uint256 a0 = uint256(l.a);
         uint256 a1 = uint256(p.a);
         uint256 d = a0 > a1 ? a0 - a1 : a1 - a0;

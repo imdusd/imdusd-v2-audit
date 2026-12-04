@@ -89,10 +89,11 @@ abstract contract ParametersBase is GovernedByKind {
     /// @notice Most a governed change may move `savingsShare`, either way (10 points). The genesis start value is exempt:
     /// it is a one-off choice before `seal`, not a change to a live rate savers rely on.
     uint256 public constant MAX_SAVINGS_STEP = 0.1e18;
-    /// @notice `dust` (the minimum non-zero debt) is not versioned, yet it decides whether a liquidation is partial
-    /// or a full close and whether a partial repayment is allowed. So it is bounded in source, whatever the line, and a
-    /// governed raise may at most double it (or lift it to DUST_STEP from below): no single change turns every partial
-    /// liquidation into a full close.
+    /// @notice `dust` (the minimum non-zero debt) decides whether a liquidation is partial or a full close and
+    /// whether a partial repayment is allowed. So it is bounded in source, whatever the line, and a governed raise may at most
+    /// double it (or lift it to DUST_STEP from below). Since the goal audit (GLP-3) the liquidation reads it from the versioned
+    /// record (`LiqRisk.dust`): a raise reaches an open position's liquidation size only after RISK_GRACE; the repayment rule
+    /// (a partial repay may not leave less than dust) reads the stored value at once.
     uint256 public constant MAX_DUST = 5_000e18;
     uint256 public constant DUST_STEP = 100e18;
 
@@ -144,7 +145,8 @@ abstract contract ParametersBase is GovernedByKind {
     /// @notice Liquidation size (Aave v4 target health factor): a fungible type's liquidation repays only what
     /// brings the position back to `mat + targetBuffer[ilk]` (plus the dust rule), not the whole debt. 0 = close in full
     /// (the v1/v2 rule). Set at genesis or through SET_TARGET (48h): it changes how much of a borrower's collateral one
-    /// liquidation takes, in either direction, so neither way is instant.
+    /// liquidation takes, in either direction, so neither way is instant. It is versioned (`LiqRisk.buffer`, goal audit
+    /// GLP-3): a change that takes more (a larger buffer, or 0) reaches open positions only after RISK_GRACE.
     uint8 public constant SET_TARGET = 22;
     uint256 public constant MAX_TARGET_BUFFER = 1e18;
     // Kind 23 (SET_EDGE_PREMIUM) is RETIRED (day 1): the edge sleeve left the core. Never reused.
@@ -208,14 +210,25 @@ abstract contract ParametersBase is GovernedByKind {
     /// @notice Per type borrow price ceiling (SET_CAP). 0 = none.
     mapping(bytes32 ilk => uint256) public cap;
 
-    /// @notice Versioned liquidation risk. A type's `mat` and `chop` are kept per version; a position stays on
-    /// the version it last took on risk under, until a newer version reaches its `bindAt`. A change that only LOWERS mat
-    /// and chop (kinder to borrowers) binds at once; any other change binds RISK_GRACE later, so open positions are never
-    /// made liquidatable by a governance change without a week to repair.
+    /// @notice Versioned liquidation risk (goal audit GLP-1/2/3). EVERY number a liquidation
+    /// reads is kept per version: `mat` and `chop`, the `skew` that decides the liquidation price (`Pricer.quoteAt`), the
+    /// `yieldFee` a harvest charges (health is measured after the pending harvest), and the liquidation size (`buffer` =
+    /// targetBuffer, `dust`). A position stays on the version it last took on risk under, until a newer version reaches its
+    /// `bindAt`. A change that is no harsher in ANY of these fields (kinder or equal to borrowers) binds at once; any other
+    /// change binds RISK_GRACE later, so open positions are never made liquidatable, nor liquidated harder, by a governance
+    /// change, whoever applies it and whenever, without a week to repair. Harsher means: a higher mat, chop, skew, yieldFee
+    /// or dust, or a liquidation size that takes more (a larger non-zero buffer, or a buffer to 0 = close in full).
+    /// What a liquidation reads that is NOT here: `cut` and `chip` (they split the penalty between the Treasury, the marker
+    /// and the payer; the borrower gives up the same collateral either way, and the payer bounds its own receipt through
+    /// `Liquidator.liquidate(id, minPaid, maxRepaid)`), and the borrow-side numbers (`line`, `rateFloor`, `cap`, `pegFloor`).
     struct LiqRisk {
         uint64 mat;
         uint64 chop;
         uint64 bindAt;
+        uint64 skew;
+        uint64 yieldFee;
+        uint64 buffer;
+        uint128 dust;
     }
 
     uint256 public constant RISK_GRACE = 7 days;
@@ -265,15 +278,20 @@ abstract contract ParametersBase is GovernedByKind {
             for (uint256 i; i < items.length; ++i) locks |= uint256(1) << abi.decode(items[i], (uint8));
         }
     }
-    function _pushVersion(bytes32 ilk, uint256 mat, uint256 chop, uint256 bindAt) internal {
-        _versions[ilk].push(LiqRisk(uint64(mat), uint64(chop), uint64(bindAt)));
-        emit RiskVersioned(ilk, _versions[ilk].length - 1, mat, chop, bindAt);
+    function _pushVersion(bytes32 ilk, LiqRisk memory v) internal {
+        _versions[ilk].push(v);
+        emit RiskVersioned(ilk, _versions[ilk].length - 1, v.mat, v.chop, v.bindAt);
+    }
+
+    /// @dev The version record of `r` with the type's target buffer, binding at `bindAt`.
+    function _liqOf(bytes32 ilk, Risk memory r, uint256 bindAt) internal view returns (LiqRisk memory) {
+        return LiqRisk(r.mat, r.chop, uint64(bindAt), r.skew, r.yieldFee, targetBuffer[ilk], r.dust);
     }
 
     function _addIlk(bytes32 ilk, Config memory c, Risk memory r) internal {
         _config[ilk] = c;
         _risk[ilk] = r;
-        _pushVersion(ilk, r.mat, r.chop, 0);
+        _pushVersion(ilk, _liqOf(ilk, r, 0));
         ilks.push(ilk);
         _addedAt[ilk] = uint64(block.timestamp);
         emit IlkAdded(ilk, c);

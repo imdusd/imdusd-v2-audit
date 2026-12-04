@@ -11,6 +11,10 @@ interface IBatchCheck {
     function checkBatch(bytes[] calldata items) external;
 }
 
+interface ILedgerAccrue {
+    function accrue(bytes32 ilk) external;
+}
+
 contract ParametersRules is ParametersBase {
     address private immutable self;
     uint256 internal constant SLEEVE_MAX_TOKENS = 10; // Backstop.MAX_TOKENS
@@ -63,7 +67,9 @@ contract ParametersRules is ParametersBase {
             (, uint64 k) = abi.decode(payload, (uint8, uint64));
             if (depthIlk == bytes32(0) || k > MAX_DEPTH_K) revert OutOfBounds();
         } else if (kind == SET_DEPTH) {
-            abi.decode(payload, (uint8, uint256)); // refused at propose if malformed
+            // goal audit GPA-1: bounded like otherLines, so depthK x depth (depthRule, depthLine) can never overflow at apply
+            (, uint256 depth) = abi.decode(payload, (uint8, uint256));
+            if (depth > type(uint128).max) revert OutOfBounds();
             if (depthIlk == bytes32(0)) revert OutOfBounds();
         } else if (kind == ADD_DEPTH_SAMPLER) {
             (, address sampler) = abi.decode(payload, (uint8, address));
@@ -158,13 +164,12 @@ contract ParametersRules is ParametersBase {
             revert UnknownKind();
         }
     }
-    /// @dev When a new liquidation-risk version binds. It binds NOW only if, per field (chop; and mat
-    /// unless the type is NHI-linked, whose mat is live), it is no harsher than the version in force (the newest whose
-    /// bindAt has passed) AND every pending version after it. Otherwise it binds at max(now + RISK_GRACE, the latest
-    /// pending bindAt), so bindAt never decreases and a softening cannot jump ahead of a pending raise. Each pending version
-    /// the new one is no harsher than is postponed to the same bindAt (old positions then go straight from the version in
-    /// force to the new one, never through the superseded harsher one; a postponement only delays a stricter rule).
-    function _bindAt(bytes32 ilk, Risk memory r) private returns (uint256 at) {
+    /// @dev When a new liquidation-risk version `n` binds. It binds NOW only if, per field (every
+    /// field of LiqRisk, `_harsher`; mat not on an NHI type), it is no harsher than the version in force AND every pending
+    /// version after it. Otherwise it binds at max(now + RISK_GRACE, the latest pending bindAt), so bindAt never decreases and a
+    /// softening cannot jump ahead of a pending raise. Each pending version the new one is no harsher than is postponed to the
+    /// same bindAt.
+    function _bindAt(bytes32 ilk, LiqRisk memory n) private returns (uint256 at) {
         LiqRisk[] storage vs = _versions[ilk];
         bool nhi = address(_config[ilk].nhi) != address(0);
         uint256 i = vs.length;
@@ -173,7 +178,7 @@ contract ParametersRules is ParametersBase {
         at = block.timestamp;
         while (i > 0) {
             LiqRisk storage v = vs[--i];
-            if (r.chop > v.chop || (!nhi && r.mat > v.mat)) harsher = true;
+            if (_harsher(n, v, nhi)) harsher = true;
             if (v.bindAt <= block.timestamp) break; // the version in force: compared, then stop
             first = i;
             if (v.bindAt > at) at = v.bindAt;
@@ -182,18 +187,41 @@ contract ParametersRules is ParametersBase {
         if (at < block.timestamp + RISK_GRACE) at = block.timestamp + RISK_GRACE;
         for (i = first; i < vs.length; ++i) {
             LiqRisk storage v = vs[i];
-            if (r.chop <= v.chop && (nhi || r.mat <= v.mat)) {
+            if (!_harsher(n, v, nhi)) {
                 v.bindAt = uint64(at);
                 emit RiskVersioned(ilk, i, v.mat, v.chop, at);
             }
         }
     }
 
-    /// @dev An edge listing of a type that already carries debt (or bad debt) adds it to the edge SUM bound of
-    /// every edge type. Refused unless the new sum fits the capacity of every live listed edge type and of the new one (whose
-    /// capacity at listing is max(EDGE_MULTIPLE x netVested, genesisLine), less the edge debt in auction). A re-listed type's
-    /// debt counts once. A disabled type's debt counts (the Ledger's `_checkEdge` sums every edge type), its capacity of 0
-    /// bounds nothing (it only stops that type's own borrowing).
+    /// @dev Whether `n` is harsher than `v` for an open position in any field a liquidation reads (goal audit GLP-1/2/3): a
+    /// higher mat (not on an NHI type), chop, skew, yieldFee or dust, or a buffer that takes more (0 = close in full is the
+    /// most; otherwise the larger buffer).
+    function _harsher(LiqRisk memory n, LiqRisk storage v, bool nhi) private view returns (bool) {
+        uint256 vb = v.buffer;
+        return (!nhi && n.mat > v.mat) || n.chop > v.chop || n.skew > v.skew || n.yieldFee > v.yieldFee || n.dust > v.dust
+            || (vb != 0 && (n.buffer == 0 || n.buffer > vb));
+    }
+
+    /// @dev Push a new version of `ilk`'s liquidation risk if `n` differs from the newest in any field.
+    function _version(bytes32 ilk, LiqRisk memory n) private {
+        LiqRisk storage v = _versions[ilk][_versions[ilk].length - 1];
+        if (
+            n.mat != v.mat || n.chop != v.chop || n.skew != v.skew || n.yieldFee != v.yieldFee || n.buffer != v.buffer
+                || n.dust != v.dust
+        ) {
+            n.bindAt = uint64(_bindAt(ilk, n));
+            _pushVersion(ilk, n);
+        }
+    }
+
+    /// @dev Settle every type's interest at the split in force before a change to the split (the edge premium; the house has
+    /// no savers' share in use) lands: the applier must not pick which side of it the interest since the last accrual falls on.
+    function _accrueAll() private {
+        uint256 n = ilks.length;
+        for (uint256 i; i < n; ++i) ILedgerAccrue(ledger).accrue(ilks[i]);
+    }
+
     function _checkEdgeListing(address sleeve, bytes32 ilk, uint256 genesisLine) private view {
         uint256 sum = _edgeDebt(ilk);
         if (sum == 0) return;
@@ -288,8 +316,7 @@ contract ParametersRules is ParametersBase {
         if (kind == SET_RISK) {
             (, bytes32 ilk, Risk memory r) = abi.decode(payload, (uint8, bytes32, Risk));
             bool raises = ilk == depthIlk && ilk != bytes32(0) && _depthNeed(r) > _depthNeed(_risk[ilk]);
-            Risk memory o = _risk[ilk];
-            if (r.mat != o.mat || r.chop != o.chop) _pushVersion(ilk, r.mat, r.chop, _bindAt(ilk, r));
+            _version(ilk, _liqOf(ilk, r, 0));
             _risk[ilk] = r;
             emit RiskSet(ilk, r);
             if (raises) _requireDepth();
@@ -338,9 +365,11 @@ contract ParametersRules is ParametersBase {
         } else if (kind == SET_TARGET) {
             (, bytes32 ilk, uint64 buffer) = abi.decode(payload, (uint8, bytes32, uint64));
             targetBuffer[ilk] = buffer;
+            _version(ilk, _liqOf(ilk, _risk[ilk], 0)); // GLP-3: a liquidation-size change is versioned like mat and chop
             emit TargetSet(ilk, buffer);
         } else if (kind == SET_EDGE_PREMIUM) {
             (, uint64 premium) = abi.decode(payload, (uint8, uint64));
+            _accrueAll();
             edgePremium = premium;
             emit EdgePremiumSet(premium);
         } else if (kind == ADD_SLEEVE_ILK) {
