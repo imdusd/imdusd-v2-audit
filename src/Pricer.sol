@@ -47,7 +47,8 @@ contract Pricer {
         params = params_;
     }
 
-    /// @notice The type's quote at its stored (newest) skew: borrowing, withdrawals, rate changes, redemption, the harvest.
+    /// @notice The type's quote at its stored (newest) skew: borrowing, withdrawals, rate changes, redemption's payout (the
+    /// harvest prices yield at the position's bound skew, `quoteAt`, as liquidation does).
     function quote(bytes32 ilk) external view returns (Quote memory) {
         return quoteAt(ilk, params.storedRisk(ilk).skew);
     }

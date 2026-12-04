@@ -86,6 +86,16 @@ After the "Goal-audit fixes", "Goal audit" and "Wave 7" sections below, the rest
 waves 1-5b; that code now lives on
 as the blue-chip core plus the house, and its launch plan (12-07, a beta) is superseded by this section.
 
+## Goal audit 2 (this snapshot)
+
+A second goal audit is framed on this snapshot: 47 items, each reading its framing sheet **`audit/goal2/<sheet>.md` at
+this commit**. It focuses on the code changed since the goal-audit snapshot (`git diff ff1c192` to this commit) and on
+where mechanisms meet: 13 sheets, one per changed mechanism, each worked by three items through a different lens (math and
+accounting; ordering and permissions, including governance applied by any account; economics and incentives), and 8 cross
+sheets that name two mechanisms and the state they share. A sheet lists the files, the writers and readers of the state it
+covers, the existing tests, the PROPERTIES that must hold, the CLAIMS TO CHECK and the KNOWN issues by README line at this
+commit. A sheet's statement that does not match this code is itself a finding (report it as refuted, with file:line).
+
 ## Goal-audit fixes (this snapshot)
 
 The twelfth commit of this repository. It carries the fixes of the goal audit (job
@@ -96,10 +106,20 @@ disagree liquidated healthy positions in that block). Each code fix has a regres
 (`GoalFixA*`, `GoalD*`, `GoalE*`, `AuditD1BridgeGoal*`, `AuditGoalStocks`, `BridgeUnblockMeter`; stateful campaigns
 `GovGraceInvariants` and `HouseGovGraceInvariants`) and a mutation row killed by a named test. An internal review of the
 fixes followed; its findings are fixed here too (`FR-1` SeatFeed's figure ceiling per attestation time, `FR-3` the first
-swap past the band after `initialize`). What was not changed in code is stated in "Known issues after the goal audit".
+swap past the band after `initialize`). A fact-check of goal audit 2's framing found one more, fixed here too: a harvest
+the owner did not choose (anyone's `harvest`, a redemption's harvest, `addFor` / `repayFor`) priced the yield at the type's
+STORED skew, while liquidation health prices the same pending harvest at the position's BOUND skew, so after a skew raise
+applied by anyone a stranger's harvest could make a healthy position liquidatable inside `RISK_GRACE`. Every harvest now
+prices the yield at the position's bound quote (`GoalFixD1Harvest*`; both `GovGraceInvariants` campaigns gained a
+stranger-touch action and invariants I3/I4). A second fact-check found that this fix could block a repay: the bound
+quote's feed and trait reads depend on the skew (house: a trait read only when the legs agree at it; core: the peg
+aggregator), so a bound skew other than the stored one could make that read revert where the stored quote did not. The
+rule now: a repay, a deposit, `addFor` / `repayFor`, a harvest or a rate change never needs a price, so the harvest reads
+the bound quote through a try and, when it reverts or is unpriced, keeps the mark (no harvest that time), exactly as for an
+unpriced stored quote (`GoalFixD2BoundQuote*`). What was not changed in code is stated in "Known issues after the goal audit".
 
 The 50 sheets in `audit/goal/` are the goal audit's, written for `ff1c192`: their README line numbers and file:line
-references point at that commit, not at this one. They will be regenerated for the next goal.
+references point at that commit, not at this one. Goal audit 2's sheets, written for this commit, are in `audit/goal2/`.
 
 ### What changed since the goal-audit snapshot (`ff1c192`)
 
@@ -107,7 +127,8 @@ references point at that commit, not at this one. They will be regenerated for t
   chop, the skew that sets the liquidation price, the yieldFee a harvest charges, the target buffer, dust) is held per
   version of the type's liquidation record (`ParametersBase.LiqRisk`, read with `Parameters.boundRisk(ilk, version)`). A
   position stays on the version it last took on risk under; a change harsher in any field binds `RISK_GRACE` (7 days) after
-  it is applied, a kinder or equal one at once. A harvest charges each position's bound yieldFee.
+  it is applied, a kinder or equal one at once. A harvest, whoever runs it, charges each position's bound yieldFee and
+  prices the yield at its bound skew's quote, so it lands where liquidation health simulated it.
   `Liquidator.liquidate(id, minPaid, maxRepaid)` and `bite(id, minPaid, maxRepaid)` revert `PaidTooLow` / `RepaidTooHigh`
   (the one-argument forms remain, unguarded; the `minSeized` forms are gone). `SET_SAVINGS_SHARE` (core) and
   `SET_EDGE_PREMIUM` (house) accrue every type first. House: a running grace ends at the end stored at the mark, so a
@@ -397,7 +418,7 @@ network is needed for the offline suites.
 
 ```bash
 forge build                                                    # solc via_ir: a clean build takes a long time
-forge test --no-dynamic-test-linking --no-match-path 'test/*fork/*'      # offline: unit + invariant suites (2,167 tests)
+forge test --no-dynamic-test-linking --no-match-path 'test/*fork/*'      # offline: unit + invariant suites (2,187 tests)
 forge build --use solar && forge test --use solar --no-dynamic-test-linking --no-match-path 'test/*fork/*'   # fast dev loop
 
 # One panel's suites (the BUILD line of each wave-7 objective), e.g. the hub:
@@ -680,7 +701,8 @@ names the goal-audit finding it answers (job `92cb2435`).
   newest version (also one still inside its grace); a repair (deposit, repay) keeps the old one. A mixed change waits as a
   whole (the Safe can split it). Not versioned, by design: `cut` and `chip` (they split the penalty; the borrower gives up
   the same collateral, and the payer bounds its receipt with `minPaid`) and every borrow-side number (`line`, `rateFloor`,
-  `cap`, `pegFloor`): a skew raise reaches BORROWING at once and liquidation after the grace.
+  `cap`, `pegFloor`): a skew raise reaches BORROWING at once and liquidation after the grace (the yield any harvest
+  settles is priced at the bound skew too).
 - **liquidate(id, minPaid, maxRepaid)**: on the caller path the payer receives at least `minPaid` collateral and repays at
   most `maxRepaid` imdUSD, or the call reverts. The standing bid does not read them (the caller pays nothing there, `paid`
   is 0). `liquidate(id)` / `bite(id)` remain and are unguarded. Keepers and the site use the three-argument form, by

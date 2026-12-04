@@ -12,6 +12,7 @@ import {Ledger} from "../../src/Ledger.sol";
 import {LedgerBase} from "../../src/LedgerBase.sol";
 import {Liquidator} from "../../src/Liquidator.sol";
 import {Pricer} from "../../src/Pricer.sol";
+import {Redeemer} from "../../src/Redeemer.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 
 contract GovGraceYRate {
@@ -29,6 +30,9 @@ contract GovGraceYRate {
 /// I1: a position healthy under `rec` (the handler's own arithmetic, mirroring Ledger._afterHarvest and _healthy at the
 ///     quote for `rec.skew`) is never liquidated while no harsher change was applied, or within RISK_GRACE of the first one.
 /// I2: an applyPending never turns a healthy position unhealthy in its own block.
+/// I3: no touch by a stranger (anyone's harvest, addFor, repayFor, a redemption) turns a healthy position
+///     unhealthy: such a touch settles the pending harvest at the position's BOUND quote, exactly as liquidation health
+///     simulates it (YLD is priced by two legs, so a skew change between the stored and the bound record matters).
 contract GovGraceHandler is Test {
     bytes32 internal constant ETH = "ETH";
     bytes32 internal constant YLD = "YLD";
@@ -39,6 +43,8 @@ contract GovGraceHandler is Test {
     MockFeed internal med;
     MockFeed internal spot;
     MockFeed internal yfeed;
+    MockFeed internal yspot;
+    Redeemer internal redeemer;
     GovGraceYRate internal yrate;
     address internal governor;
     address internal stranger = makeAddr("stranger");
@@ -59,6 +65,11 @@ contract GovGraceHandler is Test {
     uint256 public liquidations;
     uint256 public gracedChecks;
     uint256 public borrows;
+    uint256 public touches;
+    uint256 public touchFlips;
+    uint256 public touchHarvests;
+    uint256 public touchMismatches;
+    uint256 public gapTouches;
 
     constructor(
         Parameters p,
@@ -79,6 +90,13 @@ contract GovGraceHandler is Test {
             ids.push(ledger.positionId(us[i], ETH, 0));
             ids.push(ledger.positionId(us[i], YLD, 0));
         }
+    }
+
+    /// Set once by the test's setUp (a later fuzzed call is a no-op).
+    function wire2(MockFeed ys, Redeemer rd) external {
+        if (address(yspot) != address(0)) return;
+        yspot = ys;
+        redeemer = rd;
     }
 
     // ------------------------------------------------------------------ borrower actions
@@ -121,7 +139,10 @@ contract GovGraceHandler is Test {
         uint256 g = m * (gapBps % 4 == 0 ? 0 : bound(gapBps, 0, 2500)) / 10_000; // a quarter of moves agree exactly
         med.set(m);
         spot.set(below ? m - g : m + g);
-        yfeed.set(bound(m / 20, 75e18, 125e18));
+        uint256 y = bound(m / 20, 75e18, 125e18);
+        yfeed.set(y);
+        uint256 gy = Math.mulDiv(y, g, m);
+        yspot.set(below ? y - gy : y + gy); // YLD's legs sit as far apart as ETH's
     }
 
     function yieldUp(uint256 bps) external {
@@ -133,6 +154,7 @@ contract GovGraceHandler is Test {
         med.set(med.value());
         spot.set(spot.value());
         yfeed.set(yfeed.value());
+        yspot.set(yspot.value());
     }
 
     // ------------------------------------------------------------------ governance
@@ -147,6 +169,17 @@ contract GovGraceHandler is Test {
         else if (field == 2) r.chop = uint64(bound(value, 0.02e18, Math.min(0.25e18, r.mat - 1e18)));
         else if (field == 3) r.dust = uint128(bound(value, 50e18, 2 * uint256(r.dust)));
         else r.yieldFee = uint64(bound(value, 0, 0.25e18));
+        bytes memory pl = abi.encode(params.SET_RISK(), ilk, r);
+        vm.prank(governor);
+        try params.propose(pl) {} catch {}
+    }
+
+    /// A skew RAISE on either type (the change whose bound and stored quotes differ for a week: the case I3/I4 look at).
+    function proposeSkewRaise(bool yld, uint256 value) external {
+        bytes32 ilk = yld ? YLD : ETH;
+        ParametersBase.Risk memory r = params.storedRisk(ilk);
+        if (r.skew >= 0.24e18) return;
+        r.skew = uint64(bound(value, uint256(r.skew) + 0.01e18, 0.25e18));
         bytes memory pl = abi.encode(params.SET_RISK(), ilk, r);
         vm.prank(governor);
         try params.propose(pl) {} catch {}
@@ -182,6 +215,61 @@ contract GovGraceHandler is Test {
         } catch {}
     }
 
+    // ------------------------------------------------------------------ a stranger's touches (I3)
+
+    /// A stranger settles positions it does not own: harvest (YLD), repayFor 1 wei, addFor 1 wei, or a redemption of
+    /// 1 imdUSD by the keeper (which harvests the positions it visits). Health of every position is read before and after.
+    function strangerTouch(uint256 who, uint256 kind) external {
+        uint256 i = bound(who, 0, ids.length - 1);
+        uint256 id = ids[i];
+        bytes32 ilk = i % 2 == 0 ? ETH : YLD;
+        bool[] memory was = new bool[](ids.length);
+        for (uint256 j; j < ids.length; ++j) {
+            (bool ok, bool priced) = ledger.healthy(ids[j]);
+            was[j] = ok && priced && ledger.debtOf(ids[j]) != 0;
+        }
+        (uint256 dExp, bool gap) = _boundView(i % 2 == 0 ? ETH : YLD, id);
+        kind = kind % 4;
+        bool done;
+        if (kind == 0) {
+            uint256[] memory one = new uint256[](1);
+            one[0] = id;
+            vm.prank(stranger);
+            try ledger.harvest(YLD, one) {
+                done = true;
+                ++touchHarvests;
+            } catch {}
+        } else if (kind == 1) {
+            vm.prank(keeper);
+            try ledger.repayFor(id, 1) {
+                done = true;
+            } catch {}
+        } else if (kind == 2) {
+            vm.prank(stranger);
+            try ledger.addFor(id, 1, false) {
+                done = true;
+            } catch {}
+        } else {
+            vm.prank(keeper);
+            try redeemer.redeem(ilk, 1e18, 1e18, 6, 0) {
+                done = true;
+            } catch {}
+        }
+        if (!done) return;
+        ++touches;
+        if (gap) ++gapTouches;
+        if (kind < 3) {
+            // I4: the touch's harvest lands exactly on the bound view (repayFor also takes its 1 wei)
+            uint256 want = kind == 1 && dExp != 0 ? dExp - 1 : dExp;
+            uint256 got = ledger.debtOf(id);
+            if (got > want + 2 || want > got + 2) ++touchMismatches;
+        }
+        for (uint256 j; j < ids.length; ++j) {
+            (bool ok,) = ledger.healthy(ids[j]);
+            if (was[j] && !ok) ++touchFlips;
+        }
+    }
+
     // ------------------------------------------------------------------ liquidation
 
     /// A keeper tries every position (the reach of one call is the whole book).
@@ -205,6 +293,23 @@ contract GovGraceHandler is Test {
     }
 
     // ------------------------------------------------------------------ the handler's own arithmetic
+
+    /// The debt the position's pending harvest leaves at its BOUND record (the quote at the bound skew, the bound yieldFee),
+    /// and whether the STORED quote prices that harvest differently right now (a skew gap with yield pending).
+    function _boundView(bytes32 ilk, uint256 id) internal view returns (uint256 debt, bool gap) {
+        LedgerBase.Position memory p = ledger.position(id);
+        debt = ledger.debtOf(id);
+        if (ilk != YLD || debt == 0 || p.collateral == 0) return (debt, false);
+        ParametersBase.LiqRisk memory rec = params.boundRisk(ilk, p.version);
+        Pricer.Quote memory q = pricer.quoteAt(ilk, rec.skew);
+        uint256 rateNow = yrate.rate();
+        uint256 mark = p.yieldMark;
+        if (!q.priced || mark == 0 || rateNow <= mark) return (debt, false);
+        gap = pricer.quote(ilk).low != q.low;
+        uint256 ys = Math.mulDiv(p.collateral, rateNow - mark, rateNow);
+        uint256 net = Math.mulDiv(Math.mulDiv(ys, q.low, 1e18), 1e18 - rec.yieldFee, 1e18);
+        debt -= Math.min(net, debt);
+    }
 
     function _harsher(ParametersBase.LiqRisk memory n, ParametersBase.LiqRisk memory v) internal pure returns (bool) {
         return n.mat > v.mat || n.chop > v.chop || n.skew > v.skew || n.yieldFee > v.yieldFee || n.dust > v.dust
@@ -249,15 +354,17 @@ contract GovGraceInvariants is System {
         MockFeed med = new MockFeed(2000e18);
         MockFeed spot = new MockFeed(2000e18);
         MockFeed yfeed = new MockFeed(100e18);
+        MockFeed yspot = new MockFeed(100e18);
         MockFeed ffeed = new MockFeed(1e18);
         med.setMaxAge(3650 days);
         spot.setMaxAge(3650 days);
         yfeed.setMaxAge(3650 days);
+        yspot.setMaxAge(3650 days);
         ffeed.setMaxAge(3650 days);
         GovGraceYRate yrate = new GovGraceYRate();
         _deploySystem(IERC20(address(new MockERC20("imdUSDv1", 18))));
         _addIlk(ETH, address(weth), med, spot, address(0), address(0), true, _risk(1.4e18, 10_000_000e18));
-        _addIlk(YLD, address(ytok), yfeed, yfeed, address(yrate), address(0), true, _risk(1.4e18, 10_000_000e18));
+        _addIlk(YLD, address(ytok), yfeed, yspot, address(yrate), address(0), true, _risk(1.4e18, 10_000_000e18));
         _addIlk(FND, address(ftok), ffeed, ffeed, address(0), address(0), true, _risk(1.4e18, 100_000_000e18));
         params.setGenesisTarget(ETH, 0.2e18);
         params.seal();
@@ -278,6 +385,12 @@ contract GovGraceInvariants is System {
         ledger.open(FND, 0, Adjust(int256(100_000_000e18), int256(5_000_000e18), 0.05e18, 0, 0, false, type(uint256).max, address(0)));
         vm.stopPrank();
         handler = new GovGraceHandler(params, ledger, liquidator, pricer, med, spot, yfeed, yrate, governor, keeper, us);
+        handler.wire2(yspot, redeemer);
+        // the stranger's addFor needs a few YLD wei
+        address stranger = makeAddr("stranger");
+        ytok.mint(stranger, 1_000_000);
+        vm.prank(stranger);
+        ytok.approve(address(ledger), type(uint256).max);
         targetContract(address(handler));
     }
 
@@ -295,6 +408,20 @@ contract GovGraceInvariants is System {
         assertEq(handler.applyFlips(), 0);
     }
 
+    /// I3: no stranger's touch turned a healthy position unhealthy.
+    /// forge-config: default.invariant.runs = 384
+    /// forge-config: default.invariant.depth = 96
+    function invariant_I3_strangerTouchNeverFlipsHealth() public view {
+        assertEq(handler.touchFlips(), 0);
+    }
+
+    /// I4: every stranger's harvest, addFor and repayFor settled the pending yield exactly where the bound view put it.
+    /// forge-config: default.invariant.runs = 384
+    /// forge-config: default.invariant.depth = 96
+    function invariant_I4_strangerHarvestLandsOnTheBoundView() public view {
+        assertEq(handler.touchMismatches(), 0);
+    }
+
     /// Reach, per run (read with -vv): applies by the stranger, liquidations that landed, liquidation attempts on graced
     /// positions (each one refused, or I1 fails).
     function afterInvariant() public {
@@ -302,5 +429,8 @@ contract GovGraceInvariants is System {
         emit log_named_uint("applies", handler.applies());
         emit log_named_uint("liquidations", handler.liquidations());
         emit log_named_uint("graced attempts", handler.gracedChecks());
+        emit log_named_uint("stranger touches", handler.touches());
+        emit log_named_uint("stranger harvests", handler.touchHarvests());
+        emit log_named_uint("touches inside a skew gap", handler.gapTouches());
     }
 }

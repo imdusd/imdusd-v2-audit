@@ -414,7 +414,8 @@ abstract contract LedgerBase is TransientReentrancyGuard {
     /// @dev Pay `debt` down from yield accrued since `p.yieldMark` (see the contract docstring). Returns
     /// the new debt. Does not write `p.debt`; the caller records it. Skips when unpriced.
     /// The fee is the position's BOUND yieldFee (goal audit GLP-2): a matured raise reaches an open position's yield only once
-    /// its version binds (RISK_GRACE later); every touch before that settles the yield at the old fee.
+    /// its version binds (RISK_GRACE later); every touch before that settles the yield at the old fee. The PRICE is bound the
+    /// same way: the quote at the bound record's skew, never the stored one (`q` only gates `priced`).
     function _harvest(
         bytes32 ilk,
         uint256 id,
@@ -433,8 +434,26 @@ abstract contract LedgerBase is TransientReentrancyGuard {
             return debt;
         }
         if (!q.priced) return debt; // keep the mark: harvest later at a trustworthy price
-        (uint256 taken, uint256 credit) =
-            _yieldTake(p.collateral, mark, rateNow, q.low, params.boundRisk(ilk, p.version).yieldFee, debt);
+        // The price, like the fee, is the position's BOUND one (`_liqQuote`'s quote), whoever touches it: anyone's `harvest`,
+        // a redemption's harvest, an `addFor`/`repayFor`, a relayed signature, the owner's own adjust, a liquidation. So the
+        // harvest always lands exactly where liquidation health simulated it (`_afterHarvest`), and between a governed apply
+        // and the end of RISK_GRACE no touch can move an untouched position across its bound record's line (before this fix a
+        // stranger's harvest priced the yield at the STORED skew's low, which after a skew raise could credit less than the
+        // liquidation view and flip the position inside the grace). The bound quote is read through a try, like `_quote`: its
+        // feed and trait reads depend on the skew (house: `FeedTraits.converged` only when the legs agree at it; core: the
+        // peg aggregator under `agree`), so at a bound skew other than the stored one it can revert or read unpriced where
+        // `q` did not. Then the mark is kept (no harvest this time), exactly as for an unpriced `q`: a repay, a deposit, a
+        // harvest, an `addFor`/`repayFor` or a rate change never needs a price, so this read never blocks one. Liquidation
+        // views read the same bound quote directly and revert in that state, so no view disagrees with a skipped harvest.
+        ParametersBase.LiqRisk memory lr = params.boundRisk(ilk, p.version);
+        uint256 price;
+        try pricer.quoteAt(ilk, lr.skew) returns (Pricer.Quote memory b) {
+            if (!b.priced) return debt;
+            price = b.low;
+        } catch {
+            return debt;
+        }
+        (uint256 taken, uint256 credit) = _yieldTake(p.collateral, mark, rateNow, price, lr.yieldFee, debt);
         p.yieldMark = uint192(rateNow);
         if (credit == 0) return debt;
         p.collateral -= taken.toUint128();
