@@ -43,6 +43,10 @@ contract XLedger is ILedgerCover {
 
     function cover(bytes32, uint256) external {}
 
+    function collectable() external pure returns (uint256) {
+        return type(uint256).max; // wave-7 L5: the in-kind cap, unbounded in this mock
+    }
+
     function ilkState(bytes32) external pure returns (uint128, uint128, uint256, uint64, uint128) {
         return (0, 0, 0, 0, 0);
     }

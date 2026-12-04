@@ -9,7 +9,7 @@ contract AuditW6JudgeHouseRetireTest is LiqBase {
     function test_J4_house_shortRetirePayloadIsRefusedAtPropose() public {
         uint8 k = params.RETIRE_SLEEVE_TOKEN();
         vm.prank(governor);
-        vm.expectRevert();
+        vm.expectRevert(bytes("")); // the short payload fails to decode (no revert data)
         params.propose(abi.encode(k, false, address(weth)));
     }
 
@@ -18,7 +18,7 @@ contract AuditW6JudgeHouseRetireTest is LiqBase {
         items[0] = abi.encode(params.RETIRE_SLEEVE_TOKEN(), false, address(weth));
         uint8 b = params.BATCH();
         vm.prank(governor);
-        vm.expectRevert();
+        vm.expectRevert(bytes("")); // the short item fails to decode (no revert data)
         params.propose(abi.encode(b, items));
     }
 

@@ -35,7 +35,7 @@ contract AuditD1HouseBrakeTest is HouseRig {
         ledger.reportLoss(SIMD);
         assertEq(ledger.totalBadDebt(), 0);
         assertGt(_houseBad(), 0);
-        vm.expectRevert();
+        vm.expectPartialRevert(bytes4(keccak256("Braked(uint256,uint256)"))); // the house brake (B8)
         _open(alice, SIMD, 2_000e18, 1_000e18, 0.05e18);
     }
 }

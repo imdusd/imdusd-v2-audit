@@ -127,7 +127,10 @@ contract StableModuleMainnetForkTest is StableForkBase {
         vm.prank(alice);
         mod.mint(Mainnet.USDS, 60_000e18, 0, alice);
         uint256 inVault = mod.rebalance(Mainnet.USDS);
-        assertEq(inVault, 45_000e18 - 1, "75% in sUSDS (the vault's rounding costs a wei)");
+        // An internal review: the suite forks the latest block, and sUSDS's rounding at its live chi is 1 or 2 wei
+        // (2 at block 26,547,579): never more than the deposit, within 2 wei of it.
+        assertLe(inVault, 45_000e18, "75% in sUSDS, never more");
+        assertApproxEqAbs(inVault, 45_000e18, 2, "75% in sUSDS (the vault's rounding costs a wei or two)");
         assertEq(USDS.balanceOf(address(mod)), 15_000e18, "25% idle");
         assertEq(mod.liquid(Mainnet.USDS), mod.reserve(Mainnet.USDS), "sUSDS exits at once: all of it is liquid");
         _backed();

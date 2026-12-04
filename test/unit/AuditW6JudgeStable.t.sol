@@ -294,8 +294,7 @@ contract AuditW6JudgeStableTest is StableBase {
     function test_J6_deadIndexCannotListTheLiveAdapter() public {
         _mint(alice, USDS, 40_000e18);
         mod.rebalance(USDS);
-        vm.prank(governor);
-        mod.abandonVault(1);
+        _abandon(1);
         vm.prank(governor);
         mod.reportLoss(1, type(uint256).max);
         ERC4626Adapter a2 = new ERC4626Adapter(address(mod), IERC4626(address(vault)));

@@ -96,6 +96,11 @@ contract BLedger is ILedgerCover {
         usd.burn(msg.sender, amount);
     }
 
+    /// @dev Wave-7 L5: the in-kind cap (the house's hub outstanding): unbounded in this mock.
+    function collectable() external pure returns (uint256) {
+        return type(uint256).max;
+    }
+
     function ilkState(bytes32 ilk) external view returns (uint128, uint128, uint256, uint64, uint128) {
         return (0, 0, 0, 0, bad[ilk]);
     }

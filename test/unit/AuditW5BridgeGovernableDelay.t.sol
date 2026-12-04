@@ -53,6 +53,8 @@ contract AuditW5BridgeGovernableDelayTest is W4Bridge {
         assertEq(cap, huge);
         assertEq(delay, 7 days);
         assertEq(breaker, huge);
+        vm.prank(safe);
+        rh.pause(HOME); // wave-7 judge C14: a shortening needs the path paused (at propose and at apply)
         _govern(rh, _setDelay(0, 1 hours, 0)); // zero cap: everything queues; zero breaker: any queue trips
         bytes memory short = _setDelay(1e18, 1 hours - 1, 1e18);
         bytes memory long = _setDelay(1e18, 7 days + 1, 1e18);
@@ -89,8 +91,10 @@ contract AuditW5BridgeGovernableDelayTest is W4Bridge {
         assertEq(breaker, 40_000e18);
         // a loosening needs 48h
         bytes memory loosen = _setDelay(10_000e18, 12 hours, 100_000e18);
-        vm.prank(safe);
+        vm.startPrank(safe);
+        rh.pause(HOME); // wave-7 judge C14: a shortening needs the path paused (at propose and at apply)
         rh.propose(loosen);
+        vm.stopPrank();
         vm.warp(vm.getBlockTimestamp() + 48 hours - 1);
         vm.expectRevert();
         rh.applyPending();
@@ -105,8 +109,10 @@ contract AuditW5BridgeGovernableDelayTest is W4Bridge {
     function test_G3_tighteningOutlivesAPendingLoosening() public {
         bytes[] memory items = new bytes[](1);
         items[0] = _setDelay(100_000e18, 1 hours, 1_000_000e18);
-        vm.prank(safe);
+        vm.startPrank(safe);
+        rh.pause(HOME); // wave-7 judge C14: a shortening needs the path paused (at propose and at apply)
         rh.propose(abi.encode(uint8(6), items));
+        vm.stopPrank();
         vm.prank(safe);
         rh.tighten(HOME, 0, 3 days, 0, 0);
         vm.warp(vm.getBlockTimestamp() + 48 hours);

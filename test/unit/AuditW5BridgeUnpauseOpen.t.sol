@@ -13,11 +13,13 @@ contract AuditW5BridgeUnpauseOpenTest is W5Bridge {
         _setUpW5();
     }
 
-    function test_unpauseOnAnOpenPathRefused() public {
+    /// Round 2 P3, kept by wave-7 judge L4: an UNPAUSE of an open path never empties its allowance. Since L4 it is ACCEPTED
+    /// at propose (so a stranger applying a matured reopening in front cannot revert the Safe's [hold, pause, propose]) and
+    /// its apply is a no-op on an open path.
+    function test_unpauseOnAnOpenPathIsANoOp() public {
         _warp(1 days);
-        vm.prank(safe);
-        vm.expectRevert(abi.encodeWithSelector(ImdBridge.PathOpen.selector, HOME));
-        rh.propose(abi.encode(uint8(5), HOME));
+        _governRh(abi.encode(uint8(5), HOME));
+        assertFalse(rh.paused(HOME));
         assertEq(rh.availableInstant(HOME), C, "the honest allowance untouched");
     }
 

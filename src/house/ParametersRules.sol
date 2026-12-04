@@ -73,8 +73,10 @@ contract ParametersRules is ParametersBase {
             if (address(imdDepth) == address(0) || (leg == address(0)) != (price == address(0))) revert OutOfBounds();
             if (leg != address(0) && (leg.code.length == 0 || price.code.length == 0)) revert OutOfBounds(); // as ImdDepth.setLeg
         } else if (kind == SET_OTHER_IMD) {
-            (, , uint64 chop) = abi.decode(payload, (uint8, uint256, uint64));
-            if (depthIlk == bytes32(0) || chop > 1e18) revert OutOfBounds();
+            (, uint256 lines, uint64 chop) = abi.decode(payload, (uint8, uint256, uint64));
+            // wave-7 panel 1 judge info: `lines` is bounded here so the apply's lines x (1e18 + chop) cannot overflow (a payload
+            // accepted at propose and dead at apply)
+            if (depthIlk == bytes32(0) || chop > 1e18 || lines > type(uint128).max) revert OutOfBounds();
         } else if (kind == SET_TARGET) {
             (, bytes32 ilk, uint64 buffer) = abi.decode(payload, (uint8, bytes32, uint64));
             if (!exists(ilk)) revert UnknownIlk();

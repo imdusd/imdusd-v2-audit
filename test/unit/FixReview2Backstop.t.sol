@@ -31,7 +31,7 @@ contract FixReview2BackstopTest is LenderBase {
         uint256 maxRepaid = seized * latest / 1e36; // the seized collateral's value at the latest answer
         uint256 floatBefore = usd.balanceOf(address(liq));
         vm.prank(operator);
-        try liq.liquidate(mp[0], alice, seized, 0, 0, maxRepaid) returns (uint256 s, uint256 repaid) {
+        try liq.liquidate(mp[0], alice, seized, 0, maxRepaid) returns (uint256 s, uint256 repaid) {
             assertEq(s, seized);
             assertLe(repaid, maxRepaid, "paid above the collateral's market value");
             assertLe(px * 1e18, latest * LIF + latest, "landed while the price was above latest x LIF");
@@ -50,8 +50,8 @@ contract FixReview2BackstopTest is LenderBase {
         oracle[0].set(54e36);
         uint256 floatBefore = usd.balanceOf(address(liq));
         vm.prank(operator);
-        vm.expectRevert();
-        liq.liquidate(mp[0], alice, 10e18, 0, 0, 10e18 * 44); // 10 tokens at $44
+        vm.expectPartialRevert(bytes4(keccak256("ERC20InsufficientAllowance(address,uint256,uint256)"))); // the price bound is the exact allowance (L7)
+        liq.liquidate(mp[0], alice, 10e18, 0, 10e18 * 44); // 10 tokens at $44
         assertEq(usd.balanceOf(address(liq)), floatBefore);
     }
 }

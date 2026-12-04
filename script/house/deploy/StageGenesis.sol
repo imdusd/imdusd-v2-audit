@@ -43,38 +43,10 @@ abstract contract StageGenesis is StagePeg {
             _rec("params.setGenesisSavings", g, CALL_DATA);
         }
 
-        // 4b. Fee notes: sold for the peg quote (USDC) to the Treasury; a series opens only through the
-        // timelock, so nothing can be sold at launch.
-        if (cfg.pegQuote != address(0)) {
-            if (
-                !(
-                    _has(address(d.notes))
-                        && _ok(
-                            address(d.notes.token()) == address(d.usd) && address(d.notes.quote()) == cfg.pegQuote
-                                && address(d.notes.treasury()) == address(d.treasury) && d.notes.params() == address(d.params),
-                            "FeeNotes"
-                        )
-                )
-            ) {
-                g = gasleft();
-                d.notes = new FeeNotes(
-                    IERC20(address(d.usd)), IERC20(cfg.pegQuote), ITreasuryNotes(address(d.treasury)), address(d.params)
-                );
-                _rec("FeeNotes", g, type(FeeNotes).creationCode.length + 128);
-            }
-            if (d.treasury.notes() == address(0)) {
-                g = gasleft();
-                d.treasury.wireNotes(address(d.notes));
-                _rec("treasury.wireNotes", g, CALL_DATA);
-            } else if (d.treasury.notes() != address(d.notes)) {
-                revert Mismatch("Treasury wired to other FeeNotes");
-            }
-            if (d.params.notes() != address(d.notes)) {
-                g = gasleft();
-                d.params.setGenesisNotes(address(d.notes));
-                _rec("params.setGenesisNotes", g, CALL_DATA);
-            }
-        }
+        // 4b. Fee notes: NOT in the house (wave-7 panel 3 judge info, C10). The house wires its Ledger into the Treasury first
+        // (StageHouse / StageCore `treasury.wire`), after which `Treasury.wireNotes` can only revert AlreadyWired (wave-6 house
+        // J1), so a composed stage with a peg quote would revert the whole deploy at genesis. Refused here with a clear reason.
+        if (cfg.pegQuote != address(0)) revert Mismatch("house: no fee notes (Treasury.wireNotes is refused once the Ledger is wired)");
 
         // 5. The peg hook: mined CREATE2 address, its pool opened at $1, wired as the keeper minter.
         if (cfg.poolManager != address(0)) {

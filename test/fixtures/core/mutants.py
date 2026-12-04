@@ -1,0 +1,116 @@
+"""Mutation check for the CORE money paths (an internal review: there was no list for the core Ledger, LedgerBase,
+LedgerSettlement, Liquidator or Backstop). Each row applies ONE textual change to a contract, runs the core suites under Solar,
+and is KILLED only when a NAMED expected test fails (the shared runner test/fixtures/mutlib.py: a harness error, a compile
+error or a baseline that is not green is an ERROR, exit 1). Restores the file after each row (git checkout), so run it only
+on COMMITTED source, in a worktree no other build is using:
+    python3 -I test/fixtures/core/mutants.py [label filter]"""
+import os, sys
+
+LG = "src/Ledger.sol"
+LB = "src/LedgerBase.sol"
+LS = "src/LedgerSettlement.sol"
+LQ = "src/Liquidator.sol"
+BS = "src/backstop/Backstop.sol"
+ROWS = [
+    # ---- Ledger: the borrow path (F1 upfront fee, F3 line + brake, dust, health)
+    ("L-borrow no type line", LG, "            if (uint256(s.debt) + s.badDebt > r.line) revert CeilingExceeded();\n            _checkLines(ilk);", "            _checkLines(ilk);", 'test_ceilingDustAndRateFloor|test_review_F3_badDebtKeepsItsLineRoom'),
+    ("L-borrow bad debt frees line room", LG, "            if (uint256(s.debt) + s.badDebt > r.line) revert CeilingExceeded();\n            _checkLines(ilk);", "            if (uint256(s.debt) > r.line) revert CeilingExceeded();\n            _checkLines(ilk);", 'test_review_F3_badDebtKeepsItsLineRoom'),
+    ("L-borrow no brake", LG, "            _checkLines(ilk);\n            _checkBrake();\n            token.mint(to, amount);", "            _checkLines(ilk);\n            token.mint(to, amount);", 'test_P9_lossIsSeenByTheCoreBrake|test_chargedRateChangeStopsAtTheUnbackedBrake'),
+    ("L-borrow no chain line", LG, "            _checkLines(ilk);\n            _checkBrake();\n            token.mint(to, amount);", "            _checkBrake();\n            token.mint(to, amount);", 'invariant_chainLineHeld|test_chainLineCapsTheSumOfTypes'),
+    ("L-borrow no upfront fee", LG, "                if (fee != 0) {\n                    debt += fee;", "                if (false) {\n                    debt += fee;", 'test_borrowAndRepay|testFuzz_priceFormula'),
+    ("L-borrow fee cap ignored", LG, "if (fee > a.maxUpfrontFee) revert UpfrontFeeTooHigh(fee);", "", 'test_maxUpfrontFeeReverts'),
+    ("L-borrow C2 premium skipped", LG, "                premium = _premium(amount, p.premiumRate);", "                premium = 0;", 'test_review_C2_topUpInsideCooldownPaysTheOldRate|test_flashRepayAndReopenLowerPaysPremium'),
+    ("L-borrow rate floor ignored", LG, "if (a.rate < r.rateFloor || a.rate > MAX_RATE) revert RateOutOfRange();", "if (a.rate > MAX_RATE) revert RateOutOfRange();", 'test_ceilingDustAndRateFloor'),
+    ("L-dust debt allowed", LG, "if (a.dDebt != 0 && debt != 0 && debt < r.dust) revert DustDebt();", "", 'test_ceilingDustAndRateFloor'),
+    ("L-health not checked", LG, "if (!_healthy(p.collateral, debt, _adjustPrice(a, p.collateral, debt, q), q.mat)) revert Unhealthy();", "", 'test_unhealthyBorrowReverts'),
+    ("L-unpriced borrow allowed", LG, "            if (!q.borrowable) revert NotPriced();\n            if (!_healthy(p.collateral, debt, _adjustPrice", "            if (!_healthy(p.collateral, debt, _adjustPrice", 'test_depegBlocksBorrowing|test_firstBlockAfterAnOutageRefusesABorrow'),
+    ("L-repay burns nothing", LG, "            s.debt -= amount.toUint128();\n            token.burn(actor, amount);", "            s.debt -= amount.toUint128();", 'invariant_supplyEquation|test_borrowAndRepay'),
+    ("L-withdraw past collateral", LG, "if (amount > p.collateral) revert InsufficientCollateral();", "", 'test_withdrawPastTheCollateralIsRefusedByName'),
+    ("L-borrow measured at the uncapped low (M9)", LG, "        return _deRisking(a, collateral, debt) ? q.low : q.borrow;", "        return _deRisking(a, collateral, debt) || true ? q.low : q.borrow;", 'test_panelM9_deRiskingWithdrawNotMeasuredAtCap'),
+    ("L-de-risking withdraw measured at the cap (M9)", LG, "        return _deRisking(a, collateral, debt) ? q.low : q.borrow;", "        return _deRisking(a, collateral, debt) && false ? q.low : q.borrow;", 'test_panelM9_deRiskingWithdrawNotMeasuredAtCap'),
+    ("L-cover burns nothing", LG, "        totalBadDebt -= amount;\n        token.burn(msg.sender, amount);", "        totalBadDebt -= amount;", 'test_liquidationBadDebtThenCover|invariant_supplyEquation'),
+    # ---- LedgerBase: accrual, interest, brake, harvest, the Treasury exit
+    ("B-accrue mints no interest", LB, "        s.debt += interest.toUint128();\n        _mintInterest(ilk, interest);", "        s.debt += interest.toUint128();", 'invariant_supplyEquation|invariant_I3_supplyIdentity'),
+    ("B-interest rounds down", LB, "uint256 interest = Math.mulDiv(s.weighted, dt, YEAR * 1e18, Math.Rounding.Ceil);", "uint256 interest = Math.mulDiv(s.weighted, dt, YEAR * 1e18);", 'invariant_typeDebtCoversPositions|test_review_C1_upfrontFeeSurvivesTheLastClose'),
+    ("B-savers get the whole share", LB, "            if (uptake < share) share = uptake;\n", "", 'test_shareScalesWithUptake|test_tinyVaultGetsTheFloor'),
+    ("B-brake ignores the Treasury's cover", LB, "        uint256 cover_ = token.balanceOf(treasury);\n        uint256 u = bad > cover_ ? bad - cover_ : 0;", "        uint256 u = bad;", 'test_brakeCountsTheTreasurysImdUSDAgainstBadDebt'),
+    ("B-brake ignores the hub", LB, "            u += h;\n", "", 'test_P9_lossIsSeenByTheCoreBrake|test_exoticLossBrakesOnlyPastReservePlusMargin'),
+    ("B-brake exotic margin unbounded by the exotic loss", LB, "                if (e < m) m = e;\n", "", 'test_nonExoticLossIgnoresTheMargin|test_strangerCannotFlipTheBrakeByChoosingTheRow'),
+    ("B-brake reads circulating, not feeBase", LB, "uint256 allowed = Math.mulDiv(token.feeBase(), params.unbackedBrake(), 1e18);", "uint256 allowed = Math.mulDiv(token.circulating(), params.unbackedBrake(), 1e18);", 'test_J3_hubMintOneTransactionEarlierDoesNotLiftTheBrake|test_FR2D1_J3MintBorrowBurnStaysBraked'),
+    ("B-harvest a loss", LB, "if (rateNow == 0 || rateNow <= mark) return debt; // a loss", "if (rateNow == 0) return debt; // a loss", 'test_lossIsNotHarvested'),
+    ("B-harvest unpriced", LB, "        if (!q.priced) return debt; // keep the mark", "        // keep the mark", "test_depositWhileUnpricedEarnsNoPastYield"),
+    ("B-harvest backs nothing", LB, "        reserveBacked += credit;\n", "", 'test_yieldRepaysDebtWithFee|invariant_supplyEquation'),
+    ("B-harvest fee ignored", LB, "uint256 net = Math.mulDiv(Math.mulDiv(yieldShares, price, 1e18), 1e18 - fee, 1e18);", "uint256 net = Math.mulDiv(yieldShares, price, 1e18);", 'test_yieldRepaysDebtWithFee'),
+    ("B-blend mark skipped", LB, "        p.yieldMark = uint192(rateNow - Math.mulDiv(old, rateNow - mark, old + added));", "        old; added;", 'test_depositWhileUnpricedEarnsNoPastYield'),
+    ("B-Treasury exit not held", LB, "        try join.exit(treasury, amount) {}\n        catch {\n            owedToTreasury[address(join)] += amount;\n            emit OwedToTreasury(address(join), amount);\n        }", "        join.exit(treasury, amount);", 'test_callerPath_liquidatesAndHoldsTheCut|test_sleevePath_liquidatesAndHoldsTheCut'),
+    ("B-harvest sends the Treasury share directly (a review)", LB, "        _toTreasury(Join(c.join), taken);\n        emit Harvested", "        Join(c.join).exit(treasury, taken);\n        emit Harvested", 'test_harvestIntoARefusingTreasuryIsHeldAsOwedAndPaidByPayOwed'),
+    ("B-Treasury exit held but not owed", LB, "            owedToTreasury[address(join)] += amount;\n", "", 'test_anyonePushesOwedToTheTreasuryOnly|test_treasuryTimelockPaysOwedWhereTheSafeChose'),
+    ("B-health rounds the debt side down", LB, ">= Math.mulDiv(debt, mat, 1e18, Math.Rounding.Ceil);", ">= Math.mulDiv(debt, mat, 1e18);", 'test_healthRoundsTheDebtSideUp'),
+    ("B-partial need ignores the dust rule", LB, "        if (need >= debt || debt - need < dust) return debt;", "        if (need >= debt) return debt;", 'test_partialThatWouldLeaveDustClosesInFull'),
+    # ---- LedgerSettlement: redemption, liquidation, payOwed, setRate
+    ("S-redeem past the collateral's worth", LS, "bool skip = debt == 0 || Math.mulDiv(p.collateral, price, 1e18) < debt;", "bool skip = debt == 0;", 'test_redemptionSkipsUnderwater'),
+    ("S-redeem leaves dust", LS, "                if (debt <= r.dust) skip = true;\n                else taken = debt - r.dust;", "                if (debt <= r.dust) skip = true;", 'test_redemptionNeverLeavesDust'),
+    ("S-redeem fee not taken", LS, "collateralOut = Math.mulDiv(gross, 1e18 - fee, 1e18);", "collateralOut = gross;", 'test_review_F1_feeLeavesThePosition|test_redemptionHitsLowestRateFirst'),
+    ("S-redeem fee kept in the Join", LS, "        if (gross > collateralOut) _toTreasury(Join(c.join), gross - collateralOut);\n", "", 'invariant_custody|test_review_F1_feeLeavesThePosition'),
+    ("S-liquidate penalty before solvency (L1)", LS, "                repaid = Math.min(debt, Math.mulDiv(seized, price, 1e18));", "                repaid = Math.min(debt, Math.mulDiv(Math.mulDiv(seized, price, 1e18), 1e18, 1e18 + r.chop));", 'test_review_L1_shortfallBandBooksNoBadDebt'),
+    ("S-liquidate books no bad debt", LS, "        s.badDebt += bad.toUint128();\n        totalBadDebt += bad;", "", 'test_M4_badDebtCoveredInTheLiquidation|invariant_supplyEquation'),
+    # EQUIVALENT, not a row: paying the Treasury its cut on a bad-debt liquidation (`bad == 0 ? cut : 0` -> cut). With bad
+    # debt the collateral is all seized and repaid = its worth, so the penalty bonus is 0 (or a rounding wei) and the cut is 0
+    # either way; test_badDebtLiquidationPaysTheTreasuryNoCut pins the property.
+    ("S-liquidate burns nothing from the payer", LS, "        token.burn(payer, repaid);\n", "", 'invariant_supplyEquation|test_liquidationBadDebtThenCover'),
+    ("S-liquidate marker chip stays in the Join", LS, "        if (toMarker != 0) _exitMarker(join, marker, toMarker);\n", "", 'invariant_custody|test_review_L1_shortfallBandBooksNoBadDebt'),
+    ("S-liquidate a refusing marker freezes it (R03 L-2)", LS, "        try join.exit(marker, amount) {}\n        catch {\n            _toTreasury(join, amount);\n        }", "        join.exit(marker, amount);", 'test_L2_blockedMarkerDoesNotFreezeLiquidation'),
+    # EQUIVALENT, not a row: dropping `need == 0 -> NotUnhealthyAtTarget`. need is 0 only for a position healthy at its bound
+    # target (mat + buffer) at the same price, which the Liquidator's own health check (Ledger.healthy: the same bound mat,
+    # the harvested state, q.low) has already refused as Healthy.
+    ("S-liquidate a partial forgets the rest", LS, "            _record(s, p, oldDebt, p.rate, left, p.rate);", "            _record(s, p, oldDebt, p.rate, 0, p.rate);", 'test_partialLiquidationRestoresTheTarget'),
+    ("S-payOwed a stranger picks the recipient", LS, "        if (msg.sender != treasury) (to, amount) = (treasury, owed);\n", "", 'test_anyonePushesOwedToTheTreasuryOnly'),
+    ("S-payOwed owed never falls", LS, "        owedToTreasury[join] = owed - amount;\n", "", 'test_anyonePushesOwedToTheTreasuryOnly|test_treasuryTimelockPaysOwedWhereTheSafeChose'),
+    ("S-setRate no cooldown premium", LS, "            premium = _premium(debt, oldRate);", "            premium = 0;", 'test_rateCooldownPremium'),
+    ("S-setRate an operator pays a premium", LS, "            if (msg.sender != nft.ownerOf(id)) revert NotOwner(); // re-read", "            // re-read", 'test_P02_operatorCannotPayCooldownPremiums'),
+    ("S-setRate premium skips the brake", LS, "            if (uint256(s.debt) + s.badDebt > r.line) revert CeilingExceeded();\n            _checkBrake();", "            if (uint256(s.debt) + s.badDebt > r.line) revert CeilingExceeded();", 'test_chargedRateChangeStopsAtTheUnbackedBrake'),
+    ("S-setRate charged change measured at the cap (M9: not a borrow)", LS, "            if (!_healthy(p.collateral, debt, q.low, q.mat)) revert Unhealthy();", "            if (!_healthy(p.collateral, debt, q.borrow, q.mat)) revert Unhealthy();", 'test_cap_chargedRateChangeMeasuredAtLowNotCap'),
+    ("S-setRate charged change skips health (M9)", LS, "            if (!_healthy(p.collateral, debt, q.low, q.mat)) revert Unhealthy();", "", 'test_cap_chargedRateChangeMeasuredAtLowNotCap'),
+    # ---- Liquidator: mark, bite, standing bid, cover
+    ("Q-bark a healthy position", LQ, "        if (ok) revert Healthy();", "", 'test_healthyCannotBeLiquidated'),
+    ("Q-a mark never expires", LQ, "        return block.timestamp > at + MARK_TTL + (_pausedNow(ilk) - graces[id].pausedAtMark);", "        return false; ilk; id; at;", 'test_review_I8_markClockPausesWhileUnpriced'),
+    ("Q-a mark is stolen by a re-bark", LQ, "        if (m.at != 0 && !_expired(ilk, id, m.at)) revert AlreadyMarked();\n", "", 'test_aLiveMarkCannotBeTaken'),
+    ("Q-the sequencer grace does not hold a bite", LQ, "        if (_poke()) {\n            emit HeldByGrace(id, ilk);", "        if (false) {\n            emit HeldByGrace(id, ilk);", 'test_liquidationAfterSequencerGapWaitsOutTheGrace|invariant_noSeizureDuringGrace'),
+    ("Q-standing bid while the legs disagree (M1)", LQ, "if (sleeve != address(0) && q.agree) {", "if (sleeve != address(0)) {", 'test_M1_noStandingBidWhileLegsDisagree'),
+    # EQUIVALENT, not a row: a standing bid past the sleeve's room (`bidRoom >= need` -> true). The bid then either cannot
+    # burn the sleeve's imdUSD or fails closeBid's own `spent > room` (OverRoom); either reverts the self-call and the caller
+    # pays, as with the check (the "K-closeBid past the room" row is the binding line).
+    # EQUIVALENT in practice, not a row: dropping the BidGasShort guard. A bite swept over every gas limit from 150k to 2.5M
+    # (2k steps, a funded blue sleeve) gave 1,063 sleeve bids, 112 reverts and 0 caller-path fallbacks with AND without the
+    # guard: EIP-150 leaves the caller's path 1/64 of the gas after a starved self-call, too little to run.
+    ("Q-a starved cover (CoverGasShort)", LQ, "        if (gasleft() < COVER_MIN_GAS) revert CoverGasShort();\n", "", 'test_starvedCoverCannotLeaveTheLossUncovered'),
+    ("Q-bad debt never covered", LQ, "        try ITreasuryCover(ledger.treasury()).coverBadDebt(ilk) {} catch {}", "        ilk;", 'test_M4_badDebtCoveredInTheLiquidation'),
+    ("Q-standingBid callable by anyone", LQ, "        if (msg.sender != address(this)) revert NotSelf();\n", "", 'test_standingBidIsSelfOnly'),
+    ("Q-minSeized ignored", LQ, "        if (seized < minSeized) revert SeizedTooLow(seized, minSeized);\n", "", 'test_minSeizedIsTheCallersFloor'),
+    ("Q-the chip goes to the biter", LQ, "ledger.liquidatePosition(id, q.low, msg.sender, m.marker);", "ledger.liquidatePosition(id, q.low, msg.sender, msg.sender);", 'test_theChipGoesToTheMarkerNotTheBiter'),
+    ("Q-unpriced time does not extend a mark", LQ, "            c.paused += uint64(block.timestamp - c.unpricedSince);\n", "", 'test_review_I8_markClockPausesWhileUnpriced'),
+    ("Q-clear an unhealthy mark", LQ, "        if (!ok) revert StillUnhealthy();", "", 'test_clearRefusesAnUnhealthyMark'),
+    # ---- Backstop (blue sleeve): the standing bid, exits, deposits
+    ("K-closeBid past the room", BS, "        if (spent > room) revert OverRoom();", "", 'test_bidOverRoomReverts'),
+    ("K-closeBid at any price", BS, "if (!ok || Math.mulDiv(received, low, 1e18, Math.Rounding.Ceil) < spent) revert BadPrice();", "if (!ok) revert BadPrice();", 'test_bidAtALossReverts'),
+    ("K-closeBid misses an imdUSD outflow", BS, "if (collAfter < collBefore || usdAfter + repaid < usdBefore) revert OverRoom();", "if (collAfter < collBefore) revert OverRoom();", 'test_closeRejectsUnderReportedBurn'),
+    ("K-closeBid spends nothing from the books", BS, "        tracked -= spent;\n        coll[token] += received;", "        coll[token] += received;", 'invariant_claimsEqualAssets|test_multiCollateralProRataExit'),
+    ("K-openBid by anyone", BS, "        if (msg.sender != liquidator) revert Unauthorized();\n        if (!ilks[ilk].on || ilk == bytes32(0)) revert UnknownIlk();", "        if (!ilks[ilk].on || ilk == bytes32(0)) revert UnknownIlk();", 'test_onlyLiquidatorBids'),
+    ("K-room ignores the floor", BS, "        uint256 a = vested();\n        uint256 f = floor();\n        return a > f ? a - f : 0;", "        return vested();", 'test_bidOverRoomReverts'),
+    ("K-withdraw without the queue", BS, "if (r.shares == 0 || block.timestamp < uint256(r.at) + QUEUE) revert NotReady();", "if (r.shares == 0) revert NotReady();", 'test_withdrawBeforeQueueReverts'),
+    ("K-withdraw never expires", BS, "        if (block.timestamp >= uint256(r.at) + QUEUE + CLAIM_WINDOW) revert Expired();\n", "", 'test_M2_maturedRequestExpires'),
+    ("K-withdraw pays unvested imdUSD", BS, "usdOut = Math.mulDiv(vested(), shares, supply);", "usdOut = Math.mulDiv(tracked, shares, supply);", 'test_withdrawPaysOnlyWhatHasVested'),
+    ("K-withdraw keeps the books' collateral", BS, "            coll[tokens[i]] -= collOut[i];\n", "", 'test_multiCollateralProRataExit'),
+    ("K-an unsent exit is lost", BS, "            unsent[msg.sender][tokens[i]] += collOut[i]; // a paused", "            // a paused", 'test_M3_blockedTokenNeverBlocksTheRest'),
+    ("K-requested shares move freely", BS, "if (balanceOf(from) - requests[from].shares < value) revert Locked();", "", 'test_queuedSharesCannotMove'),
+    ("K-arrivals vest at once", BS, "        uint256 duration = (u * remaining + received * STREAM) / total;", "        uint256 duration = 1; total; remaining;", 'test_premiumStreamsOverSevenDays|test_inflationAttackFails'),
+    ("K-convert prices new money at any share price (H2)", BS, "                if (supply / (value + 1) >= MAX_RATE) break;", "", 'test_conversionWaitsUnderTheMinimumSharePrice'),
+    ("K-nav counts an unpriced token as zero", BS, "                return (value, false);", "                continue;", 'test_convertWaitsWhileCollateralUnpriced'),
+    # EQUIVALENT, not a row: cancelDeposit skipping a converted bucket (`if (b.converted) continue`). It first runs
+    # _realize(msg.sender), which deletes every pending slot whose bucket converted, so none is left to skip.
+]
+
+CORE_MATCH = "{test/unit/*,test/invariant/*}"
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import mutlib  # the shared runner: a harness error is an ERROR (exit 1), never a kill; killed = a named test failed
+mutlib.main("core", ROWS, sys.argv[1:], mutlib.solar(CORE_MATCH, "solar-d1core-mut"))

@@ -41,6 +41,9 @@ contract FixedHandler is Test {
     uint96 public ghostAffirmMinDebt;
     FixedLoans.Terms internal _ghostTerms;
     uint256 public extendsAcrossApply; // extensions that landed while an affirm was pending (affirmedAt 0)
+    // An internal review: the action a gate warp (kind 26) set up, tried next (3 times in 4).
+    uint256 internal _follow;
+    uint256 internal _follow2; // tried after _follow
 
     struct Ghost {
         uint256 shares0; // at open
@@ -112,6 +115,18 @@ contract FixedHandler is Test {
     // ------------------------------------------------------------------ the walk
 
     function act(uint256 seed) external {
+        _act(seed, false);
+    }
+
+    /// @dev The invariant campaign's entry: forge's fuzzer draws seeds from a dictionary of small and seen values,
+    /// so `seed % 26` and the high bits of `seed` repeat and most kinds are starved; hashing spreads every field of the seed.
+    function actHashed(uint256 seed) external {
+        _act(uint256(keccak256(abi.encode(seed, ++_nonce))), true);
+    }
+
+    uint256 internal _nonce;
+
+    function _act(uint256 seed, bool gates) internal {
         uint256 kind = seed % 26;
         uint256 r = seed >> 16;
         // the rough governance acts are rarer than the money ones, or every walk dies paused at a price of nothing
@@ -121,6 +136,15 @@ contract FixedHandler is Test {
         if (kind == 18 || kind == 2) kind = 8; // buyers come while a sale runs
         if (kind == 15 && (seed >> 220) % 2 == 0) kind = 14;
         if (lastKind >= 14 && lastKind <= 15 && kind > 18) kind = 5;
+        // a 64-step walk rarely ages a 14-day loan past its expiry + grace, or a lot through its 72 h sale, so the
+        // campaign never forfeited, sold or closed. Every small time step and half the day-sized ones become a gate warp to
+        // one loan's next gate, and the action that gate opens is tried next.
+        // (Campaign only: the scripted walks keep their own sequences and thresholds.)
+        if (gates && (kind == 13 || (kind == 14 && (seed >> 230) % 2 == 0))) kind = 26;
+        if (_follow != 0) {
+            if ((seed >> 240) % 4 != 0) kind = _follow;
+            (_follow, _follow2) = (_follow2, 0);
+        }
         lastKind = kind;
         Snap memory s0 = _snap();
         uint256 touched; // the one loan this action may change
@@ -146,6 +170,9 @@ contract FixedHandler is Test {
             vm.warp(s0.at + dt + 1);
             vm.roll(vm.getBlockNumber() + dt / 12 + 1);
             ++ok[kind];
+        } else if (kind == 26) {
+            isTime = true;
+            _gateWarp(r, s0.at);
         } else if (kind == 16) _safeLower(r);
         else if (kind == 17 || kind == 18) _safeAffirm();
         else if (kind == 19) _safePropose(r);
@@ -156,6 +183,36 @@ contract FixedHandler is Test {
         else if (kind == 24) _unpauseAndRaise();
         else _repayFor(r);
         _checks(s0, touched, isTime, kind <= 2, kind == 17 || kind == 18 || kind == 24);
+    }
+
+    /// @dev an internal review: warp to one loan's next time gate: a lot in sale to a moment inside its sale (a take follows) or past its
+    /// end (a close follows); else an open loan into its extension window (an extension follows) or to just past its
+    /// expiry + grace (a forfeit follows). Only forward.
+    function _gateWarp(uint256 r, uint256 now_) internal {
+        uint256 id = r % 4 != 0 ? _pick(r >> 4, 2) : 0;
+        uint256 at;
+        uint256 next;
+        if (id != 0) {
+            FixedLoans.Loan memory l = fl.loan(id);
+            uint256 end = uint256(l.saleStart) + l.saleLength;
+            uint256 x = (r >> 8) % 5;
+            if (x < 2) (at, next) = (end + (r >> 16) % 1 hours, 11);
+            else (at, next) = (uint256(l.saleStart) + (r >> 16) % l.saleLength, x == 2 ? 8 : 10);
+        } else {
+            id = _pick(r >> 4, 1);
+            if (id == 0) return;
+            FixedLoans.Loan memory l = fl.loan(id);
+            // one in three: into its extension window (the last extendWindow before expiry; an extension follows)
+            // (the Safe's weekly affirm first: a loan's window is a term after its open, past affirmEvery)
+            if ((r >> 8) % 3 == 0) (at, next, _follow2) = (uint256(l.expiry) - 1 - (r >> 16) % (fl.extendWindow() - 1), 17, 5);
+            else (at, next) = (uint256(l.expiry) + l.grace + 1 + (r >> 16) % 6 hours, 6);
+        }
+        if (at <= now_) at = now_ + 1;
+        if (at > now_ + 30 days) at = now_ + 30 days;
+        vm.warp(at);
+        vm.roll(vm.getBlockNumber() + (at - now_) / 12 + 1);
+        ++ok[26];
+        _follow = next;
     }
 
     function _pick(uint256 r, uint8 state) internal view returns (uint256) {

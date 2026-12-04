@@ -386,6 +386,12 @@ contract Ledger is LedgerBase {
         _settle();
     }
 
+    /// @notice Pay out collateral held for the Treasury in a Join (LedgerSettlement.payOwed): anyone pushes all of it to the
+    /// Treasury; the Treasury's timelocked payout sends part of it where the Safe chose.
+    function payOwed(address, address, uint256) external {
+        _settle();
+    }
+
     /// @dev Run this call in LedgerSettlement on this contract's storage and return (or revert) exactly what it did.
     function _settle() private {
         address m = settlement;

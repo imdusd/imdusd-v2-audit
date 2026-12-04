@@ -16,6 +16,9 @@ import {IMinterHub} from "./hub/IMinterHub.sol";
 /// hub's burn is always open (hub P6). It pulls the caller's imdUSD with an allowance first, because the hub burns only
 /// its caller's own balance (hub P7). The count is kept here as well as in the hub's row, so a donation of v1 creates
 /// no mint or burn room.
+/// KNOWN (wave-7 panel 1 judge L3, stated): `toV1` then `toV2` in two transactions (any holder of imdUSD up to `outstanding`)
+/// is a fee-free burn-then-mint: it lowers `ImdUSD.feeBase()` (the core brake's base, the Redeemer's divisor) by the amount
+/// for 1-2 h, for gas only, bounded by `outstanding` (at most this row's hub cap). See ImdUSD.feeBase.
 contract Migrator is TransientReentrancyGuard {
     using SafeERC20 for IERC20;
 

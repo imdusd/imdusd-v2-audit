@@ -27,8 +27,8 @@ interface IFeedF {
 /// @notice The lender on a fork of Robinhood Chain (4663) against LIVE Morpho Blue, the live AdaptiveCurveIRM, the real
 /// NVDA token and Chainlink feed, and the real `StockOracle` + `MarketCalendar2` (`ROBINHOOD_RPC_URL`; skipped without).
 /// imdUSD and the hub are deployed locally (not on 4663 yet). The public RPC has no archive: the fork is at the head and
-/// every instant is derived from the calendar; an in-session price is a mocked latest round (as D1's fork test: real
-/// rounds cannot be made to fall), the close is checkpointed from the real latest round.
+/// every instant is derived from the calendar; an in-session price is a mocked pair of latest rounds (as D1's fork test: real
+/// rounds cannot be made to fall).
 contract MorphoLenderForkTest is Test {
     IMorpho internal constant MORPHO = IMorpho(0x9D53d5E3bd5E8d4Cbfa6DB1ca238AEA02E651010);
     address internal constant IRM = 0x2BD3d5965B26B51814AC95127B2b80dD6CcC0fa1; // AdaptiveCurveIRM
@@ -71,7 +71,7 @@ contract MorphoLenderForkTest is Test {
         hub = new MinterHub(usd, safe, treasury, 1_000_000e18, 100_000e18, 100_000e18, 3);
         usd.wire(address(new HasCode()), address(hub), address(new HasCode()));
         faucet = new TestSpoke(hub);
-        lender = new MorphoLender(MORPHO, IMinterHub(address(hub)), treasury, safe, IRM, allocator, true);
+        lender = new MorphoLender(MORPHO, IMinterHub(address(hub)), treasury, safe, IRM, allocator, address(cal));
         MinterHub.NewSpoke[] memory list = new MinterHub.NewSpoke[](2);
         list[0] = MinterHub.NewSpoke(address(faucet), 500_000e18, false, 0);
         list[1] = MinterHub.NewSpoke(address(lender), 50_000e18, true, 2_000);
@@ -90,14 +90,12 @@ contract MorphoLenderForkTest is Test {
                 calendar: address(cal),
                 morpho: address(MORPHO),
                 governor: safe,
-                hours24: true,
-                hold: 60 minutes,
-                bound: 1_000,
-                up: 2_000,
-                down: 3_500,
-                soft: 3_500,
+                sessionRounds: false,
+                jump: 500,
                 smallStep: 0.01e18,
-                maxAnswer: 1e13
+                maxAnswer: 1e13,
+                minAnswer: 1e8, // $1: far under every live answer (the answer floor's tenth is StocksConfig's; these forks test the rule)
+                pulse: address(0)
             })
         );
         mp = MarketParams(address(usd), NVDA, address(oracle), IRM, LLTV);
@@ -128,33 +126,22 @@ contract MorphoLenderForkTest is Test {
 
     // ------------------------------------------------------------------ helpers
 
-    /// @dev To 6 minutes after the next regular open; store the median close (from the real round held at its first sample
-    /// instant, close - 30 min); then a fresh print.
+    /// @dev To 6 minutes after the next regular open (design S keeps no close: nothing to checkpoint); then a fresh print.
     function _session(uint256 answerBps) internal returns (uint256 a) {
         vm.clearMockedCalls();
         vm.warp(uint256(cal.nextOpen(vm.getBlockTimestamp())) + 6 minutes);
         vm.roll(block.number + 1);
         (uint80 id, int256 ans,,,) = IFeedF(CL).latestRoundData();
         lastId = id;
-        uint256 first = cal.lastClose(vm.getBlockTimestamp()) - 30 minutes;
-        uint80 held = id;
-        for (;;) {
-            (,,, uint256 at,) = IFeedF(CL).getRoundData(held);
-            if (at <= first) break;
-            --held;
-        }
-        oracle.checkpoint(held);
         a = uint256(ans) * answerBps / 10_000;
         _print(id, a);
     }
 
-    /// @dev A fresh in-session print after the standing answer held in session for the last 300 s (the open rule: once an
-    /// in-session round prints, the price waits until in-session rounds hold all 5 sample instants; the mocked round `id` at
-    /// t - 300 is that history).
+    /// @dev Two fresh in-session rounds agreeing on `answer` (design S prices min of the last two, within JUMP): the mocked
+    /// round `id` 60 s ago and the latest `id + 1` now. A fall is a run of such rounds, each within JUMP of the one before.
     function _print(uint80 id, uint256 answer) internal {
         uint256 t = vm.getBlockTimestamp();
-        (, int256 prev,,,) = IFeedF(CL).latestRoundData();
-        vm.mockCall(CL, abi.encodeWithSignature("getRoundData(uint80)", id), abi.encode(id, prev, t - 300, t - 300, id));
+        vm.mockCall(CL, abi.encodeWithSignature("getRoundData(uint80)", id), abi.encode(id, int256(answer), t - 60, t - 60, id));
         vm.mockCall(CL, abi.encodeWithSignature("latestRoundData()"), abi.encode(id + 1, int256(answer), t, t, id + 1));
     }
 
@@ -243,9 +230,15 @@ contract MorphoLenderForkTest is Test {
         assertGt(hub.reserve(), 0, "and the reserve share to the hub");
         assertLe(_principal(), _claim());
 
-        // 4. the stock falls 34% in session (inside DOWN 35%): both borrowers are under water past the incentive
+        // 4. the stock falls 34% in session, round by round (each within JUMP): both borrowers are under water past the
+        // incentive; one round that falls 34% at once is refused (Jump)
+        uint256 t4 = vm.getBlockTimestamp();
+        vm.mockCall(CL, abi.encodeWithSignature("latestRoundData()"), abi.encode(lastId + 1, int256(a * 66 / 100), t4, t4, lastId + 1));
+        vm.mockCall(CL, abi.encodeWithSignature("getRoundData(uint80)", lastId), abi.encode(lastId, int256(a), t4 - 60, t4 - 60, lastId));
+        vm.expectRevert(StockOracle.Jump.selector);
+        oracle.price();
         _print(lastId, a * 66 / 100);
-        assertEq(oracle.price(), a * 66 / 100 * 1e28, "an honest fall inside DOWN is followed at once");
+        assertEq(oracle.price(), a * 66 / 100 * 1e28, "an honest fall printed round by round is followed");
         uint256 before = lender.assets();
         uint256 bad0 = _bad();
         uint256 out0 = _outstanding();
@@ -268,7 +261,7 @@ contract MorphoLenderForkTest is Test {
         coll = MORPHO.position(_id(), bob).collateral;
         uint256 float0 = usd.balanceOf(address(liq));
         vm.prank(operator);
-        (, uint256 repaid) = liq.liquidate(mp, bob, coll, 0, 0, 20_000e18);
+        (, uint256 repaid) = liq.liquidate(mp, bob, coll, 0, 20_000e18);
         emit log_named_uint("gas liquidator.liquidate (+ settle reporting)", vm.lastCallGas().gasTotalUsed);
         assertEq(float0 - usd.balanceOf(address(liq)), repaid, "paid from the float");
         assertEq(IERC20(NVDA).balanceOf(address(liq)), coll, "seized NVDA held by the liquidator");

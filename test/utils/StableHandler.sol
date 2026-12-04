@@ -242,8 +242,12 @@ contract StableHandler is Test {
             if (out == 0) {
                 // Wave-6 stable J0: an exit that met a vault refusal and cannot be served as asked returns 0 with nothing
                 // moved, and the halt it wrote stands. Only a refusing vault may do this.
-                if (!(leg % 2 == 1 && vault.stuck())) _fail("J0: an exit returned 0 with no vault refusal");
-                if (!mod.leg(leg % 2).halted) _fail("J0: a refused exit left the leg open");
+                // A review (FR3) / wave-7 2-L6 info: a vault leg whose share is 0 (cut by an earlier refusal, or lowerYield(i, 0)) is
+                // not called by exits: one larger than idle returns 0, nothing moved, until a rebalance (stated in lowerYield's
+                // NatSpec). The cut no longer lets a pending SET_YIELD restore the share behind it, so this state now lasts.
+                bool cut = leg % 2 == 1 && l.yieldBps == 0 && l.adapter != address(0);
+                if (!(leg % 2 == 1 && vault.stuck()) && !cut) _fail("J0: an exit returned 0 with no vault refusal");
+                if (!cut && !mod.leg(leg % 2).halted) _fail("J0: a refused exit left the leg open");
                 if (usd.balanceOf(u) != have) _fail("J0: a refused exit moved imdUSD");
                 _check();
                 return;

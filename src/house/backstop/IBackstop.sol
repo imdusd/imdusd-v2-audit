@@ -42,6 +42,8 @@ interface ILedgerCover {
     /// @notice True only inside Ledger.reportLoss's cover: the in-kind first loss is paid only then (a review before wave 6).
     function reporting() external view returns (bool);
     function ilkState(bytes32 ilk) external view returns (uint128, uint128, uint256, uint64, uint128);
+    /// @notice What a cover can collect now (the house's hub outstanding): the in-kind first loss is capped by it (wave-7 L5).
+    function collectable() external view returns (uint256);
 }
 
 /// @notice The allowlisted seller (the future allocator): receives collateral, must pay imdUSD back in the same call.

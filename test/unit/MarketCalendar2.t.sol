@@ -3,6 +3,7 @@ pragma solidity 0.8.38;
 
 import {Test} from "forge-std/Test.sol";
 import {MarketCalendar2} from "../../src/stocks/MarketCalendar2.sol";
+import {Governed} from "../../src/Governed.sol";
 import {MarketCalendar} from "../../src/house/feeds/MarketCalendar.sol";
 import {RobinhoodConfig} from "../../script/DeployConfig.sol";
 
@@ -215,10 +216,10 @@ contract MarketCalendar2Test is Test {
         probe = bound(probe, now_ - 5 days, now_ + 10 days);
         (uint8 k0, uint64 lc0,,) = cal.session(probe);
         uint64 nowClose = cal.lastClose(now_);
-        (,, uint64 close,) = cal.windowOf(day);
+        (, uint64 open, uint64 close,) = cal.windowOf(day);
         vm.prank(governor);
         try cal.closeDay(day) {
-            assertGt(close, now_, "the day's regular session had not ended");
+            assertGt(open, now_, "the day's regular session had not started (the closeDay rule)");
             assertLe(day, now_ / 1 days + 3);
             assertEq(cal.dayStatus(day), 1);
             (uint8 k1, uint64 lc1,,) = cal.session(probe);
@@ -229,22 +230,30 @@ contract MarketCalendar2Test is Test {
             assertEq(_kind(uint256(close) - 1), CLOSED);
         } catch {
             uint256 wd = (uint256(day) + 4) % 7;
-            assertTrue(close <= now_ || day > now_ / 1 days + 3 || wd == 0 || wd == 6, "refused a valid fast close");
+            assertTrue(open <= now_ || day > now_ / 1 days + 3 || wd == 0 || wd == 6, "refused a valid fast close");
         }
     }
 
-    function test_K5_closeDayRefusedAfterTheClose_andForStrangers() public {
+    /// An internal review (the closeDay rule): refused once the day's regular session has STARTED (before the fix it was
+    /// allowed until the close, so a mid-session closeDay unpriced every stock market at once under design S).
+    function test_K5_closeDayRefusedOnceTheSessionStarted_andForStrangers() public {
         uint32 day = uint32(cal.daysFromCivil(2026, 10, 19));
-        vm.expectRevert();
+        vm.warp(_ny(2026, 10, 19, 9, 0, 4)); // before the open: only the governor's call is refused for who sends it
+        vm.expectRevert(Governed.NotGovernor.selector);
         cal.closeDay(day); // not the governor
-        vm.warp(_ny(2026, 10, 19, 16, 0, 4));
+        uint256[3] memory late = [_ny(2026, 10, 19, 16, 0, 4), _ny(2026, 10, 19, 12, 0, 4), _ny(2026, 10, 19, 9, 30, 4)];
+        for (uint256 i; i < 3; ++i) {
+            vm.warp(late[i]); // after the close, mid-session, at the open itself
+            vm.prank(governor);
+            vm.expectRevert(abi.encodeWithSelector(MarketCalendar2.BadDay.selector, day));
+            cal.closeDay(day);
+            assertEq(cal.dayStatus(day), 0, "still open");
+        }
+        // one second before the open it is allowed, and the session is gone
+        vm.warp(_ny(2026, 10, 19, 9, 29, 4) + 59);
         vm.prank(governor);
-        vm.expectRevert(abi.encodeWithSelector(MarketCalendar2.BadDay.selector, day));
         cal.closeDay(day);
-        // one second before the close it is allowed, and the session is gone
         vm.warp(_ny(2026, 10, 19, 15, 59, 4) + 59);
-        vm.prank(governor);
-        cal.closeDay(day);
         assertEq(_kind(vm.getBlockTimestamp()), CLOSED);
         assertEq(_lastClose(_ny(2026, 10, 20, 10, 0, 4)), _ny(2026, 10, 16, 16, 0, 4), "Tuesday is bounded against Friday's close");
     }

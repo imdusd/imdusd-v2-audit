@@ -161,8 +161,10 @@ abstract contract ParametersBase is GovernedByKind {
     /// supply that comes from EXOTIC rows (the house, fixed loans, the stock lender: losses already bounded by the hub's
     /// exotic cap) the core's unbacked brake ignores, past the hub reserve the hub already nets. payload = (kind, uint256
     /// margin), at most MAX_EXOTIC_MARGIN; raising is 48 h, lowering instant (`lowerExoticMargin`). Core bad debt and
-    /// non-exotic hub losses (the stable module, the Migrator) brake exactly as before; the house's own brake and the hub's
-    /// per-row freeze are untouched.
+    /// non-exotic hub losses (the stable module) brake exactly as before; the house's own brake and the hub's per-row freeze
+    /// are untouched. The Migrator is an EXOTIC row (file H4 adds it with `exotic = true`; the margin rule): a v1 depeg
+    /// under its 1:1 is an exotic loss, inside the margin like the house's. Size the margin against the exotic rows IN FORCE
+    /// (an internal review), never above their sum.
     uint8 public constant SET_EXOTIC_MARGIN = 28;
     uint256 public constant MAX_EXOTIC_MARGIN = 1_000_000e18;
 

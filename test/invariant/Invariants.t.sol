@@ -26,6 +26,7 @@ import {PegHook} from "../../src/peg/PegHook.sol";
 import {FeeNotes, ITreasuryNotes} from "../../src/peg/FeeNotes.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {ReachGate} from "../utils/ReachGate.sol";
 
 /// @notice Drives the system with bounded, mostly-valid random actions. Reverts are tolerated (the
 /// invariant config has fail_on_revert = false); what matters is the state after every sequence.
@@ -56,6 +57,7 @@ contract Handler is Test {
     uint256 public ok_redeem;
     uint256 public ok_liquidate;
     uint256 public ok_harvest;
+    uint256 public ok_harvestCredit; // a harvest that paid debt from yield (reserveBacked rose)
     uint256 public ok_save;
     uint256 public ok_unsave;
     uint256 public ok_trade;
@@ -64,6 +66,7 @@ contract Handler is Test {
     uint256 public ok_buffer;
     uint256 public ok_note;
     uint256 public ok_redeemNote;
+    uint256 public ok_noteWarp;
     uint256 public minted; // by the keeper, in total
     uint256 public burned; // by the keeper, in total
 
@@ -251,14 +254,24 @@ contract Handler is Test {
         } catch {}
     }
 
+    /// An internal review: only the users' EXISTING vault-type positions. A batch naming a position that was never
+    /// opened reverts WrongType as a whole (ilkOf is 0), so the campaign, where most users never open one, never harvested.
     function harvest(uint256 i) external {
         calls++;
+        uint256 n;
         uint256[] memory ids = new uint256[](users.length);
-        for (uint256 k; k < ids.length; ++k) ids[k] = _pid(SUSDC, users[k]);
+        for (uint256 k; k < ids.length; ++k) {
+            uint256 id = _pid(SUSDC, users[(i + k) % users.length]);
+            if (ledger.ilkOf(id) == SUSDC) ids[n++] = id;
+        }
+        assembly ("memory-safe") {
+            mstore(ids, n)
+        }
+        uint256 rb = ledger.reserveBacked();
         try ledger.harvest(SUSDC, ids) {
             ok_harvest++;
+            if (ledger.reserveBacked() > rb) ok_harvestCredit++;
         } catch {}
-        i;
     }
 
     function migrate(uint256 u, uint256 amount, bool back) external {
@@ -377,11 +390,27 @@ contract Handler is Test {
         vm.stopPrank();
     }
 
+    /// a note matures 38 days after its sale opens, and a 64-call walk rarely passes that much time after a buy, so
+    /// the campaign never redeemed one. A holder before maturity first takes the gate warp: to the series' maturity, feeds
+    /// refreshed, both types accrued (the interest that funds the Treasury's payout).
     function redeemNote(uint256 u) external {
         calls++;
-        address user = _user(u);
-        uint256 bal = notes.balanceOf(user, 1);
+        address user;
+        uint256 bal;
+        // the first holder from u on (any holder: a note bought by one user is redeemed whichever user the fuzzer names)
+        for (uint256 k; k < users.length && bal == 0; ++k) {
+            user = users[(u % users.length + k) % users.length];
+            bal = notes.balanceOf(user, 1);
+        }
         if (bal == 0) return;
+        uint64 maturity = notes.series(1).maturity;
+        if (vm.getBlockTimestamp() < maturity) {
+            vm.warp(maturity);
+            _refreshFeeds();
+            try ledger.accrue(ETH) {} catch {}
+            try ledger.accrue(SUSDC) {} catch {}
+            ok_noteWarp++;
+        }
         vm.prank(user);
         try notes.redeem(1, bal) {
             ok_redeemNote++;
@@ -389,7 +418,7 @@ contract Handler is Test {
     }
 }
 
-contract InvariantsTest is PegSystem {
+contract InvariantsTest is PegSystem, ReachGate {
     bytes32 constant ETH = "ETH";
     bytes32 constant SUSDC = "S-USDC";
     uint256 constant KEEPER_CAP = 500_000e18;
@@ -581,6 +610,20 @@ contract InvariantsTest is PegSystem {
     /// both keeper legs with positions present (so the supply equation is checked with a non-zero keeper term)
     /// and a note bought under the revenue cap and redeemed at maturity.
     /// (The fuzzer swallows reverts, so without this a handler that always reverts would pass.)
+    /// the campaign must harvest yield into debt repayment and redeem a matured fee note (ReachGate: over the whole
+    /// campaign, at least once each); redemptions, liquidations and the note gate warps are logged.
+    function afterInvariant() public {
+        string[] memory names = new string[](6);
+        uint256[] memory counts = new uint256[](6);
+        (names[0], counts[0]) = ("harvestCredit", handler.ok_harvestCredit());
+        (names[1], counts[1]) = ("harvest", handler.ok_harvest());
+        (names[2], counts[2]) = ("redeemNote", handler.ok_redeemNote());
+        (names[3], counts[3]) = ("redeem", handler.ok_redeem());
+        (names[4], counts[4]) = ("liquidate", handler.ok_liquidate());
+        (names[5], counts[5]) = ("noteWarp", handler.ok_noteWarp());
+        _reach("CORE", names, counts, 3);
+    }
+
     function test_handlerActionsSucceed() public {
         for (uint256 k; k < 5; ++k) {
             handler.open(k, 0, 10e18, 8_000e18, 0.02e18 + k * 0.01e18);

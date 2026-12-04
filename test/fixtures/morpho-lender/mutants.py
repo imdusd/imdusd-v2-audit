@@ -1,7 +1,8 @@
 """Mutation check for the lender's property tests: each row applies ONE textual change to a contract, runs the lender
-suites under Solar, and requires the named test to fail. Restores the file after each row (git checkout).
+suites under Solar, and requires the named test to fail. Restores the file after each row (git checkout). An internal review: runs through test/fixtures/mutlib.py (a harness error is an ERROR, exit 1,
+never a kill; every row names the test that must fail).
 Run from the repo root: python3 -I test/fixtures/morpho-lender/mutants.py"""
-import json, subprocess, sys
+import os, sys
 
 L = "src/morpho/MorphoLender.sol"
 M = "src/morpho/MorphoMath.sol"
@@ -14,7 +15,7 @@ ROWS = [
     ("L1 lower leaves the pending raise", L, "_clear(uint8(RAISE_CAP + index));", "", "test_gov_raiseNeeds48h_lowerIsInstant_andAStrangerCannotUndoIt"),
     ("L2 any loan token", L, "if (p.loanToken != address(token) || p.irm", "if (p.irm", "test_L2_approveRefusesEveryBadMarket"),
     ("L2 no dead legs check", L, "morpho.position(id, DEAD).supplyShares < MIN_DEAD_SHARES || m.totalBorrowAssets < MIN_DEAD_BORROW", "false", "test_L2_approveRefusesEveryBadMarket"),
-    ("L2 any oracle", L, "o.VERSION() != 1 || o.token() != p.collateralToken ||", "o.VERSION() != 1 ||", "test_L2_approveRefusesEveryBadMarket"),
+    ("L2 any oracle", L, "o.VERSION() != 2 || o.token() != p.collateralToken ||", "o.VERSION() != 2 ||", "test_L2_approveRefusesEveryBadMarket"),
     ("L2 standing allowance", L, "token.approve(address(morpho), amount);", "token.approve(address(morpho), type(uint256).max);", "test_L2_suppliesOnlyStoredParams_holdsNothing_allowancesSpent"),
     ("L2 anyone supplies", L, "function supply(uint256 index, uint256 amount) external onlyOps nonReentrant", "function supply(uint256 index, uint256 amount) external nonReentrant", "test_L2_onlyAllocatorOrSafeMovesMoney"),
     ("L2 revoke leaves the pending allocator", L, "_clear(SET_ALLOCATOR);", "", "test_gov_allocatorChangeIs48h"),
@@ -35,44 +36,31 @@ ROWS = [
     ("D1 restored but not burned", L, "            hub.burn(covered);\n", "", "test_L4_reserveCoveredLoss_restoredByInterest_coveredBackToZero"),
     ("D8 bootstrap share 20%", L, "uint256 public constant BOOTSTRAP_SHARE = 5_000;", "uint256 public constant BOOTSTRAP_SHARE = 2_000;", "test_D8_reserveShare"),
     ("D8 hub floor ignored", L, "if (h > bps) bps = h;", "", "test_D8_reserveShare"),
-    ("seeder dead deposit to the caller", S, "morpho.supply(p, deadSupply, 0, DEAD, \"\");", "morpho.supply(p, deadSupply, 0, msg.sender, \"\");", "test_seeder_deadDepositAndDeadBorrow"),
-    ("liquidator: anyone liquidates", Q, "if (msg.sender != operator) revert NotOperator();\n        if (checkpointRound", "if (checkpointRound", "test_liquidator_onlyOperator_outputsOnlyOperatorAndTreasury"),
+    ("seeder dead deposit to the caller", S, "morpho.supply(p, deadSupply, 0, DEAD, \"\");", "morpho.supply(p, deadSupply, 0, msg.sender, \"\");", "test_seeder_deadDepositAndDeadBorrow|test_seederDeadDepositIsOwnedByDeadNotTheCaller"),
+    ("liquidator: anyone liquidates", Q, "if (msg.sender != operator) revert NotOperator();\n        if (repaidShares", "if (repaidShares", "test_liquidator_onlyOperator_outputsOnlyOperatorAndTreasury"),
     ("liquidator: standing allowance", Q, "imdUSD.forceApprove(address(morpho), 0);", "", "test_L4_ourLiquidatorReportsInTheSameTransaction"),
+    # Wave-7 panel 4 judge (AuditW7JudgeLender.t.sol, AuditW7JudgeLenderNew.t.sol).
+    ("W7 M1 repaidShares mode forwarded", Q, "if (repaidShares != 0) revert SharesMode();",
+     "if (repaidShares != 0) { imdUSD.forceApprove(address(morpho), maxRepaid); (seized, repaid) = morpho.liquidate(p, borrower, 0, repaidShares, \"\"); imdUSD.forceApprove(address(morpho), 0); return (seized, repaid); }",
+     "test_M1_repaidSharesModeNeverPaysAboveTheOperatorsPrice|test_M1_sharesModeIsRefused"),
+    ("W7 L7 the seize is the calldata amount", Q, "uint256 seize = seizedAssets < have ? seizedAssets : have;", "uint256 seize = seizedAssets; have;", "test_L7_dustLiquidationInFrontDoesNotBlockTheFullSeize"),
+    ("W7 L7 the allowance is not cut with the seize", Q, "uint256 allowed = seize == seizedAssets ? maxRepaid : Math.mulDiv(maxRepaid, seize, seizedAssets);", "uint256 allowed = maxRepaid;", "test_L7_partialFrontRunAtAHigherPriceIsRefused|testFuzz_M1L7_priceBoundHoldsAfterAnyFrontRun"),
+    ("W7 L7 nothing left still calls Morpho", Q, "if (seize == 0) revert NothingToSeize();", "", "test_L7_nothingLeftIsRefused"),
+    ("W7 D a starved settle is skipped", Q, "if (gasleft() < g / 32) revert SettleGasShort();", "", "test_D_everySuccessfulLiquidationRanTheSettle"),
+    ("W7 L3 the harvest takes the idle exits are owed", L, "            idle = idle > owed ? idle - owed : 0;\n", "", "test_L3_pullTakesPrincipalBeforeInterest|test_L3_withdrawTakesPrincipalBeforeInterest"),
+    ("W7 L3 a bare settle owes nothing to pull", L, "uint256 owed = pr > r.cap ? pr - r.cap : 0;", "uint256 owed = 0;", "test_L3_strangerSettleInFrontOfPull|test_L3_pullTakesPrincipalBeforeInterest"),
+    ("W7 L3 withdraw owes nothing to its own exit", L, "        _settle(index, r, amount);", "        _settle(index, r, 0);", "test_L3_withdrawTakesPrincipalBeforeInterest"),
+    # An internal review (AuditS12LenderOperatorKey.t.sol, AuditS12LenderApprove.t.sol).
+    ("S12 liquidate on any market", Q, "if (n == 0) revert NotOurMarket();", "", "test_stolenOperatorKeyCannotSpendTheFloatOnAForeignMarket"),
+    ("S12 take any token", Q, " || !_collateral(address(t))", "", "test_stolenOperatorKeyCannotTakeTheFloat"),
+    ("S12 take imdUSD as a collateral", Q, "address(t) == address(imdUSD) || ", "", "test_takeRefusesImdUSDEvenAsAnApprovedCollateral"),
+    ("S12 any oracle governor", L, "o.governor() != governor || ", "", "test_approveBindsGovernorCalendarAndTheJumpRule"),
+    ("S12 any calendar", L, " || o.calendar() != calendar", "", "test_approveBindsGovernorCalendarAndTheJumpRule"),
+    ("S12 no JUMP rule", L, "if (p.lltv * lif / 1e18 * 1e4 >= (1e4 - o.JUMP()) * 1e18) revert BadMarket();", "", "test_approveBindsGovernorCalendarAndTheJumpRule|testFuzz_jumpRuleIsTheExactBound"),
+    ("W7 L3 interest is never harvested (liveness)", L, "            idle = idle > owed ? idle - owed : 0;", "            idle = 0; owed;", "test_L3_interestBeyondTheOwedIdleIsStillHarvested"),
 ]
 
-def run():
-    out = subprocess.run(["forge", "test", "--use", "solar", "--no-dynamic-test-linking", "--out", "/tmp/solar-d1lend-mut", "--cache-path",
-                          "/tmp/solar-d1lend-mut-cache", "--match-path", "test/*/*Lender*", "--json"],
-                         capture_output=True, text=True)
-    failed = set()
-    try:
-        j = json.loads(out.stdout[out.stdout.index("{"):])
-        for suite in j.values():
-            for name, r in suite["test_results"].items():
-                if r["status"] != "Success":
-                    failed.add(name.split("(")[0])
-    except Exception:
-        return None
-    return failed
-
-killed = 0
-for (label, f, old, new, want) in ROWS:
-    src = open(f).read()
-    if src.count(old) != 1:
-        print(f"SKIP (pattern count {src.count(old)}): {label}")
-        continue
-    open(f, "w").write(src.replace(old, new))
-    try:
-        failed = run()
-    finally:
-        subprocess.run(["git", "checkout", "--", f])
-    if failed is None:
-        print(f"KILLED (does not compile): {label}")
-        killed += 1
-        continue
-    hit = [w for w in want.split("|") if w in failed] or (["setUp"] if "setUp" in failed else [])
-    status = "KILLED" if hit else "SURVIVED"
-    killed += bool(hit)
-    print(f"{status}: {label} -> named: {want}; failing: {sorted(failed)}")
-print(f"{killed}/{len(ROWS)} killed")
-sys.exit(0 if killed == len(ROWS) else 1)
+LENDER_MATCH = "test/*/*Lender*"
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import mutlib  # the shared runner: a harness error is an ERROR (exit 1), never a kill; killed = a named test failed
+mutlib.main("morpho-lender", ROWS, sys.argv[1:], mutlib.solar(LENDER_MATCH, "solar-d1lend-mut"))

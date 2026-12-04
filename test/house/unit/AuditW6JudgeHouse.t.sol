@@ -126,6 +126,10 @@ contract W6HLedgerStub {
         reporting = rep;
     }
 
+    function collectable() external pure returns (uint256) {
+        return type(uint256).max; // wave-7 L5: the in-kind cap, unbounded in this stub
+    }
+
     function ilkState(bytes32) external view returns (uint128, uint128, uint256, uint64, uint128) {
         return (0, 0, 0, 0, bad);
     }

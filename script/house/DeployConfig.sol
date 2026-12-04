@@ -826,8 +826,8 @@ library RobinhoodConfig {
     address internal constant PLANE_INTAKE_DELIVERY = 0xCE0E6a670AA75E161d02aca3C7F00B94cA428CCb;
 
     /// @notice The governance Safe on 4663: THE MAINNET SAFE'S ADDRESS, created on 4663 by the same factory, singleton,
-    /// initializer and salt (script/launch/Safe4663.s.sol: same owners and threshold, 2 of 3). It has NO CODE on
-    /// 4663 until the signers send Safe4663's two transactions; every launch path (launch.sh, DeployRobinhood) refuses a governor
+    /// initializer and salt (script/launch/SafeEverywhere.s.sol via `CONFIG=robinhood launch.sh safecreate`, 1207-LAUNCH: same
+    /// owners and threshold, 2 of 3). It has NO CODE on 4663 until governance sends its two transactions; launch.sh refuses a governor
     /// with no code, so nothing deploys against it before then, and an EOA can never be the governor.
     address internal constant GOVERNANCE_SAFE = 0xbeFd108085613662356aa26A2466Ad3426DA9C32;
 

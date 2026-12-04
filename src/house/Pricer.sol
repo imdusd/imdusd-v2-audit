@@ -43,10 +43,12 @@ import {FeedTraits} from "./feeds/FeedTraits.sol";
 ///    per epoch, and leads it by one epoch after a genuine fall. Borrowing still needs agreement. Other types keep the median
 ///    rule. A proven spot ABOVE the median sets `low = high` with no bound (it only shelters, until a newer block is proved);
 ///    a value reader must not take that as a price (PricerOracle refuses it, audit wave 5).
-///  - `borrow = min(low, cap)`: the price new debt, withdrawals and a charged rate change are measured
-///    at. `Parameters.cap` is a governed ceiling (0 = none). Only `borrow` is capped: liquidation health and liquidation
-///    prices use the uncapped `low`, and redemption the uncapped `payout`, so a ceiling below market can only refuse new
-///    borrowing; it can never make a position that is healthy at market liquidatable, nor shelter one that is not.
+///  - `borrow = min(low, cap)`: the price a borrow and a withdrawal that lowers the collateral ratio are measured at.
+///    `Parameters.cap` is a governed ceiling (0 = none). Only `borrow` is capped: a charged rate change's premium and a
+///    de-risking repay-and-withdraw are measured at `low` (neither is a borrow, so a cap cannot stop a borrower stepping
+///    back in the redemption order or reducing risk), liquidation health and liquidation prices use the uncapped `low`,
+///    and redemption the uncapped `payout`, so a ceiling below market can only refuse new borrowing; it can never make a
+///    position that is healthy at market liquidatable, nor shelter one that is not.
 contract Pricer {
     struct Quote {
         uint256 low;
@@ -56,7 +58,7 @@ contract Pricer {
         uint256 lull; // seconds of grace between mark and bite
         bool priced; // median (and NHI) fresh: liquidation, redemption, harvest may use it
         bool borrowable; // priced, legs agree, not depegged: new debt and withdrawals may use it
-        uint256 borrow; // min(low, Parameters.cap): the price new debt and withdrawals are measured at
+        uint256 borrow; // min(low, Parameters.cap): the price a borrow and a ratio-lowering withdrawal are measured at
         /// priced, the spot leg fresh and within `skew` of the median, and (a type with a live leg) the live pool fresh and
         /// not below `low` by more than `skew`. Two readers: the standing bid (failing it sends a liquidation to the
         /// caller path, so pushing the pool away can only make the sleeve stand aside), and a charged rate change, which needs

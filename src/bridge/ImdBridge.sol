@@ -132,8 +132,9 @@ interface IMintableBurnable {
 /// would remove the Safe's window). LOOSENING (raise C or B, shorten D) only through the timelock; TIGHTENING (lower C or
 /// B, lengthen D) also instantly by the governor (`tighten`), which bumps the path's settings version: a SET_DELAY
 /// names the version it was proposed against, so one proposed before a tightening is refused when applied. A claim is claimable at queuedAt + the path's D AT CLAIM TIME: a
-/// lengthening applies to claims already queued (it never shortens a wait), and a shortening, being timelocked, applies
-/// to them only after 48h. A lowered C stops instant mints at once (what was used still counts). NOTHING THAT UNBLOCKS A
+/// lengthening applies to claims already queued (it never shortens a wait); a SHORTENING is accepted only on a PAUSED
+/// path, at propose and at apply (wave-7 judge C14: applied by anyone at a forger's moment it would free every claim queued
+/// within the old D at once), so every claim it shortens was in front of the Safe for 48 h or more. A lowered C stops instant mints at once (what was used still counts). NOTHING THAT UNBLOCKS A
 /// PACKET FREES INSTANT ROOM (audit wave 5; a review before wave 5b: the class, by lzReceive's revert reasons): every path-level block is
 /// lifted only by a timelocked path act, and each of them restarts the allowance EMPTY (refilling at C per day): UNPAUSE
 /// (PathPaused), ANY SET_PATH on a set path (OnlyPeer; RateLimited at a closed, lowered or shortened limit), a SET_DELAY
@@ -144,7 +145,7 @@ interface IMintableBurnable {
 /// bridge: a meter not started is EMPTY, and it starts empty at the first act or message after acceptance (until then a
 /// message queues, and claims revert in the mint), whatever the order of SET_BRIDGE and the path. Not a block:
 /// RateLimited at an unchanged limit (the limiter's own refill: the
-/// instant cap's normal rate applies); Unconfigured cannot return after launch; ZeroAmount/BelowMinimum never pass. `tighten` never reverts on a set path (audit wave 5): each field lands at the tighter of its argument and what stands,
+/// instant cap's normal rate applies); Unconfigured cannot return after launch; BelowMinimum (zero included) never passes. `tighten` never reverts on a set path (wave 5 M1): each field lands at the tighter of its argument and what stands,
 /// so no one can make the Safe's signed act fail by applying a matured SET_DELAY first; a breaker lowered below what its
 /// window holds trips the path (audit wave 5). The window counts what QUEUED, cancelled claims included (a cancel refunds
 /// nothing, like the inbound limit), so a lowered B may trip on claims the Safe already cancelled (a review of the wave-5 fixes).
@@ -395,7 +396,6 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     error WeakConfig(uint8 reason);
     error PathOpen(uint32 eid);
     error NotEnoughNative(uint256 msgValue);
-    error ZeroAmount();
     error BelowMinimum(uint256 amount, uint256 minimum);
     /// @notice A path whose send or receive library is not pinned with this OApp's own checked ULN config (audit wave 4).
     error Unconfigured(uint32 eid);
@@ -511,7 +511,8 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
         if (paused[p.dstEid]) revert PathPaused(p.dstEid);
         if (!configured[sendLibrary[p.dstEid]][p.dstEid]) revert Unconfigured(p.dstEid);
         (uint256 amount, uint256 delivered) = _split(p.dstEid, p.amountLD);
-        if (delivered == 0) revert ZeroAmount(); // a zero send is log spam and used to snap the window
+        // review F7: a zero send is log spam and used to snap the window; MIN_AMOUNT > 0 refuses it here (a review, FR2: its own
+        // ZeroAmount check was folded in for size, the same refusal before anything is consumed)
         if (delivered < MIN_AMOUNT) revert BelowMinimum(delivered, MIN_AMOUNT);
         if (delivered < p.minAmountLD) revert SlippageExceeded(delivered, p.minAmountLD);
         _consume(outbound[p.dstEid], p.dstEid, delivered);
@@ -565,9 +566,8 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
             revert OnHold(origin.srcEid, origin.nonce, until);
         }
         uint256 amount = uint256(message.amountSD()) * CONVERSION;
-        // audit wave 4: a zero-amount message never executes (no peer of ours sends one), so it consumes no honest nonce
-        if (amount == 0) revert ZeroAmount();
-        // A peer of ours never sends under MIN_AMOUNT, so a smaller message is forged: it reverts and consumes no nonce.
+        // A peer of ours never sends under MIN_AMOUNT, so a smaller message is forged: it reverts and consumes no nonce. This also
+        // refuses a zero-amount message (wave 4 H2; its own ZeroAmount check was folded in here for size, wave-7 panel 5).
         if (amount < MIN_AMOUNT) revert BelowMinimum(amount, MIN_AMOUNT);
         _consume(inbound[origin.srcEid], origin.srcEid, amount);
         address to = message.sendTo().bytes32ToAddress();
@@ -702,12 +702,14 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     function hold(uint32 srcEid, uint64 nonce) external onlyGovernor {
         bytes32 sender = peers[srcEid];
         HoldRecord storage h = holds[srcEid][sender][nonce];
-        // a review of the wave-5 fixes: a nonce held before, or with nothing executable stored (executed by anyone, empty, NIL, no peer),
+        // round 2 P2-2: a nonce held before, or with nothing stored (executed by anyone, empty, no peer),
         // is left as it is without a revert, so a stranger's execute cannot revert the Safe's batch [hold, pause]; the
         // HoldPlaced event is the Safe's confirmation that a hold was placed
         if (h.until != 0) return;
         bytes32 stored = endpoint.inboundPayloadHash(address(this), srcEid, sender, nonce);
-        if (sender == bytes32(0) || stored == bytes32(0) || stored == NIL_PAYLOAD_HASH) return;
+        // Wave-7 judge L5: NIL is held like any stored hash (DVNs can store NIL over their own waiting replay and the replay
+        // back after the Safe's hold): nothing verified over a held NIL runs until a RELEASE names a payload.
+        if (sender == bytes32(0) || stored == bytes32(0)) return;
         uint64 until = uint64(block.timestamp + HOLD_TIME);
         (h.payloadHash, h.until) = (stored, until);
         emit HoldPlaced(srcEid, sender, nonce, stored, until);
@@ -721,7 +723,9 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// runs at that nonce, the honest twin at its own nonce is untouched (it runs, at once if it fits), and the honest
     /// peer's next message at that nonce runs (as a claim) with no further act. A SECOND replay verified over a nonce already
     /// dropped: RELEASE that nonce with hash 0 again (wave-6 swarm J2): a DROP over a DROP closes the nonce to every payload
-    /// until a RELEASE names the honest one. The proposal is accepted on a nonce never held (wave-6 swarm J1: a stranger
+    /// until a RELEASE names the honest one; so does a DROP on a nonce already closed or released to a named payload (wave-7
+    /// judge M1: a DROP never reopens a nonce), and so does a DROP over a hold bound to the endpoint's NIL (a review, FR2:
+    /// a held NIL already refuses every real payload; the DROP keeps it so). The proposal is accepted on a nonce never held (wave-6 swarm J1: a stranger
     /// executing the replay first cannot revert the Safe's batch [hold, pause, propose(DROP)]). TIMING (round 2 P3): the RELEASE must be
     /// PROPOSED within 24 h of the hold (72 h hold - 48 h timelock) with the slot free; if the hold ends first, the replay
     /// runs as a CLAIM (a review before wave 5b), to be cancelled within D.
@@ -1008,7 +1012,9 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
             if (h == NIL_PAYLOAD_HASH || (h != 0 && holds[eid][sender][nonce].until == 0)) revert BadPayload();
         } else if (kind == UNCANCEL) {
             (, uint32 eid, bytes32 guid) = abi.decode(payload, (uint8, uint32, bytes32));
-            if (claims[eid][guid].state != CLAIM_CANCELLED) revert BadPayload();
+            // Wave-7 judge L3: any claim that exists (the apply is a no-op unless it is cancelled), so a stranger applying a
+            // matured UNCANCEL in front cannot revert the Safe's incident batch [cancelClaim, pause, propose(UNCANCEL)].
+            if (claims[eid][guid].state == 0) revert BadPayload();
         } else if (kind == RESET_BREAKER) {
             (, uint32 eid, uint256 trip) = abi.decode(payload, (uint8, uint32, uint256));
             // checked again at application: only the trip it names, and only while that trip stands
@@ -1021,15 +1027,20 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
             (, uint32 eid, uint256 cap, uint256 delay, uint256 breaker,, uint256 version) =
                 abi.decode(payload, (uint8, uint32, uint256, uint256, uint256, uint40, uint256));
             // checked again at application: a tightening in between bumped the version (no stale loosening)
-            if (eid == 0 || eid == localEid || version != breakers[eid].version) revert BadPayload();
+            Breaker storage b = breakers[eid];
+            if (eid == 0 || eid == localEid || version != b.version) revert BadPayload();
+            // Wave-7 judge C14: a SHORTER delay only on a paused path (checked at propose and at apply): `claim` reads D at
+            // claim time, so a matured shortening applied at a forger's moment would free every claim queued in the old D.
+            // Reopen by UNPAUSE or BATCH[SET_DELAY, UNPAUSE]: every claim queued before the pause was in front of the Safe >= 48 h.
+            if (delay < b.delay && !paused[eid]) revert PathOpen(eid);
             if (
                 delay < MIN_DELAY || delay > MAX_DELAY || cap % CONVERSION != 0 || breaker % CONVERSION != 0
-                    || cap / CONVERSION > type(uint64).max || breaker / CONVERSION > type(uint64).max
+                    || cap > uint256(type(uint64).max) * CONVERSION || breaker > uint256(type(uint64).max) * CONVERSION
             ) revert OutOfBounds();
         } else if (kind == UNPAUSE) {
             (, uint32 eid) = abi.decode(payload, (uint8, uint32));
-            // a review of the wave-5 fixes: only a paused path (an UNPAUSE of an open one reopens nothing and would empty its allowance)
-            if (!paused[eid]) revert PathOpen(eid);
+            // round 2 P3 / wave-7 judge L4: on an open path the apply is a no-op (it would empty the allowance and reopen nothing);
+            // accepted here, so a stranger applying a matured reopening in front cannot revert the Safe's [hold, pause, propose].
             if (block.number < receiveGraceUntil[eid]) revert GraceRunning(eid, receiveGraceUntil[eid]);
             for (uint256 i; i < batch.length; ++i) {
                 if (_changesPath(batch[i], eid)) revert UnpauseWithChange(eid);
@@ -1180,8 +1191,14 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
             // (a review before wave 5b: 2 = only the payload that was held is refused at that nonce, for good; any other runs, as a claim)
             // Wave-6 swarm J2: a DROP over a DROP (a second replay verified over a nonce already dropped) CLOSES the nonce:
             // bound to hash 1, which no payload has, so nothing runs there until a RELEASE names the honest payload.
+            // Wave-7 judge M1: a DROP on any ENDED record (until 1: closed, or released to a named payload) closes it too, so a
+            // DROP never loosens a nonce (it was a toggle: a third DROP, or a DROP after RELEASE(h), reopened it to the replay).
+            // A review (FR2, L5 x M1): a DROP over a NIL-bound hold closes the nonce too: the held NIL already refused every
+            // real payload, and (NIL, 2) would refuse NIL only, letting the replay the Safe meant to drop run as a claim.
             HoldRecord storage r = holds[eid][sender][nonce];
-            (r.payloadHash, r.until) = h != bytes32(0) ? (h, uint64(1)) : r.until == 2 ? (bytes32(uint256(1)), uint64(1)) : (r.payloadHash, uint64(2));
+            (r.payloadHash, r.until) = h != bytes32(0)
+                ? (h, uint64(1))
+                : r.until != 0 && (r.until < 3 || r.payloadHash == NIL_PAYLOAD_HASH) ? (bytes32(uint256(1)), uint64(1)) : (r.payloadHash, uint64(2));
             emit HoldReleased(eid, sender, nonce, h);
         } else if (kind == UNCANCEL) {
             (, uint32 eid, bytes32 guid) = abi.decode(payload, (uint8, uint32, bytes32));
@@ -1206,6 +1223,7 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
             _setDelay(eid, cap, delay, breaker, cancelFrom);
         } else {
             (, uint32 eid) = abi.decode(payload, (uint8, uint32));
+            if (!paused[eid]) return;
             paused[eid] = false;
             // audit wave 5: a reopened path's instant allowance starts EMPTY and refills at its cap per INSTANT_WINDOW, so
             // packets verified but not executed while it was closed (a forged stockpile) queue as visible claims when

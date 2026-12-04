@@ -15,6 +15,7 @@ import {SeatJoin} from "../../../src/house/seats/SeatJoin.sol";
 import {IImdAgentAdapter} from "../../../src/house/seats/SeatAccount.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {ReachGate} from "../../utils/ReachGate.sol";
 
 contract SeatHandler is Test {
     bytes32 constant SEAT = "SEAT";
@@ -71,6 +72,8 @@ contract SeatHandler is Test {
             uint256 room = (ledger.position(_pid(SEAT, who)).collateral + 1e18) * median.value() * ethFeed.value() / 1e36 * 1e18 / 2.5e18;
             uint256 have = ledger.debtOf(_pid(SEAT, who));
             uint256 add = room > have + 100e18 ? bound(debt, 0, room - have) : 0;
+            // half the pledges borrow close to the room (90-100%), so a fall can make them liquidatable
+            if (add != 0 && (debt >> 128) % 2 == 1) add = (room - have) - (room - have) * ((debt >> 8) % 10) / 100;
             if (have == 0 && add < 100e18) add = 0;
             try ledger.open(SEAT, 0, Adjust(1e18, int256(add), 0.08e18, 0, 0, false, type(uint256).max, address(0))) {
                 ok_pledge++;
@@ -96,7 +99,9 @@ contract SeatHandler is Test {
     }
 
     function movePrice(uint256 wei_) external {
-        uint256 v = bound(wei_, 0.5e18, 3e18);
+        // two moves in three are a fall into the liquidation range (a pledge borrows at most 40% of the seat), or the
+        // campaign never opens an auction to take
+        uint256 v = wei_ % 3 != 0 ? bound(wei_ >> 2, 0.5e18, 1.4e18) : bound(wei_, 0.5e18, 3e18);
         median.set(v);
         spot.set(v);
     }
@@ -106,16 +111,24 @@ contract SeatHandler is Test {
         _fresh();
     }
 
+    /// the first liquidatable seat position from user `u` on (one fixed user rarely is).
     function liquidate(uint256 u) external {
-        try liquidator.liquidate(_pid(SEAT, _u(u))) {
-            ok_open++;
-        } catch {}
+        for (uint256 k; k < users.length; ++k) {
+            try liquidator.liquidate(_pid(SEAT, _u(u + k))) {
+                ok_open++;
+                return;
+            } catch {}
+        }
     }
 
     function take(uint256 u, uint256 wait) external {
-        address who = _u(u);
-        (, uint40 at,,,,,,) = join.auctions(_pid(SEAT, who));
-        if (at == 0) return;
+        // the first open auction from user `u` on
+        address who;
+        for (uint256 k; k < users.length && who == address(0); ++k) {
+            (, uint40 at_,,,,,,) = join.auctions(_pid(SEAT, _u(u + k)));
+            if (at_ != 0) who = _u(u + k);
+        }
+        if (who == address(0)) return;
         vm.warp(vm.getBlockTimestamp() + bound(wait, 0, 7 hours));
         _fresh();
         uint256 need = join.price(_pid(SEAT, who)) * (ledger.position(_pid(SEAT, who)).collateral / 1e18);
@@ -131,7 +144,7 @@ contract SeatHandler is Test {
 }
 
 /// @notice The supply equation and seat custody hold with seats in the system.
-contract SeatInvariantsTest is SeatSystem {
+contract SeatInvariantsTest is SeatSystem, ReachGate {
     bytes32 constant ETH = "ETH";
     SeatHandler handler;
     MockSeatNFT nft;
@@ -196,6 +209,15 @@ contract SeatInvariantsTest is SeatSystem {
         assertEq(seatJoin.totalSupply(), held * 1e18, "units == seats");
         (, uint128 c,,,) = ledger.ilkState(SEAT);
         assertEq(seatJoin.balanceOf(address(seatJoin)), c, "pool");
+    }
+
+    /// the campaign must open an auction and take one (ReachGate: over the whole campaign, each at least once).
+    function afterInvariant() public {
+        string[] memory names = new string[](2);
+        uint256[] memory counts = new uint256[](2);
+        (names[0], counts[0]) = ("liquidate", handler.ok_open());
+        (names[1], counts[1]) = ("take", handler.ok_take());
+        _reach("SEAT", names, counts, 2);
     }
 
     function test_seatHandlerNotHollow() public {

@@ -6,18 +6,19 @@ import {LenderHandler} from "../utils/LenderHandler.sol";
 import {MarketParams, Position} from "../../src/vendor/morpho/IMorpho.sol";
 import {MockERC20} from "../utils/Mocks.sol";
 import {MockStockOracle} from "../utils/MockMorpho.sol";
+import {ReachGate} from "../utils/ReachGate.sol";
 
 /// @notice Lender invariants (I1-I6) under every actor in any order: allocator and Safe in any governance
 /// order, strangers settling / pulling / applying, outside suppliers, a borrower, a hostile outside liquidator creating bad
 /// debt, our liquidator, interest and fee changes, time, the hub freezing the lender, donations, and a fourth market whose
 /// oracle the attacker sets to anything (a hostile market approved by mistake).
-contract LenderInvariantsTest is LenderBase {
+contract LenderInvariantsTest is LenderBase, ReachGate {
     LenderHandler h;
 
     function setUp() public override {
         super.setUp();
         MockERC20 evilStock = new MockERC20("EVIL", 18);
-        MockStockOracle evilOracle = new MockStockOracle(address(evilStock), address(usd), address(morpho), PX);
+        MockStockOracle evilOracle = _mockOracle(address(evilStock), address(usd));
         MarketParams memory evil = MarketParams(address(usd), address(evilStock), address(evilOracle), address(irm), LLTV);
         _seed(evil);
         _approve(evil, 20_000e18);
@@ -36,12 +37,24 @@ contract LenderInvariantsTest is LenderBase {
         h = new LenderHandler(usd, hub, mm, irm, lender, liq, list, os, [governor, allocator, operator, treasury]);
         targetContract(address(h));
         bytes4[] memory sel = new bytes4[](1);
-        sel[0] = LenderHandler.act.selector;
+        sel[0] = LenderHandler.actHashed.selector; // an internal review: hashed seeds + the liquidation band (see LenderHandler)
         targetSelector(FuzzSelector(address(h), sel));
     }
 
     function invariant_I1toI6_noPropertyBrokenByAnyAction() public view {
         assertEq(h.violations(), 0, h.lastViolation());
+    }
+
+    /// the campaign must liquidate without bad debt and by our own liquidator (ReachGate: over the whole campaign, each at
+    /// least once); an outsider's bad-debt liquidation is counted and logged only (about 10 in 128 runs: too few to gate).
+    function afterInvariant() public {
+        string[] memory names = new string[](4);
+        uint256[] memory counts = new uint256[](4);
+        (names[0], counts[0]) = ("liqNoBadDebt", h.okLiqNoBad());
+        (names[1], counts[1]) = ("ourLiquidation", h.okOurLiq());
+        (names[2], counts[2]) = ("liqBadDebt", h.okBadDebt());
+        (names[3], counts[3]) = ("bandMoves", h.okBand());
+        _reach("LENDER", names, counts, 2);
     }
 
     /// forge-config: default.fuzz.runs = 128

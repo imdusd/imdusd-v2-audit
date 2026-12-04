@@ -3,11 +3,12 @@ pragma solidity 0.8.38;
 
 import {FixedBase} from "../utils/FixedBase.sol";
 import {FixedHandler} from "../utils/FixedHandler.sol";
+import {ReachGate} from "../utils/ReachGate.sol";
 
 /// @notice Fixed-loan invariants (I1-I8) under every actor in any order: three borrowers, payers, buyers,
 /// strangers forfeiting / closing / applying matured proposals, the Safe in any governance order on the spoke and on the hub,
 /// vault donations, hold stamps, reserve gifts, covers and time.
-contract FixedInvariantsTest is FixedBase {
+contract FixedInvariantsTest is FixedBase, ReachGate {
     FixedHandler h;
 
     function setUp() public override {
@@ -25,12 +26,22 @@ contract FixedInvariantsTest is FixedBase {
         h = new FixedHandler(usd, hub, fl, imd, simd, governor, treasury, [alice, carol, dave]);
         targetContract(address(h));
         bytes4[] memory sel = new bytes4[](1);
-        sel[0] = FixedHandler.act.selector;
+        sel[0] = FixedHandler.actHashed.selector; // an internal review: hashed seeds (the dictionary starves most kinds of `act`)
         targetSelector(FuzzSelector(address(h), sel));
     }
 
     function invariant_I1toI7_noPropertyBrokenByAnyAction() public view {
         assertEq(h.violations(), 0, h.lastViolation());
+    }
+
+    /// the campaign must reach every time-gated money path (ReachGate: over the whole campaign, each at least once).
+    function afterInvariant() public {
+        string[6] memory n = ["extend", "forfeit", "takePart", "takeAll", "close", "gateWarp"];
+        uint8[6] memory k = [5, 6, 8, 10, 11, 26];
+        string[] memory names = new string[](6);
+        uint256[] memory counts = new uint256[](6);
+        for (uint256 i; i < 6; ++i) (names[i], counts[i]) = (n[i], h.ok(k[i]));
+        _reach("FIXED", names, counts, 5); // gateWarp: logged only
     }
 
     /// forge-config: default.fuzz.runs = 128

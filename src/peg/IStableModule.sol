@@ -47,7 +47,7 @@ interface IStableModule {
     /// RETURNS 0 WITH NOTHING MOVED (no imdUSD taken, no stable sent) when the leg's vault refused the pull this exit needed
     /// and idle alone cannot serve it as asked (size or `minOut`): the refusal's halt of the leg's minting stands (wave-6
     /// stable J0). Integrators must read `out == 0` as "nothing happened", not as a fill. A pull that fails while the call
-    /// had less than the module's PULL_GAS (5,000,000) left reverts `PullGas` instead (a review before wave 7): resend with more gas.
+    /// had less than the module's PULL_GAS (5,250,000) left reverts `PullGas` instead (a review before wave 7): resend with more gas.
     function redeem(address stable, uint256 amountIn, uint256 minOut, address to) external returns (uint256 out);
     /// @notice Re-read the leg's feed and freeze flag (closes minting, or runs the reopen clock), report a shortfall, and pay
     /// the module's hub row loss with held imdUSD and this leg's owned value (what `settleLoss()` did; removed for size).
@@ -64,8 +64,9 @@ interface IStableModule {
     // reserve = idle + vault; liquid = (frozen ? 0 : idle) + vaultLiquid (test/utils/StableKit.sol StableViews).
     /// @notice The most imdUSD `redeem` takes for this stable now (the cost of the whole liquid reserve).
     function maxRedeem(address stable) external view returns (uint256);
-    /// @notice The most imdUSD `mint` gives for this stable now (0 while the leg is closed).
-    function maxMint(address stable) external view returns (uint256);
+    // `maxMint(stable)` was removed for size (wave-7 panel-2 fixes): off chain it is 0 unless `mintOpen(stable)`, else the
+    // least of hub.room(module), leg.cap - leg.minted, the daily bucket's room (dailyCap - dayUsed decayed at dailyCap a day
+    // since dayAt), each plus held imdUSD above hub.lossOf(module) for the first (test/utils/StableKit.sol StableViews.maxMint).
     /// @notice The spoke's own estimate, in imdUSD, of what backs its outstanding (hub obligation d). Never read on chain.
     function assets() external view returns (uint256);
 }

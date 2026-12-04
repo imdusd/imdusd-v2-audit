@@ -125,6 +125,24 @@ contract AuditW1HarvestTest is Test {
         ids[0] = id;
     }
 
+    /// An internal review (a survivor of the core mutation list, `_blendMark`). PROPERTY: a deposit made while the
+    /// mark lags the rate (the harvest skipped: unpriced) is not harvested for yield it never earned: only the shares held
+    /// while the rate rose pay the yield.
+    function test_depositWhileUnpricedEarnsNoPastYield() public {
+        vm.prank(alice);
+        uint256 id = ledger.open(SUSDC, 0, Adjust(4_000e18, 2_000e18, 0.06e18, 0, 0, false, type(uint256).max, address(0)));
+        usdcRate.set(1.1e18);
+        vm.warp(block.timestamp + 2 hours); // the feed is stale: the deposit's harvest is skipped and the mark lags
+        vm.prank(alice);
+        ledger.adjust(id, Adjust(4_000e18, 0, 0, 0, 0, false, type(uint256).max, address(0)));
+        assertEq(ledger.position(id).collateral, 8_000e18, "deposited; nothing harvested yet");
+        usdcFeed.set(1.1e18);
+        uint256 t0 = susdc.balanceOf(address(treasury));
+        ledger.harvest(SUSDC, _ids(id));
+        uint256 yieldOfOld = uint256(4_000e18) * 0.1e18 / 1.1e18; // the first 4,000 shares' yield from 1.0 to 1.1
+        assertApproxEqAbs(susdc.balanceOf(address(treasury)) - t0, yieldOfOld, 2, "the old shares' yield only");
+    }
+
     /// wstETH (0.9 x mat > 1: the harvest RAISES the ratio): healthy once its own yield lands, so not liquidatable.
     function test_wsteth_healthyAfterPendingHarvestIsNotLiquidated() public {
         vm.prank(alice);

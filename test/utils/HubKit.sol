@@ -61,9 +61,16 @@ contract HostileSpoke is TestSpoke, IERC3156FlashBorrower {
 
     constructor(MinterHub hub_) TestSpoke(hub_) {}
 
+    /// @dev Brackets each call of `run`, so a reader of recorded logs can drop the logs of a call that reverted (forge 1.8.3
+    /// keeps a reverted frame's events in `vm.getRecordedLogs()`, later versions drop them: HubHandler reads both the same).
+    event CallBegin();
+    event CallEnd(bool ok);
+
     function run(Call[] memory calls) public returns (uint256 ok) {
         for (uint256 i; i < calls.length; ++i) {
+            emit CallBegin();
             (bool s, bytes memory ret) = calls[i].target.call(calls[i].data);
+            emit CallEnd(s);
             if (s) ok |= 1 << i;
             if (i == calls.length - 1) lastReturn = ret;
         }

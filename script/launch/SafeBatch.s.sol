@@ -238,20 +238,20 @@ abstract contract SafeBatch is LaunchBase {
             "FL: a SET_TERMS or SET_LIMITS is pending (anyone may apply it once matured, in front of this file, and revert it whole, ",
             "the lower included). Apply it once matured (anyone) or cancel it (the Safe), then rebuild FL; a lower that cannot wait ",
             "goes alone: lowerLendPrice(p) as its own Safe transaction"));
-        Tx[] memory t = new Tx[](2);
-        t[0] = Tx(address(f), abi.encodeCall(f.lowerLendPrice, (uint128(p))));
-        // A review before wave 7: the affirm binds the numbers in force after the lower (lend price, terms, limits as read now). FlGate
-        // refuses to build while a change that would move them is pending, so no apply in front can revert this
-        // file. Never batch `applyPending` with an affirm (anyone applies; a stranger's apply in front would revert the batch).
-        t[1] = Tx(address(f), abi.encodeCall(f.affirm, (keccak256(abi.encode(uint128(p), f.terms(), f.limits())))));
+        // Wave-7 panel 3 judge L2 (P6): ONE call, `lowerAndAffirm(p, h)`: the lower always lands; the affirm only if the numbers in
+        // force after it are the ones hashed here. A SET_TERMS / SET_LIMITS proposed while this file is being signed (FlGate is
+        // read at build only) and applied in front by anyone then skips the affirm (event AffirmSkipped) instead of reverting the
+        // lower with it. Never batch `applyPending` with an affirm (anyone applies; the Safe affirms what it read).
+        Tx[] memory t = new Tx[](1);
+        t[0] = Tx(address(f), abi.encodeCall(f.lowerAndAffirm, (uint128(p), keccak256(abi.encode(uint128(p), f.terms(), f.limits())))));
         uint256 at = vm.getBlockTimestamp();
         _exec(t);
         require(f.lendPrice() == p && f.affirmedAt() == at && f.issuedSinceAffirm() == 0 && f.pendingKinds() & 2 == 0, "simulated: FL");
         require(f.paused() || f.openRoom() != 0, "simulated: nothing could be borrowed after FL (bucket, surge or hub room)");
         _write(dir, "FL", at, "Fixed loans: lend price and affirm", string.concat(
-            "FixedLoans.lowerLendPrice(", vm.toString(p), " = imdUSD per IMD, 18 decimals; drops a pending raise) then affirm(configHash ",
+            "FixedLoans.lowerAndAffirm(", vm.toString(p), " = imdUSD per IMD, 18 decimals, always lowered, drops a pending raise; configHash ",
             vm.toString(keccak256(abi.encode(uint128(p), f.terms(), f.limits()))),
-            " = these numbers; reverts ConfigChanged if any applied change lands first: rebuild). Instant. New loans stay open ",
+            " = these numbers: if an applied change lands first the affirm is skipped (AffirmSkipped), rebuild an affirm). Instant. New loans stay open ",
             vm.toString(uint256(f.limits().affirmEvery) / 1 days), " days; issuable now ", vm.toString(f.openRoom() / 1e18), " imdUSD."
         ), t);
     }

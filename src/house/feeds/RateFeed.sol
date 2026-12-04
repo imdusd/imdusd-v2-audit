@@ -94,7 +94,8 @@ contract RateFeed is IFeed {
     function latestValue() external view returns (uint256 value, uint64 updatedAt) {
         uint256 r = rate();
         (uint256 u, uint64 at) = underlying.latestValue();
-        if (r == 0 || u == 0) return (0, 0);
+        // wave-7 panel 3 judge L1: a product too large to compute reads as no value (fail closed), never a revert
+        if (r == 0 || u == 0 || r > type(uint256).max / u) return (0, 0);
         return (r * u / 1e18, at);
     }
 
@@ -119,7 +120,10 @@ contract RateFeed is IFeed {
     /// @notice The capped rate times the underlying's attested value (FeedTraits.attested): what this feed would read with
     /// no clamp on the underlying. The rate is read live, as in `latestValue`.
     function attested() external view returns (uint256) {
-        return rate() * FeedTraits.attested(underlying) / 1e18;
+        uint256 r = rate();
+        uint256 u = FeedTraits.attested(underlying);
+        if (u != 0 && r > type(uint256).max / u) return 0; // wave-7 judge L1: too large reads as no attested value
+        return r * u / 1e18;
     }
 
     function maxAge() external view returns (uint256) {

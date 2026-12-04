@@ -524,10 +524,11 @@ contract StableModuleTest is StableBase {
         assertEq(mod.redeem(USDS, 11_000e18, 0, alice), 0);
         assertEq(usd.balanceOf(alice), held);
         assertTrue(mod.leg(1).halted, "the refusal halted the leg");
-        // Within idle (priced on idle after the failed pull): paid, at a fee above the quote's.
+        // Within idle (priced on idle after the failed pull, the refusal cut the vault's share to 0): paid as quoted. Audit suite
+        // An internal review: the views price a cut leg on idle too (before, the quote still counted the vault and promised more).
         (uint256 quoted,) = mod.quoteRedeem(USDS, 10_010e18);
         uint256 out = _redeem(alice, USDS, 10_010e18);
-        assertLt(out, quoted, "priced on the idle part once the vault refused");
+        assertEq(out, quoted, "priced on the idle part once the vault refused, and so is the quote");
         assertGt(out, uint256(10_010e18) * 1000 / 1005 - 1, "at most f_max");
         assertTrue(_backed(USDS));
     }

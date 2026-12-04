@@ -94,7 +94,9 @@ contract Parameters is ParametersBase {
         if (msg.sender != wirer) revert Unauthorized();
         if (sealed_) revert Sealed();
         if (!exists(ilk)) revert UnknownIlk();
-        if (k > MAX_DEPTH_K || otherChop > 1e18) revert OutOfBounds();
+        // A review (FR5; the deployer is an attacker until sealed): the same bound as SET_OTHER_IMD, so a wrong genesis
+        // value cannot make depthLine(), _depthNeed() and every SET_OTHER_IMD apply (`otherImdLines * (1e18 + chop)`) panic
+        if (k > MAX_DEPTH_K || otherChop > 1e18 || otherLines > type(uint128).max) revert OutOfBounds();
         (depthIlk, depthK, depthCap, otherImdLines, otherImdChop) = (ilk, k, depth, otherLines, otherChop);
         emit DepthRuleSet(ilk, k, depth);
         emit OtherImdSet(otherLines, otherChop);

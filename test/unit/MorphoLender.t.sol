@@ -75,7 +75,7 @@ contract MorphoLenderTest is LenderBase {
     function test_L2_approveRefusesEveryBadMarket() public {
         MockERC20 other = new MockERC20("X", 18);
         MockERC20 tok = new MockERC20("T", 18);
-        MockStockOracle o = new MockStockOracle(address(tok), address(usd), address(morpho), PX);
+        MockStockOracle o = _mockOracle(address(tok), address(usd));
         // not created in Morpho
         _refuse(MarketParams(address(usd), address(tok), address(o), address(irm), LLTV));
         // created, but no dead deposit / dead borrow
@@ -83,13 +83,14 @@ contract MorphoLenderTest is LenderBase {
         morpho.createMarket(bare);
         _refuse(bare);
         // wrong loan token
-        MockStockOracle o2 = new MockStockOracle(address(tok), address(other), address(morpho), PX);
+        MockStockOracle o2 = _mockOracle(address(tok), address(other));
         MarketParams memory wrongLoan = MarketParams(address(other), address(tok), address(o2), address(irm), LLTV);
         morpho.createMarket(wrongLoan);
         _refuse(wrongLoan);
         // wrong loan token behind an oracle that claims ours, with the dead legs in place
-        MockStockOracle liar = new MockStockOracle(address(tok), address(usd), address(morpho), PX);
-        MarketParams memory otherLoan = MarketParams(address(other), address(tok), address(liar), address(irm), 0.945e18);
+        MockStockOracle liar = _mockOracle(address(tok), address(usd));
+        // (LLTV 0.915: inside the JUMP rule APPROVE also checks, so only the loan token refuses it; an internal review)
+        MarketParams memory otherLoan = MarketParams(address(other), address(tok), address(liar), address(irm), 0.915e18);
         other.mint(address(this), 1e18);
         tok.mint(address(this), 10e18);
         other.approve(address(seeder), 1e18);
@@ -101,7 +102,7 @@ contract MorphoLenderTest is LenderBase {
         morpho.createMarket(noIrm);
         _refuse(noIrm);
         // an oracle that is not this market's StockOracle (another token), with the dead legs in place
-        MockStockOracle o3 = new MockStockOracle(address(other), address(usd), address(morpho), PX);
+        MockStockOracle o3 = _mockOracle(address(other), address(usd));
         MarketParams memory wrongOracle = MarketParams(address(usd), address(tok), address(o3), address(irm), 0.86e18);
         tok.mint(address(this), 10e18);
         _seedWith(wrongOracle);
@@ -255,7 +256,7 @@ contract MorphoLenderTest is LenderBase {
         oracle[0].set(40e36);
         uint256 floatBefore = usd.balanceOf(address(liq));
         vm.prank(operator);
-        (uint256 seized, uint256 repaid) = liq.liquidate(mp[0], alice, 100e18, 0, 0, 10_000e18);
+        (uint256 seized, uint256 repaid) = liq.liquidate(mp[0], alice, 100e18, 0, 10_000e18);
         assertEq(seized, 100e18);
         assertEq(floatBefore - usd.balanceOf(address(liq)), repaid, "paid from the float");
         assertEq(stock[0].balanceOf(address(liq)), 100e18, "seized stock stays with the liquidator");
@@ -545,28 +546,33 @@ contract MorphoLenderTest is LenderBase {
     function test_liquidator_onlyOperator_outputsOnlyOperatorAndTreasury() public {
         vm.prank(stranger);
         vm.expectRevert(StockLiquidator.NotOperator.selector);
-        liq.liquidate(mp[0], alice, 1, 0, 0, 1);
+        liq.liquidate(mp[0], alice, 1, 0, 1);
         vm.prank(stranger);
         vm.expectRevert(StockLiquidator.NotOperator.selector);
         liq.take(usd, 1);
         vm.prank(stranger);
         vm.expectRevert(StockLiquidator.NotGovernor.selector);
         liq.recover(usd, 1);
+        // the operator takes seized stock only, never the float (an internal review, the operator-key bound)
         vm.prank(operator);
+        vm.expectRevert(StockLiquidator.NotCollateral.selector);
         liq.take(usd, 1e18);
-        assertEq(usd.balanceOf(operator), 1e18);
+        stock[0].mint(address(liq), 1e18);
+        vm.prank(operator);
+        liq.take(stock[0], 1e18);
+        assertEq(stock[0].balanceOf(operator), 1e18);
         vm.prank(governor);
         liq.recover(usd, 1e18);
         assertEq(usd.balanceOf(treasury), 1e18);
     }
 
-    /// The liquidation goes through even if the oracle checkpoint fails or the market is not ours.
-    function test_liquidator_checkpointAndSettleCannotBlock() public {
+    /// The liquidation goes through even if the market is not ours (the settle is only tried).
+    function test_liquidator_settleCannotBlock() public {
         _supply(1, 10_000e18);
         _borrow(1, 100e18, 6_000e18);
         oracle[1].set(60e36);
         vm.prank(operator);
-        liq.liquidate(mp[1], alice, 10e18, 0, 12345, 10_000e18); // MockStockOracle has no checkpoint: tried, ignored
+        liq.liquidate(mp[1], alice, 10e18, 0, 10_000e18);
         assertEq(stock[1].balanceOf(address(liq)), 10e18);
     }
 

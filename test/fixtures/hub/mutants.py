@@ -1,20 +1,24 @@
 """Mutation check for the minter hub's tests (the build's mutation rows as a runnable list, plus the exoticUnbacked rule). Each row
 applies ONE textual change to src/hub/MinterHub.sol, runs the hub suites under Solar, and requires a named test to fail.
-Restores the file after each row (git checkout); last run before wave 7 (rows of a review before wave 7 added): 35/35 killed. Run from the repo root, in a worktree no other build is using:
+Restores the file after each row (git checkout). An internal review: runs through test/fixtures/mutlib.py, so a
+harness error is an ERROR (exit 1), never a kill, and every row names the test that must fail (earlier "N/N killed" lines from
+this list could not be told from a run where forge never ran). Run from the repo root, in a worktree no other build is using:
 python3 -I test/fixtures/hub/mutants.py"""
-import json, subprocess, sys
+import os, sys
 
 H = "src/hub/MinterHub.sol"
 ROWS = [
     ("P1 mint ignores the row cap", H, "if (_used(s) + amount > s.cap) revert OverCap();", "", "testFuzz_P1_noMintOverTheCap|test_P1_capUp"),
     ("P2 bad not counted against the cap", H, "return uint256(s.outstanding) + s.bad + s.covered;", "return uint256(s.outstanding) + s.covered;", "test_P2_reportedLossFreesNoRoom"),
-    ("A covered not counted against the cap (a review before wave 6)", H, "return uint256(s.outstanding) + s.bad + s.covered;", "return uint256(s.outstanding) + s.bad;", None),
+    ("A covered not counted against the cap (wave 6, the covered-row rule)", H, "return uint256(s.outstanding) + s.bad + s.covered;", "return uint256(s.outstanding) + s.bad;", 'testFuzz_P1toP16_everyActorAnyOrder|invariant_noPropertyBrokenByAnyAction'),
     ("A the reserve's cover frees the row's room", H, "        s.covered += uint128(paid);\n        totalBad -= uint128(paid);\n        totalCovered += uint128(paid);",
-     "        totalBad -= uint128(paid);\n        _less(s, paid);", None),
-    ("A restore mints nothing back into the reserve", H, "        if (fc != 0) token.mint(address(this), fc);", "", None),
-    ("A repayReserve lowers covered without pulling imdUSD", H, "        token.transferFrom(msg.sender, address(this), paid);\n    }", "    }", None),
+     "        totalBad -= uint128(paid);\n        _less(s, paid);", 'test_J2_reservePaidLossKeepsTheRowFrozen|testFuzz_P1toP16_everyActorAnyOrder'),
+    ("A restore mints nothing back into the reserve", H, "        if (fc != 0) token.mint(address(this), fc);", "", 'invariant_I3_supplyIdentity|test_P12_supplyIdentity'),
+    ("A repayReserve lowers covered without pulling imdUSD", H, "        token.transferFrom(msg.sender, address(this), paid);\n    }", "    }", 'test_P12_supplyIdentity|testFuzz_P1toP16_everyActorAnyOrder'),
     ("A RELEASE_COVERED not clamped at apply", H, "                if (amount > c) amount = c;\n", "", "test_A_releaseCoveredIsClampedAtApply"),
-    ("A lossOf leaves out covered", H, "            (bad, mark) = (uint256(s.bad) + s.covered, s.mark);", "            (bad, mark) = (uint256(s.bad), s.mark);", None),
+    ("A lossOf leaves out covered", H, "            (bad, mark) = (uint256(s.bad) + s.covered, s.mark);", "            (bad, mark) = (uint256(s.bad), s.mark);", 'test_J2_reservePaidLossKeepsTheRowFrozen|test_exoticLossBrakesOnlyPastReservePlusMargin'),
+    ("S12 freeze keeps the pending release", H, "        _clear(UNFREEZE | uint8(index));\n        _clear(RELEASE_COVERED | uint8(index));", "        _clear(UNFREEZE | uint8(index));", "test_freezeDropsAPendingRelease"),
+    ("S12 markLoss keeps the pending release", H, "        _clear(LOWER_MARK | uint8(index));\n        _clear(RELEASE_COVERED | uint8(index));", "        _clear(LOWER_MARK | uint8(index));", "test_markLossDropsAPendingRelease"),
     ("P3 no total check at mint", H, "if (tu > totalCap) revert OverTotal();", "", "test_P3_totals"),
     ("P3 no exotic check at mint", H, "if (eu > exoticCap) revert OverExotic();", "", "test_P3_totals"),
     ("P5 lowerCap leaves the pending loosening", H, "_clear(SET_CAP | uint8(index));\n        if (cap < s.cap) {", "if (cap < s.cap) {", "testFuzz_P5_instantLowersNeverRevertAndStick|test_P5_strangerAppliesTheRaiseJustBeforeTheLower"),
@@ -32,8 +36,8 @@ ROWS = [
     # Wave-6 swarm audit, panel 1 judge findings.
     ("J1 a spoke may mint into the hub's reserve", H, "        if (to == address(this)) revert BadConfig();\n", "", "test_J1_spokeCannotMintIntoTheReserve"),
     ("J0 apply reads the reserve of this instant", H, "        _check(payload, low < r ? low : r);", "        _check(payload, r);", "test_J0_spokeRoundTripCannotApplyAnExoticCapTheReserveDoesNotBack"),
-    ("J0 a cover does not lower the low-water mark", H, "            token.burn(address(this), burned + paid);\n            _fell();", "            token.burn(address(this), burned + paid);", "test_J0_spokeRoundTripCannotApplyAnExoticCapTheReserveDoesNotBack"),
-    ("J0 RELEASE_RESERVE does not lower the mark", H, "            token.transfer(treasury, amount);\n            _fell();", "            token.transfer(treasury, amount);", "test_J0_releaseInsideTheWindowLowersTheMark"),
+    ("J0 a cover does not lower the low-water mark", H, "            token.burn(address(this), burned + paid);\n            _fell(burned + paid);", "            token.burn(address(this), burned + paid);", "test_J0_spokeRoundTripCannotApplyAnExoticCapTheReserveDoesNotBack"),
+    ("J0 RELEASE_RESERVE does not lower the mark", H, "            token.transfer(treasury, amount);\n            _fell(amount);", "            token.transfer(treasury, amount);", "test_J0_releaseInsideTheWindowLowersTheMark"),
     ("J0 propose does not start the mark", H, "            reserveLow = reserve();\n", "", "test_J0_backedRaiseApplies_lateTopUpDoesNot"),
     ("J2 UNFREEZE ignores a reserve-paid loss", H, "if (s.bad != 0 || s.covered != 0 || s.mark != 0) revert BadConfig();", "if (s.bad != 0 || s.mark != 0) revert BadConfig();", "test_J2_reservePaidLossKeepsTheRowFrozen"),
     ("J3 the brake divides by circulating()", "src/LedgerBase.sol", "Math.mulDiv(token.feeBase(), params.unbackedBrake(), 1e18)", "Math.mulDiv(token.circulating(), params.unbackedBrake(), 1e18)", "test_J3_hubMintOneTransactionEarlierDoesNotLiftTheBrake"),
@@ -49,43 +53,16 @@ ROWS = [
     ("R1c feeBase reads a record of 0 as a real 0", "src/ImdUSD.sol", "return m == 0 || m > c ? c : m;", "return m > c ? c : m;", "test_known_R1c_recordZeroWindowCountsAFreshMintAtOnce"),
     ("R1 _noteStart: an all-zero record in bucket 0 is a record", "src/ImdUSD.sol", "        if (rb == b && rec != 0) {\n", "        if (rb == b) {\n", "test_bucketZero_firstNonZeroStartIsRecorded"),
     ("R1 _noteStart: an all-zero record is a previous bucket of 0", "src/ImdUSD.sol", "rb + 1 == b && rec != 0 ? (rec >> 112) & LOW_MASK : at", "rb + 1 == b ? (rec >> 112) & LOW_MASK : at", "test_bucketOne_emptyRecordIsNotAPreviousBucket"),
+    # Wave-7 panel 1 judge (AuditW7JudgeHub.t.sol, test/house/unit/AuditW7JudgeOtherImd.t.sol).
+    ("W7 L1 the mark falls TO the balance, not BY the outflow", H, "        reserveLow = low > out ? low - out : 0;", "        uint256 r = token.balanceOf(address(this)); if (r < low) reserveLow = r; out;", "test_L1_parkedMintDoesNotHideTheRelease|test_L1_coverOutflowLowersTheMarkToo"),
+    ("W7 L1 a cover outflow does not lower the mark", H, "            _fell(burned + paid);", "            _fell(0);", "test_L1_coverOutflowLowersTheMarkToo"),
+    ("W7 L2 a frozen row's restore mints back covered", H, "        if (s.frozen) fc = 0;\n", "", "test_L2_frozenExoticRowCannotLiftTheExoticCeilingWithRestore|test_L2_frozenExoticRowCannotMoveANonExoticLossUnderTheMargin|test_L2_frozenRestoreStillMovesBad"),
+    ("W7 L2 a frozen row's restore moves nothing (bad too)", H, "        if (s.frozen) fc = 0;", "        if (s.frozen) (fb, fc) = (0, 0);", "test_L2_frozenRestoreStillMovesBad"),
+    ("W7 info house SET_OTHER_IMD lines unbounded at propose", "src/house/ParametersRules.sol", " || lines > type(uint128).max) revert OutOfBounds();", ") revert OutOfBounds(); lines;", "test_info_setOtherImdThatCannotApplyIsRefusedAtPropose"),
     ("J4 RETIRE_SLEEVE_TOKEN validated as 2 words", "src/ParametersRules.sol", "(, address t,) = abi.decode(payload, (uint8, address, bool));", "(, address t) = abi.decode(payload, (uint8, address));", "test_J4_shortRetirePayloadIsRefusedAtPropose"),
 ]
 
-def run():
-    out = subprocess.run(["forge", "test", "--use", "solar", "--no-dynamic-test-linking", "--out", "/tmp/solar-d1hub-mut", "--cache-path",
-                          "/tmp/solar-d1hub-mut-cache", "--match-path",
-                          "{test/unit/MinterHub.t.sol,test/invariant/HubInvariants.t.sol,test/unit/GovernedByKindCancel.t.sol,test/unit/Core.t.sol,test/unit/AuditD1ExoticMargin.t.sol,test/unit/AuditD1ReserveOrder.t.sol,test/unit/AuditW6JudgeHub.t.sol,test/unit/AuditW6JudgeRetire.t.sol,test/unit/FixReviewD1BrakeRoundTrip.t.sol,test/unit/FixReview2D1BrakeRefill.t.sol,test/unit/FramingR1HubBrake.t.sol}",
-                          "--json"], capture_output=True, text=True)
-    failed = set()
-    try:
-        j = json.loads(out.stdout[out.stdout.index("{"):])
-        for suite in j.values():
-            for name, r in suite["test_results"].items():
-                if r["status"] != "Success":
-                    failed.add(name.split("(")[0])
-    except Exception:
-        return None
-    return failed
-
-killed = 0
-for (label, f, old, new, want) in ROWS:
-    src = open(f).read()
-    if src.count(old) != 1:
-        print(f"SKIP (pattern count {src.count(old)}): {label}")
-        continue
-    open(f, "w").write(src.replace(old, new))
-    try:
-        failed = run()
-    finally:
-        subprocess.run(["git", "checkout", "--", f])
-    if failed is None:
-        print(f"KILLED (does not compile): {label}")
-        killed += 1
-        continue
-    hit = sorted(failed) if want is None else [w for w in want.split("|") if w in failed]
-    status = "KILLED" if hit else "SURVIVED"
-    killed += bool(hit)
-    print(f"{status}: {label} -> failing: {sorted(failed)}", flush=True)
-print(f"{killed}/{len(ROWS)} killed")
-sys.exit(0 if killed == len(ROWS) else 1)
+HUB_MATCH = "{test/unit/MinterHub.t.sol,test/invariant/HubInvariants.t.sol,test/unit/GovernedByKindCancel.t.sol,test/unit/Core.t.sol,test/unit/AuditD1ExoticMargin.t.sol,test/unit/AuditD1ReserveOrder.t.sol,test/unit/AuditW6JudgeHub.t.sol,test/unit/AuditW6JudgeRetire.t.sol,test/unit/FixReviewD1BrakeRoundTrip.t.sol,test/unit/FixReview2D1BrakeRefill.t.sol,test/unit/FramingR1HubBrake.t.sol,test/unit/AuditW7JudgeHub.t.sol,test/house/unit/AuditW7JudgeOtherImd.t.sol,test/unit/AuditS12HubDrops.t.sol}"
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import mutlib  # the shared runner: a harness error is an ERROR (exit 1), never a kill; killed = a named test failed
+mutlib.main("hub", ROWS, sys.argv[1:], mutlib.solar(HUB_MATCH, "solar-d1hub-mut"))

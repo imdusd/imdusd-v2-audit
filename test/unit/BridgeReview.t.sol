@@ -547,7 +547,8 @@ contract BridgeReviewTest is TwoChains {
         SendParam memory p = SendParam(RH_EID, bytes32(uint256(uint160(alice))), 1e11, 0, "", "", ""); // dust only
         uint256 fee = homeEp.FEE();
         vm.prank(alice);
-        vm.expectRevert(ImdBridge.ZeroAmount.selector);
+        // A review (FR2, size): send's ZeroAmount was folded into BelowMinimum (MIN_AMOUNT > 0): the same refusal
+        vm.expectRevert(abi.encodeWithSelector(ImdBridge.BelowMinimum.selector, 0, 10e18));
         home.bridge.send{value: fee}(p, MessagingFee(fee, 0), alice);
     }
 

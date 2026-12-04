@@ -4,6 +4,7 @@ pragma solidity 0.8.38;
 import {HubBase} from "../utils/HubBase.sol";
 import {HubHandler} from "../utils/HubHandler.sol";
 import {MinterHub} from "../../src/hub/MinterHub.sol";
+import {ReachGate} from "../utils/ReachGate.sol";
 
 /// @notice The minter hub's invariants I1 to I7, on the whole system (hub, token, core Ledger, real Migrator) with every
 /// actor of the threat model live in the same run: three spokes of which one hostile (any call sequence, also from inside
@@ -13,10 +14,10 @@ import {MinterHub} from "../../src/hub/MinterHub.sol";
 /// The handler checks the per-action forms after EVERY call from the call's own logs (test/utils/HubHandler.sol) and
 /// records a broken one; the invariants below assert none was recorded and re-check the state forms from outside.
 /// Not in this run: a bridge (the per-chain identity with the hub term and a live bridge is BridgeInvariants').
-contract HubInvariantsTest is HubBase {
+contract HubInvariantsTest is HubBase, ReachGate {
     function setUp() public {
         _setUpHub();
-        bytes4[] memory sel = new bytes4[](20);
+        bytes4[] memory sel = new bytes4[](21);
         sel[0] = HubHandler.spokeMint.selector;
         sel[1] = HubHandler.spokeBurn.selector;
         sel[2] = HubHandler.spokeReport.selector;
@@ -37,6 +38,7 @@ contract HubInvariantsTest is HubBase {
         sel[17] = HubHandler.coreBorrow.selector;
         sel[18] = HubHandler.spokeRestore.selector;
         sel[19] = HubHandler.repay.selector;
+        sel[20] = HubHandler.releaseCovered.selector; // an internal review: the 48 h release lifecycle (0 in 128 runs before)
         targetContract(address(h));
         targetSelector(FuzzSelector(address(h), sel));
     }
@@ -95,6 +97,15 @@ contract HubInvariantsTest is HubBase {
         assertEq(usd.bridge(), address(0));
         for (uint256 i; i < hub.spokeCount(); ++i) assertFalse(usd.isMinter(_r(i).spoke));
         assertFalse(usd.isMinter(address(h)) || usd.isMinter(governor) || usd.isMinter(address(params)) || usd.isMinter(address(treasury)));
+    }
+
+    /// the campaign must release a covered loss through RELEASE_COVERED (ReachGate: over the whole campaign, at least once).
+    function afterInvariant() public {
+        string[] memory names = new string[](2);
+        uint256[] memory counts = new uint256[](2);
+        (names[0], counts[0]) = ("releaseCovered", h.okReleaseCovered());
+        (names[1], counts[1]) = ("report", h.okReport());
+        _reach("HUB", names, counts, 2);
     }
 
     /// Not hollow: a fixed walk through the handler really mints, burns, reports, covers, proposes, applies and lowers.

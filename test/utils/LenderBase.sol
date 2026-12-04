@@ -38,6 +38,7 @@ abstract contract LenderBase is Test {
     address bob = makeAddr("bob"); // outside supplier
     address outsider = makeAddr("outside liquidator");
     address operator = makeAddr("keeper operator");
+    address calendar = makeAddr("the chain's calendar");
     address feeTo = makeAddr("morpho fee recipient");
 
     ImdUSD usd;
@@ -62,7 +63,7 @@ abstract contract LenderBase is Test {
         irm.set(uint256(0.1e18) / 365 days); // 10% a year
         mm = new MockMorpho(address(irm), feeTo);
         morpho = IMorpho(address(mm));
-        lender = new MorphoLender(morpho, IMinterHub(address(hub)), treasury, governor, address(irm), allocator, true);
+        lender = new MorphoLender(morpho, IMinterHub(address(hub)), treasury, governor, address(irm), allocator, calendar);
         faucet = new TestSpoke(hub);
         MinterHub.NewSpoke[] memory list = new MinterHub.NewSpoke[](2);
         list[0] = MinterHub.NewSpoke(address(faucet), 1_000_000e18, false, 0);
@@ -77,7 +78,7 @@ abstract contract LenderBase is Test {
         faucet.mint(address(liq), 50_000e18); // the float
         for (uint256 i; i < N; ++i) {
             stock[i] = new MockERC20(string.concat("STK", vm.toString(i)), 18);
-            oracle[i] = new MockStockOracle(address(stock[i]), address(usd), address(morpho), PX);
+            oracle[i] = _mockOracle(address(stock[i]), address(usd));
             mp[i] = MarketParams(address(usd), address(stock[i]), address(oracle[i]), address(irm), LLTV);
             _seed(mp[i]);
             _approve(mp[i], 100_000e18);
@@ -93,6 +94,12 @@ abstract contract LenderBase is Test {
             }
             vm.stopPrank();
         }
+    }
+
+    /// @dev A mock StockOracle bound to this lender's governor and calendar (what APPROVE checks).
+    function _mockOracle(address tok, address loan) internal returns (MockStockOracle o) {
+        o = new MockStockOracle(tok, loan, address(morpho), PX);
+        o.bind(governor, calendar);
     }
 
     function _seed(MarketParams memory p) internal {

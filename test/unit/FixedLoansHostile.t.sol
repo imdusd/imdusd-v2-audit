@@ -78,9 +78,9 @@ contract FixedLoansHostileTest is Test {
             fl.affirm(h_);
         }
         bytes[8] memory inner = [
-            abi.encodeCall(fl.open, (1e24, 0)),
+            abi.encodeWithSignature("open(uint256,uint256)", uint256(1e24), uint256(0)), // overloaded since wave 7 (L3)
             abi.encodeCall(fl.repay, (1, MAX)),
-            abi.encodeCall(fl.extend, (1, MAX)),
+            abi.encodeWithSignature("extend(uint256,uint256)", uint256(1), MAX),
             abi.encodeCall(fl.forfeit, (1)),
             abi.encodeCall(fl.take, (2, 1, MAX)),
             abi.encodeCall(fl.close, (3)),

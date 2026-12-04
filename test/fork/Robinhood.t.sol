@@ -192,7 +192,7 @@ contract RobinhoodForkTest is RobinhoodFork {
         script.deployAs(c, deployer);
     }
 
-    /// The configured 4663 Safe (0xbeFd..., the mainnet Safe's address, script/launch/Safe4663.s.sol) has no code until its creation
+    /// The configured 4663 Safe (0xbeFd..., the mainnet Safe's address, 1207-LAUNCH; created by script/launch/SafeEverywhere.s.sol) has no code until its creation
     /// tx is sent: until then every deploy path refuses it.
     function test_anyDeployPathRefusesTheSafeBeforeItExists() public {
         vm.skip(RobinhoodConfig.GOVERNANCE_SAFE.code.length != 0); // the Safe exists on this fork: nothing to refuse

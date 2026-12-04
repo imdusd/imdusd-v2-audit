@@ -8,16 +8,14 @@ import {RobinhoodConfig} from "../../script/DeployConfig.sol";
 import {MockStockRegistry, MockStockToken} from "./StockMocks.sol";
 import {MockPhasedFeed, MockDecimals} from "./StockOracleMocks.sol";
 
-/// @notice One mock stock token, feed and calendar with a 24-hour oracle (`o24`) and a regular-hours oracle (`oReg`) on
-/// them, and the week of Fri 2026-10-16 to Wed 2026-10-21 (EDT, no holiday) as named instants.
+/// @notice One mock stock token, feed and calendar with two design-S oracles on them, `o` (SESSION_ROUNDS off) and `oS`
+/// (SESSION_ROUNDS on), JUMP 5%, and the week of Fri 2026-10-16 to Wed 2026-10-21 (EDT, no holiday) as named instants.
 abstract contract StockOracleBase is Test {
     uint256 internal constant SCALE = 1e28;
-    uint256 internal constant HOLD = 60 minutes;
-    uint256 internal constant BOUND = 1_000;
-    uint256 internal constant UP = 2_000;
-    uint256 internal constant DOWN = 3_500;
+    uint256 internal constant JUMP = 500;
     uint256 internal constant MAX_ANSWER = 1e13; // $100,000
     int256 internal constant P = 100e8; // $100
+    uint256 internal constant MIN_ANSWER = 10e8; // a tenth of P (the answer floor: a tenth of the level at deploy)
 
     address internal governor = makeAddr("safe");
     address internal morpho = makeAddr("morpho");
@@ -28,8 +26,8 @@ abstract contract StockOracleBase is Test {
     MockStockRegistry internal reg;
     MockStockToken internal token;
     MockDecimals internal loan;
-    StockOracle internal o24;
-    StockOracle internal oReg;
+    StockOracle internal o; // SESSION_ROUNDS off
+    StockOracle internal oS; // SESSION_ROUNDS on
 
     // Fri 2026-10-16 .. Wed 2026-10-21, New York = UTC-4
     uint256 internal FRI; // day number
@@ -63,11 +61,11 @@ abstract contract StockOracleBase is Test {
         reg = new MockStockRegistry();
         token = new MockStockToken("STK", reg);
         loan = new MockDecimals(18);
-        o24 = new StockOracle(_cfg(true));
-        oReg = new StockOracle(_cfg(false));
+        o = new StockOracle(_cfg(false));
+        oS = new StockOracle(_cfg(true));
     }
 
-    function _cfg(bool hours24) internal view returns (StockOracle.Config memory c) {
+    function _cfg(bool sessionRounds) internal view returns (StockOracle.Config memory c) {
         c = StockOracle.Config({
             token: address(token),
             loanToken: address(loan),
@@ -75,14 +73,12 @@ abstract contract StockOracleBase is Test {
             calendar: address(cal),
             morpho: morpho,
             governor: governor,
-            hours24: hours24,
-            hold: hours24 ? HOLD : 0,
-            bound: BOUND,
-            up: UP,
-            down: DOWN,
-            soft: DOWN, // no held region (the soft line cases: StockOracleSoftLine.t.sol)
+            sessionRounds: sessionRounds,
+            jump: JUMP,
             smallStep: 0.01e18,
-            maxAnswer: MAX_ANSWER
+            maxAnswer: MAX_ANSWER,
+            minAnswer: MIN_ANSWER,
+            pulse: address(0)
         });
     }
 
@@ -97,8 +93,8 @@ abstract contract StockOracleBase is Test {
     }
 
     /// @dev price() of `o`: (true, value in feed units) or (false, the revert selector).
-    function _try(StockOracle o) internal view returns (bool ok, uint256 v, bytes4 why) {
-        try o.price() returns (uint256 p) {
+    function _try(StockOracle x) internal view returns (bool ok, uint256 v, bytes4 why) {
+        try x.price() returns (uint256 p) {
             require(p % SCALE == 0, "scale");
             return (true, p / SCALE, bytes4(0));
         } catch (bytes memory err) {
@@ -106,15 +102,15 @@ abstract contract StockOracleBase is Test {
         }
     }
 
-    function _priced(StockOracle o) internal view returns (uint256 v) {
+    function _priced(StockOracle x) internal view returns (uint256 v) {
         bool ok;
         bytes4 why;
-        (ok, v, why) = _try(o);
+        (ok, v, why) = _try(x);
         if (!ok) revert(string.concat("unpriced: ", vm.toString(why)));
     }
 
-    function _unpriced(StockOracle o, bytes4 selector) internal view {
-        (bool ok, uint256 v, bytes4 why) = _try(o);
+    function _unpriced(StockOracle x, bytes4 selector) internal view {
+        (bool ok, uint256 v, bytes4 why) = _try(x);
         if (ok) revert(string.concat("priced: ", vm.toString(v)));
         assertEq(why, selector, "revert reason");
     }

@@ -205,7 +205,9 @@ contract ImdUSD is ERC20, ERC20Permit, ERC20FlashMint {
     /// Residual (claim, the fee-base rule): a round trip split over TWO transactions (burn in tx1, re-mint in tx2, bundleable in one
     /// block) is a fall that stood at tx2's start, so it lowers this figure (brakes sooner, raises redemption fees) for the
     /// rest of that bucket and the next (1-2 h). It costs the griefer one upfront fee (a repay is free) or the stable module's
-    /// exit and mint fees, and the capital. Safety over liveness: no rule built only from supply history tells "one holder
+    /// exit and mint fees, and the capital; through the two FEE-FREE routes (wave-7 panel 1 judge L3, L4) it costs gas only:
+    /// the Migrator (`toV1` then `toV2`, up to `Migrator.outstanding`) and the bridge (`send` then a claim or an inbound
+    /// delivery, up to a path's limits, while the path's `feeBps` is 0). Safety over liveness: no rule built only from supply history tells "one holder
     /// burns and re-mints" from "the market burns and a stranger mints".
     /// Bound, not a guarantee: debt held through the window is indistinguishable from any other debt, so the cost of a
     /// dilution is its upfront fee (7 days at the type's average rate) plus holding it 1-2 h across blocks with its price

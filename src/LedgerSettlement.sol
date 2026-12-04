@@ -95,7 +95,7 @@ contract LedgerSettlement is LedgerBase {
         _record(s, p, oldDebt, p.rate, debt - taken, p.rate);
         if (c.redeemable) _relist(ilk, id, oldDebt != 0, debt != taken, false, 0, 0);
         if (collateralOut != 0) Join(c.join).exit(to, collateralOut);
-        if (gross > collateralOut) Join(c.join).exit(treasury, gross - collateralOut);
+        if (gross > collateralOut) _toTreasury(Join(c.join), gross - collateralOut);
         if (taken != 0) emit Redeemed(id, ilk, taken, collateralOut);
     }
 
@@ -175,19 +175,35 @@ contract LedgerSettlement is LedgerBase {
 
         token.burn(payer, repaid);
         Join join = Join(c.join);
-        if (toTreasury != 0) join.exit(treasury, toTreasury);
+        if (toTreasury != 0) _toTreasury(join, toTreasury); // an internal review: a refused Treasury exit is held, never a revert
         if (toMarker != 0) _exitMarker(join, marker, toMarker);
         join.exit(payer, seized - toTreasury - toMarker);
         emit Liquidated(id, ilk, repaid, seized, bad);
     }
 
     /// @dev A marker the collateral token refuses (blocklisted, paused for it) must not freeze the
-    /// liquidation: its chip goes to the Treasury instead. (A helper keeps liquidatePosition's stack within solc's reach.)
+    /// liquidation: its chip goes to the Treasury instead, and if the token refuses the Treasury too it is held as owed
+    ///. (A helper keeps liquidatePosition's stack within solc's reach.)
     function _exitMarker(Join join, address marker, uint256 amount) private {
         try join.exit(marker, amount) {}
         catch {
-            join.exit(treasury, amount);
+            _toTreasury(join, amount);
         }
+    }
+
+    /// @notice Pay out collateral held for the Treasury in `join` (`owedToTreasury`; an internal review:
+    /// the owed rule). Called by anyone: ALL of it goes to the Treasury (`to` and `amount` are ignored), the retry once the
+    /// token sends there again. Called by the Treasury (its 48 h timelocked payout, `Treasury._apply` with the Join as the
+    /// asset): `amount` of it goes to `to`, the address the Safe chose, for a Treasury the token will not pay at all.
+    /// Nothing owed: nothing happens (so no call reaches an address that is not one of this Ledger's Joins).
+    function payOwed(address join, address to, uint256 amount) external onlyLedger nonReentrant {
+        uint256 owed = owedToTreasury[join];
+        if (msg.sender != treasury) (to, amount) = (treasury, owed);
+        if (amount > owed) revert ExcessRepayment();
+        if (amount == 0) return;
+        owedToTreasury[join] = owed - amount;
+        Join(join).exit(to, amount);
+        emit OwedPaid(join, to, amount);
     }
 
 

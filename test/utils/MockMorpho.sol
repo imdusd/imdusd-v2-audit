@@ -285,12 +285,16 @@ contract MockIrm {
 /// @notice A stock-oracle stand-in: `price()` = the set price, or reverts when unpriced; the `StockOracle` reads the
 /// lender checks at approval.
 contract MockStockOracle {
-    uint256 public constant VERSION = 1;
+    uint256 public constant VERSION = 2; // design S (StockOracle.VERSION)
     address public token;
     address public loanToken;
     address public morpho;
     uint256 public px;
     bool public unpriced;
+    // what MorphoLender's APPROVE binds (an internal review): set by `bind`
+    address public governor;
+    address public calendar;
+    uint256 public JUMP = 500;
 
     constructor(address token_, address loanToken_, address morpho_, uint256 px_) {
         (token, loanToken, morpho, px) = (token_, loanToken_, morpho_, px_);
@@ -298,6 +302,14 @@ contract MockStockOracle {
 
     function set(uint256 p) external {
         px = p;
+    }
+
+    function bind(address governor_, address calendar_) external {
+        (governor, calendar) = (governor_, calendar_);
+    }
+
+    function setJump(uint256 j) external {
+        JUMP = j;
     }
 
     function setUnpriced(bool u) external {

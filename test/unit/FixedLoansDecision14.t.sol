@@ -168,13 +168,15 @@ contract FixedLoansDecision14Test is FixedBase {
         fl.applyPending(3);
         vm.prank(governor);
         fl.lowerLendPrice(0.45e18); // the debt left would be ~38.6
+        // Wave-7 panel 3 judge L4: each set is judged whole: under the affirmed numbers (no pay-down at the affirmed price, 60 >=
+        // the affirmed minimum) and under those in force (paid down to ~38.6 >= the applied minimum of 10) the extension passes,
+        // so it is not refused for a mix of the two (was TooSmall: 38.6 against the affirmed 50). The loan keeps the higher
+        // minimum, clamped to its debt (never a minimum above its own debt, W5).
         vm.prank(alice);
-        vm.expectRevert(FixedLoans.TooSmall.selector);
         fl.extend(id, MAX);
-        _affirm(); // the Safe affirms the minimum of 10
-        vm.prank(alice);
-        fl.extend(id, MAX);
-        assertEq(fl.loan(id).minDebt, 10e18);
+        FixedLoans.Loan memory l = fl.loan(id);
+        assertLt(l.debt, 50e18, "paid down to the lower price");
+        assertEq(l.minDebt, l.debt, "the higher minimum, clamped to the debt left");
     }
 
     /// Liveness: the last affirm + ITS affirmEvery. A shorter affirmEvery applied does not close extensions early; a longer one

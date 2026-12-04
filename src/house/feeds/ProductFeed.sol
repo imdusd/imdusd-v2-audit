@@ -23,7 +23,9 @@ contract ProductFeed is IFeed {
     function latestValue() external view returns (uint256 value, uint64 updatedAt) {
         (uint256 va, uint64 ta) = a.latestValue();
         (uint256 vb, uint64 tb) = b.latestValue();
-        if (va == 0 || vb == 0) return (0, 0);
+        // wave-7 panel 3 judge L1 (P7 / C9): a product too large to compute reads as no value (fail closed, as a leaf reads an
+        // extreme price stale), never a revert: a reverting quote read as "no price" let the edge sleeve skip its first loss
+        if (va == 0 || vb == 0 || va > type(uint256).max / vb) return (0, 0);
         return (va * vb / 1e18, ta < tb ? ta : tb);
     }
 
@@ -49,6 +51,7 @@ contract ProductFeed is IFeed {
     function attested() external view returns (uint256) {
         uint256 va = FeedTraits.attested(a);
         uint256 vb = FeedTraits.attested(b);
+        if (vb != 0 && va > type(uint256).max / vb) return 0; // wave-7 judge L1: too large reads as no attested value
         return va * vb / 1e18;
     }
 

@@ -25,7 +25,7 @@ contract AuditD1ExoticMarginTest is HubBase {
         vm.prank(governor);
         params.propose(abi.encode(k, MARGIN));
         vm.warp(vm.getBlockTimestamp() + 48 hours - 1);
-        vm.expectRevert();
+        vm.expectPartialRevert(bytes4(keccak256("TooEarly(uint256)")));
         params.applyPending(k); // a raise waits 48 h
         _pass(1);
         params.applyPending(k);
@@ -109,7 +109,7 @@ contract AuditD1ExoticMarginTest is HubBase {
         uint256 maxM = params.MAX_EXOTIC_MARGIN();
         uint8 k = params.SET_EXOTIC_MARGIN();
         vm.prank(governor);
-        vm.expectRevert();
+        vm.expectRevert(bytes4(keccak256("OutOfBounds()")));
         params.propose(abi.encode(k, maxM + 1));
     }
 }

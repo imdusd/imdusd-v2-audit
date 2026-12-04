@@ -71,6 +71,8 @@ contract AuditW5BridgeTightenRaceTest is W5Bridge {
         cap0 = bound(cap0, 0, 1e9) * 1e18;
         b0 = bound(b0, 0, 1e9) * 1e18;
         d0 = bound(d0, uint256(1 hours), uint256(7 days));
+        vm.prank(safe);
+        rh.pause(HOME); // wave-7 judge C14: a shortening needs the path paused (at propose and at apply)
         _governRh(_setDelayP(cap0, d0, b0, cut0));
         uint32 v0 = _version();
         vm.prank(safe);
@@ -89,6 +91,8 @@ contract AuditW5BridgeTightenRaceTest is W5Bridge {
         capP = bound(capP, 0, 1e9) * 1e18;
         bP = bound(bP, 0, 1e9) * 1e18;
         dP = bound(dP, uint256(1 hours), uint256(7 days));
+        vm.prank(safe);
+        rh.pause(HOME); // wave-7 judge C14: a shortening needs the path paused (at propose and at apply)
         _proposeRh(_setDelayP(capP, dP, bP, cutP));
         _warp(48 hours);
         vm.prank(attacker);

@@ -21,10 +21,12 @@ import {IFeed} from "./interfaces/IFeed.sol";
 ///    deposits (`priced = false`). Refusing to act is the only safe answer to not knowing a price (v1).
 ///  - A depegged stablecoin (pegAggregator below pegFloor) stops borrowing only; it is valued at the
 ///    reading, never at $1, and stays liquidatable.
-///  - `borrow = min(low, cap)`: the price new debt, withdrawals and a charged rate change are measured
-///    at. `Parameters.cap` is a governed ceiling (0 = none). Only `borrow` is capped: liquidation health and liquidation
-///    prices use the uncapped `low`, and redemption the uncapped `payout`, so a ceiling below market can only refuse new
-///    borrowing; it can never make a position that is healthy at market liquidatable, nor shelter one that is not.
+///  - `borrow = min(low, cap)`: the price a borrow and a withdrawal that lowers the collateral ratio are measured at.
+///    `Parameters.cap` is a governed ceiling (0 = none). Only `borrow` is capped: a charged rate change's premium and a
+///    de-risking repay-and-withdraw are measured at `low` (neither is a borrow, so a cap cannot stop a borrower stepping
+///    back in the redemption order or reducing risk), liquidation health and liquidation prices use the uncapped `low`,
+///    and redemption the uncapped `payout`, so a ceiling below market can only refuse new borrowing; it can never make a
+///    position that is healthy at market liquidatable, nor shelter one that is not.
 contract Pricer {
     struct Quote {
         uint256 low;
@@ -33,7 +35,7 @@ contract Pricer {
         uint256 mat; // 1e18
         bool priced; // median fresh: liquidation, redemption, harvest may use it
         bool borrowable; // priced, legs agree, not depegged: new debt and withdrawals may use it
-        uint256 borrow; // min(low, Parameters.cap): the price new debt and withdrawals are measured at
+        uint256 borrow; // min(low, Parameters.cap): the price a borrow and a ratio-lowering withdrawal are measured at
         /// priced, the spot leg fresh and within `skew` of the median. Two readers: the standing bid (failing it
         /// sends a liquidation to the caller path), and a charged rate change, which needs both `borrowable` and `agree`.
         bool agree;

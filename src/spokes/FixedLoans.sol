@@ -196,6 +196,7 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
     event TermsSet(Terms terms);
     event LimitsSet(Limits limits);
     event Affirmed();
+    event AffirmSkipped(bytes32 signed, bytes32 inForce);
     event PausedSet(bool paused);
 
     constructor(
@@ -225,9 +226,18 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
 
     // ---------------------------------------------------------------- borrow
 
+    /// @notice `open` bound to the numbers the borrower read (wave-7 panel 3 judge L3, P3): reverts ConfigChanged unless
+    /// `expect == configHash()`, so nobody can apply a change and execute the Safe's signed affirm in front of her and bind
+    /// her to a term, grace or sale curve she was not quoted (`minOut` bounds only the price and the fee).
+    function open(uint256 shares, uint256 minOut, bytes32 expect) external returns (uint256) {
+        if (expect != configHash()) revert ConfigChanged();
+        return open(shares, minOut);
+    }
+
     /// @notice Pledge `shares` for a new loan of `convertToAssets(shares) x lendPrice` imdUSD; the fee is kept out of it and
-    /// the rest, at least `minOut`, sent to the caller. The only function that issues debt.
-    function open(uint256 shares, uint256 minOut) external nonReentrant returns (uint256 id) {
+    /// the rest, at least `minOut`, sent to the caller. The only function that issues debt. Takes the numbers in force: a
+    /// borrower who must not be bound to terms changed in front of her calls `open(shares, minOut, configHash())`.
+    function open(uint256 shares, uint256 minOut) public nonReentrant returns (uint256 id) {
         _live();
         if (shares == 0) revert ZeroAmount();
         if (shares > type(uint128).max) revert BadConfig();
@@ -294,7 +304,7 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
     /// old, whatever was applied since; mints nothing. Debt above what the collateral would be lent at that price is burned
     /// here from the caller with no collateral released (`repay` releases in proportion, so it can never bring a loan back
     /// under a lowered price). The caller pays that and the fee on the debt left, at most `maxPay` together.
-    function extend(uint256 id, uint256 maxPay) external nonReentrant returns (uint256 paid) {
+    function extend(uint256 id, uint256 maxPay) public nonReentrant returns (uint256 paid) {
         if (paused) revert IsPaused();
         (uint256 liveUntil, uint128 lend, Terms memory t, uint96 minDebt) = extendTerms();
         if (lend == 0 || block.timestamp > liveUntil) revert PriceStale();
@@ -308,16 +318,23 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
         if (l.expiry - block.timestamp > _window(t.term)) revert ExtendTooEarly();
         if (l.extensions >= t.maxExtensions) revert TooManyExtensions();
         uint256 debt = l.debt;
-        uint256 fits = Math.mulDiv(IShareRate(address(collateral)).convertToAssets(l.shares), lend, 1e18);
+        uint256 assets = IShareRate(address(collateral)).convertToAssets(l.shares);
+        // Wave-6 W5: the minimum is checked on EVERY extension (paid down or not), as at `open`. Wave-7 panel 3 judge L4 (C12):
+        // against each set WHOLE, not a mix of their fields: refused only if the extension fails under the last affirmed numbers
+        // (paid down to their price, their minimum) or under the numbers in force (theirs), so an apply in front refuses it only
+        // for the numbers it brings, as the affirm of them would.
+        uint256 dA = Math.min(debt, Math.mulDiv(assets, _affirmedPrice, 1e18));
+        uint256 dC = Math.min(debt, Math.mulDiv(assets, lendPrice, 1e18));
+        if (dA < _affirmedMinDebt || dC < _limits.minDebt) revert TooSmall();
+        uint256 fits = Math.mulDiv(assets, lend, 1e18);
         uint256 over = debt > fits ? debt - fits : 0;
         if (over != 0) {
             debt = fits;
             l.debt = uint128(debt);
             openDebt -= uint128(over);
         }
-        // a review before wave 6: the minimum in force is checked on EVERY extension (paid down or not), as at `open`: a loan under a raised
-        // minimum cannot extend (it repays in full or ends at expiry), and so never takes a minimum above its own debt.
-        if (debt < minDebt) revert TooSmall();
+        // the loan keeps the higher minimum, never one above its own debt (paid down to the lower price, it may be under it)
+        if (minDebt > debt) minDebt = uint96(debt);
         uint256 fee = Math.mulDiv(debt, t.feeBps, 10_000, Math.Rounding.Ceil);
         paid = over + fee;
         if (paid > maxPay) revert MaxPay();
@@ -332,6 +349,13 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
         token.transferFrom(msg.sender, address(this), paid);
         if (over != 0) hub.burn(over);
         _payFee(fee);
+    }
+
+    /// @notice `extend` bound to the numbers the borrower read (wave-7 panel 3 judge L3): reverts ConfigChanged unless
+    /// `expect == extendHash()`, the numbers this extension would use (a signed affirm executed in front changes them).
+    function extend(uint256 id, uint256 maxPay, bytes32 expect) external returns (uint256) {
+        if (expect != extendHash()) revert ConfigChanged();
+        return extend(id, maxPay);
     }
 
     // ---------------------------------------------------------------- the end of a loan: anyone
@@ -424,6 +448,12 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
         minDebt = _limits.minDebt > _affirmedMinDebt ? _limits.minDebt : _affirmedMinDebt;
     }
 
+    /// @notice keccak256(abi.encode(lend, t, minDebt)) of `extendTerms()`: what `extend(id, maxPay, expect)` binds.
+    function extendHash() public view returns (bytes32) {
+        (, uint128 lend, Terms memory t, uint96 minDebt) = extendTerms();
+        return keccak256(abi.encode(lend, t, minDebt));
+    }
+
     function terms() external view returns (Terms memory) {
         return _terms;
     }
@@ -486,6 +516,10 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
 
     /// @notice Lower the lend price at once to min(current, `p`), dropping a pending raise. 0 is final.
     function lowerLendPrice(uint128 p) external onlyGovernor {
+        _lower(p);
+    }
+
+    function _lower(uint128 p) internal {
         _clear(SET_LEND_PRICE);
         if (p < lendPrice) {
             lendPrice = p;
@@ -531,12 +565,31 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
     /// an affirm built for the numbers AFTER the apply passes whoever applied first, so no stranger's apply can revert it.
     function affirm(bytes32 h) external onlyGovernor {
         if (h != configHash()) revert ConfigChanged();
+        _affirm();
+    }
+
+    function _affirm() internal {
         (affirmedAt, issuedSinceAffirm) = (uint40(block.timestamp), 0);
         // the extension rule: what extensions keep using through applies until the next affirm
         (_affirmedPrice, _affirmedMinDebt, _affirmedEvery) = (lendPrice, _limits.minDebt, _limits.affirmEvery);
         _affirmedLast = uint40(block.timestamp);
         _affirmedTerms = _terms;
         emit Affirmed();
+    }
+
+    /// @notice The FL Safe file in one call (wave-7 panel 3 judge L2, P6): lower the lend price as `lowerLendPrice(p)` does
+    /// (always), then affirm only if `h == configHash()` after the lower. A SET_TERMS / SET_LIMITS that matured while the file
+    /// was being signed and that a stranger applies in front no longer reverts the lower with the affirm: the lower lands, the
+    /// affirm is skipped (`AffirmSkipped`; new loans stay closed until the Safe affirms what is in force).
+    function lowerAndAffirm(uint128 p, bytes32 h) external onlyGovernor returns (bool affirmed) {
+        _lower(p);
+        bytes32 now_ = configHash();
+        if (h != now_) {
+            emit AffirmSkipped(h, now_);
+            return false;
+        }
+        _affirm();
+        return true;
     }
 
     /// @notice What `affirm` binds: keccak256(abi.encode(lendPrice, terms, limits)) in force now.
@@ -571,8 +624,11 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
     /// Safe read): a raised price, new terms or new limits lend only once the Safe has looked at them, and a stranger's apply in
     /// front of an `open` makes it revert PriceStale instead of binding the caller to terms she was not quoted. The extension rule:
     /// `extend` does not read `affirmedAt`; it keeps the last affirmed numbers where they are more conservative and their term
-    /// (P13, P14), so an apply never closes it and two extensions can never be bought in one transaction across a SET_TERMS
-    /// apply. Exits (repay, forfeit, take, close) never read `affirmedAt` or the affirmed numbers.
+    /// (P13, P14), so an apply never closes it and an apply alone never lets two extensions be bought in one transaction.
+    /// KNOWN (wave-7 panel 3 judge info, C5): the Safe's signed AFFIRM of a widened term, executed by the borrower between two
+    /// of her own extends, buys both in one transaction; bounded as one extension under the new term (the time left after both
+    /// is at most the new term + its window; each pays its fee, counts against maxExtensions, at min(lend, affirmed) price), and
+    /// only from a term under 3 days. Exits (repay, forfeit, take, close) never read `affirmedAt` or the affirmed numbers.
     function _apply(bytes memory payload) internal override {
         affirmedAt = 0;
         uint8 kind = abi.decode(payload, (uint8));

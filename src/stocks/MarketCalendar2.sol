@@ -12,8 +12,8 @@ import {Governed} from "../Governed.sol";
 ///    2026-07-03 and 2026-09-07).
 ///  - regular session: 09:30 to 16:00 (13:00 on an early-close day), inside the window.
 /// `session(ts)` classifies an instant as REGULAR, EXTENDED (in a window, outside the regular session) or CLOSED, and gives
-/// the last regular close at or before it: the instant whose MEDIAN CLOSE (the answers held over its last 30 min) the oracle
-/// bounds every price against.
+/// the last regular close at or before it, the day's regular open and the window's start. Design S prices only
+/// in a REGULAR session and keeps no close anchor: a CLOSED day has no price at all (no borrow, no liquidation).
 ///
 /// WHAT IS COMPUTED AND WHAT IS DATA (as `MarketCalendar`, whose arithmetic, table and governance this keeps):
 ///  - COMPUTED: weekdays and US daylight saving time (second Sunday of March to first Sunday of November).
@@ -24,8 +24,11 @@ import {Governed} from "../Governed.sol";
 ///    US may change the rule; an oracle cannot be patched).
 ///
 /// GOVERNANCE CAN ONLY MOVE TIME, NEVER A PRICE:
-///  - `closeDay` (governor, no delay): close a weekday from today to 3 days ahead whose regular session has not ended. It
-///    only removes priced time. A regular close that has happened is never undone by it.
+///  - `closeDay` (governor, no delay): close a weekday from today to 3 days ahead whose regular session has NOT STARTED (an
+///    internal review, the closeDay rule: under design S a closed day unprices every stock market at once, so a session
+///    under way is never cut short: no compromised Safe can stop today's liquidations). It only removes priced time before
+///    it begins. It drops a pending SET_DAYS that lists the day as open or early-close, so nothing anyone applies re-opens it
+///    (wave-7 judge L5).
 ///  - SET_DAYS / SET_OFFSETS (48 h timelock): only for days strictly after today (UTC), whose window has therefore not
 ///    begun: no window that has begun, and no close that has happened, is ever reclassified by the timelock.
 contract MarketCalendar2 is Governed {
@@ -220,13 +223,29 @@ contract MarketCalendar2 is Governed {
 
     // ---------------------------------------------------------------- governance
 
-    /// @notice Close a weekday at once (governor): an unscheduled closure announced at short notice. From today to
-    /// `FAST_CLOSE_DAYS` ahead, and only while the day's regular session has not ended, so it removes priced time and never
-    /// undoes a close that has happened (every later price is bounded against that close's standing answer).
+    /// @notice Close a weekday at once (governor): an unscheduled closure announced at short notice (they are announced before
+    /// the open). From today to `FAST_CLOSE_DAYS` ahead, and only while the day's regular session has not STARTED (an internal review,
+    /// the closeDay rule): design S prices only in a regular session, so closing a session under way would stop every stock
+    /// market's liquidations at once. A halt that starts mid-session is the exchange's; the feeds go quiet.
     function closeDay(uint32 day) external onlyGovernor {
-        uint8 status = dayStatus[day];
-        uint256 close = uint256(day) * 1 days + offsetOf(day) + (status == EARLY_CLOSE ? EARLY_SEC : CLOSE_SEC);
-        if (block.timestamp >= close || day > block.timestamp / 1 days + FAST_CLOSE_DAYS) revert BadDay(day);
+        uint256 open = uint256(day) * 1 days + offsetOf(day) + OPEN_SEC;
+        if (block.timestamp >= open || day > block.timestamp / 1 days + FAST_CLOSE_DAYS) revert BadDay(day);
+        // wave-7 judge L5: drop a pending SET_DAYS that lists this day with another status, so no stranger's `applyPending`
+        // re-opens it (every instant tightening drops the proposal that would undo it; an unrelated proposal stays)
+        if (pendingEta != 0) {
+            bytes memory pl = pending;
+            if (abi.decode(pl, (uint8)) == SET_DAYS) {
+                (, uint8 st, uint32[] memory list) = abi.decode(pl, (uint8, uint8, uint32[]));
+                if (st != CLOSED_DAY) {
+                    for (uint256 i; i < list.length; ++i) {
+                        if (list[i] == day) {
+                            _cancelPending();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         _set(day, CLOSED_DAY);
     }
 

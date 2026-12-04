@@ -200,8 +200,8 @@ contract BridgeInboundDelayTest is W4Bridge {
         bytes32 k = _key(i);
         bytes memory p = abi.encode(uint8(13), HOME, k);
         vm.prank(safe);
-        vm.expectRevert(ImdBridge.BadPayload.selector); // still pending: nothing to restore
-        rh.propose(p);
+        vm.expectRevert(ImdBridge.BadPayload.selector); // no such claim
+        rh.propose(abi.encode(uint8(13), HOME, keccak256("no claim")));
         vm.prank(safe);
         rh.cancelClaim(HOME, k); // a mistake
         vm.prank(safe);
@@ -216,9 +216,14 @@ contract BridgeInboundDelayTest is W4Bridge {
         assertEq(rh.queued(), big);
         _claimAs(makeAddr("anyone"), i);
         assertEq(rhTok.balanceOf(alice), big);
+        // wave-7 judge L3: an UNCANCEL of an existing claim that is not cancelled is accepted and applies as a no-op (so a
+        // stranger's apply in front cannot revert the Safe's incident batch): it restores nothing
         vm.prank(safe);
-        vm.expectRevert(ImdBridge.BadPayload.selector); // claimed: nothing to restore
         rh.propose(p);
+        vm.warp(vm.getBlockTimestamp() + 48 hours);
+        rh.applyPending();
+        assertEq(rh.queued(), 0, "nothing restored");
+        assertEq(rhTok.balanceOf(alice), big, "nothing minted twice");
     }
 
     /// D7: the limiter is metered at receipt, so it bounds what can queue; a cancel does not refund it.

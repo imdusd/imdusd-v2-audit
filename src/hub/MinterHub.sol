@@ -103,7 +103,8 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     /// @notice The lowest reserve since the pending SET_EXOTIC_CAP / RELEASE_RESERVE was proposed (wave-6 hub J0). Their
     /// apply judges the reserve legs against min(this, the reserve now), so imdUSD that sits in the reserve only around the
     /// apply (a spoke minting from its own room and taking it back out as a covered loss in one transaction) backs nothing.
-    /// Written at the first of the two to be proposed and lowered on every reserve outflow (a cover, RELEASE_RESERVE).
+    /// Written at the first of the two to be proposed and lowered BY every reserve outflow (a cover, RELEASE_RESERVE; wave-7
+    /// judge L1), so it is the reserve that stood at the propose less what left since, whatever was parked around it.
     uint256 public reserveLow;
 
     error NotSpoke();
@@ -206,7 +207,8 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     /// @inheritdoc IMinterHub
     /// @dev A spoke's own claim that `amount` of its reported loss is backed again: bad_s first (no imdUSD moves: the supply
     /// it counted is backed by the spoke again), then covered_s, for which the hub mints into its OWN reserve what the reserve
-    /// burned. used_s and every total are unchanged, so no room opens and no cap is passed; frozen or not. A spoke is trusted
+    /// burned (not while the row is frozen: wave-7 judge L2). used_s and every total are unchanged, so no room opens and no
+    /// cap is passed. A spoke is trusted
     /// for what backs its outstanding (P8 holds: nothing here raises used_s). StableModule uses it for a recovered leg.
     function restore(uint256 amount) external nonReentrant returns (uint256 moved) {
         (uint256 i, Spoke storage s) = _spoke();
@@ -215,6 +217,11 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
         uint256 c = s.covered;
         uint256 rest = amount - fb;
         uint256 fc = rest < c ? rest : c;
+        // wave-7 panel 1 judge L2: a FROZEN row's restore never mints back into the reserve (only its bad goes back to
+        // outstanding): the mint-back is imdUSD nobody paid, and parked in the reserve it lifted the exotic ceiling and moved a
+        // non-exotic loss under the core's exotic margin past the row's room. A frozen row clears covered loss by
+        // `repayReserve` or the Safe's RELEASE_COVERED.
+        if (s.frozen) fc = 0;
         moved = fb + fc;
         if (moved == 0) return 0;
         (s.bad, s.covered) = (uint128(b - fb), uint128(c - fc));
@@ -375,9 +382,12 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     }
 
     /// @notice Stop a row's mints at once. Its cap number, its burns and its loss reports are untouched. UNFREEZE is 48 h.
+    /// Drops a pending UNFREEZE and a pending RELEASE_COVERED of the row (an internal review: a release gives the
+    /// row's room back and lowers `lossOf`, so it undoes the freeze's intent; re-propose it once the row is understood).
     function freeze(uint256 index) external onlyGovernor {
         Spoke storage s = _row(index);
         _clear(UNFREEZE | uint8(index));
+        _clear(RELEASE_COVERED | uint8(index));
         if (!s.frozen) {
             s.frozen = true;
             emit FrozenSet(index, true);
@@ -385,10 +395,11 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     }
 
     /// @notice Mark a suspected loss on a row at once (to max(current, `mark`)): `unbacked()` counts it up to used_s.
-    /// Lowering a mark is LOWER_MARK, 48 h.
+    /// Lowering a mark is LOWER_MARK, 48 h. Drops a pending LOWER_MARK and a pending RELEASE_COVERED of the row.
     function markLoss(uint256 index, uint128 mark) external onlyGovernor {
         Spoke storage s = _row(index);
         _clear(LOWER_MARK | uint8(index));
+        _clear(RELEASE_COVERED | uint8(index));
         uint128 cur = s.mark;
         if (mark > cur) {
             if (cur == 0) ++marks;
@@ -506,7 +517,7 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
             (, uint256 amount) = abi.decode(payload, (uint8, uint256));
             emit ReserveReleased(amount);
             token.transfer(treasury, amount);
-            _fell();
+            _fell(amount);
         } else if (kind == ADD_SPOKE) {
             (, NewSpoke[] memory list) = abi.decode(payload, (uint8, NewSpoke[]));
             for (uint256 i; i < list.length; ++i) {
@@ -599,8 +610,9 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     /// same before and after any reserve cover by a stranger.
     /// KNOWN (a review before wave 7; inside the spoke trust model): an EXOTIC spoke that pays its own fresh mint into
     /// the reserve and then reports it as its own loss turns a non-exotic row's bad into covered and leaves an exotic bad the
-    /// margin forgives, so the core brake reads up to min(exoticMargin, that spoke's room) less, for good. Our spokes never do
-    /// it (FramingR1HubBrake.t.sol pins it).
+    /// margin forgives, so the core brake reads up to min(exoticMargin, that spoke's room + its covered_s) less, for good
+    /// (wave-7 panel 1 judge L2: `restore` mints covered_s back into the reserve with no room; once the Safe FREEZES the row
+    /// restore mints nothing back and the bound is 0). Our spokes never do it (FramingR1HubBrake.t.sol pins it).
     /// KNOWN: while a Safe mark stands on a row (above its bad or not), covering that bad spends reserve while the mark still
     /// claims up to outstanding + bad (a mark falls only by LOWER_MARK, 48 h), so the braked amount can rise, by at most the
     /// reserve burned: never a loosening.
@@ -630,14 +642,17 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
         if (paid != 0) _toCovered(index, s, paid);
         if (burned + paid != 0) {
             token.burn(address(this), burned + paid);
-            _fell();
+            _fell(burned + paid);
         }
     }
 
-    /// @dev The reserve fell: carry the low-water mark down with it (J0).
-    function _fell() private {
-        uint256 r = token.balanceOf(address(this));
-        if (r < reserveLow) reserveLow = r;
+    /// @dev The reserve fell by `out`: carry the low-water mark down BY it (J0; wave-7 panel 1 judge L1: down TO the balance
+    /// left the mark standing when imdUSD nobody paid, a spoke's mint parked for one transaction, held the balance up through
+    /// the outflow, so the other pending reserve kind applied on reserve that had already left). The mark is the reserve
+    /// that stood at the propose less every outflow since: an inflow after the propose never counts, parked or paid.
+    function _fell(uint256 out) private {
+        uint256 low = reserveLow;
+        reserveLow = low > out ? low - out : 0;
     }
 
     /// @dev Σ max(cap_s, used_s) over every row, and over the exotic rows.

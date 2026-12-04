@@ -439,15 +439,21 @@ contract Ledger is LedgerBase {
     /// sleeve's first loss and the Treasury's cover go to the burn, so the waterfall order B7 holds in imdUSD), through
     /// `hub.burn`, at most the hub's outstanding for this spoke. A part above it is booked interest that was never supply:
     /// it is cancelled and not taken from the payer (identity B6).
-    function _burnAgainst(address from, uint256 amount) private {
+    /// @notice What a cover or retire can collect now: this spoke's hub outstanding (used less its reported loss). Bad debt
+    /// above it is booked interest that was never supply: a cover cancels it (`_cancel`). The edge sleeve's in-kind first loss
+    /// is capped by it too (wave-7 panel 3 judge L5).
+    function collectable() public view returns (uint256) {
         IMinterHub hub = _hub();
         (uint256 bad,) = hub.lossOf(address(this));
-        uint256 out = IHubRows(address(hub)).usedOf(IHubRows(address(hub)).indexOf(address(this)) - 1) - bad;
-        uint256 b = Math.min(amount, out);
+        return IHubRows(address(hub)).usedOf(IHubRows(address(hub)).indexOf(address(this)) - 1) - bad;
+    }
+
+    function _burnAgainst(address from, uint256 amount) private {
+        uint256 b = Math.min(amount, collectable());
         _cancel(amount - b);
         if (b == 0) return;
         IERC20(address(token)).safeTransferFrom(from, address(this), b);
-        hub.burn(b);
+        _hub().burn(b);
     }
 
     /// @dev Cancel `x` of booked interest (the Treasury's first, then the edge sleeve's), saturating.

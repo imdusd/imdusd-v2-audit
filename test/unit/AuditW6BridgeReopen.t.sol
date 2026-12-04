@@ -40,7 +40,7 @@ contract AuditW6BridgeReopenTest is ThreeChains {
         assertEq(trips2, trips + 1, "a new trip");
         vm.warp(vm.getBlockTimestamp() + 1 hours);
         vm.prank(stranger);
-        vm.expectRevert();
+        vm.expectRevert(bytes4(keccak256("BadPayload()")));
         br[0].applyPending();
         assertTrue(br[0].paused(BS), "the path stays shut");
     }

@@ -1,7 +1,8 @@
 """Mutation check for the fixed-loan property tests: each row applies ONE textual change to the contract, runs the fixed-loan
-suites under Solar, and requires the named test to fail. Restores the file after each row (git checkout).
+suites under Solar, and requires the named test to fail. Restores the file after each row (git checkout). An internal review: runs through test/fixtures/mutlib.py (a harness error is an ERROR, exit 1,
+never a kill; every row names the test that must fail).
 Run from the repo root: python3 -I test/fixtures/fixed-loans/mutants.py"""
-import json, subprocess, sys
+import os, sys
 
 F = "src/spokes/FixedLoans.sol"
 I = "invariant_I1toI7_noPropertyBrokenByAnyAction|testFuzz_I1toI8_everyActorAnyOrder"
@@ -45,7 +46,7 @@ ROWS = [
     ("extend by anyone", "        if (msg.sender != l.borrower) revert NotBorrower();\n        if (block.timestamp >= l.expiry) revert LoanExpired();", "        if (block.timestamp >= l.expiry) revert LoanExpired();", "test_extend_refusals"),
     ("P13 no extend window", "if (l.expiry - block.timestamp > _window(t.term)) revert ExtendTooEarly();", "", "test_P13_extensionsCannotBeBoughtTogether|test_P13_aLoweredPriceReachesTheNextExtension"),
     ("W4 the window does not scale with the term", "        w = term / 4;\n        if (w > EXTEND_WINDOW) w = EXTEND_WINDOW;", "        w = EXTEND_WINDOW; term;", "testFuzz_W4_extensionsCannotBeBoughtTogether|test_W4_aOneDayTermBuysNothingAtOpen"),
-    ("W5 the minimum is checked only when paid down", "        if (debt < minDebt) revert TooSmall();\n        uint256 fee", "        uint256 fee", "test_W5_aLoanUnderARaisedMinimumCannotExtend"),
+    ("W5 the minimum is not checked (wave-7: each set whole)", "        if (dA < _affirmedMinDebt || dC < _limits.minDebt) revert TooSmall();\n", "", "test_W5_aLoanUnderARaisedMinimumCannotExtend"),
     ("P13 window is a term", "uint256 public constant EXTEND_WINDOW = 3 days;", "uint256 public constant EXTEND_WINDOW = 14 days;", "test_P13_extensionsCannotBeBoughtTogether|test_W4_windowIsAQuarterOfTheTermAtMostThreeDays"),
     ("extend after expiry", "if (block.timestamp >= l.expiry) revert LoanExpired();", "", "test_extend_refusals"),
     ("extend without end", "if (l.extensions >= t.maxExtensions) revert TooManyExtensions();", "", "test_extend_refusals"),
@@ -92,9 +93,9 @@ ROWS = [
     ("gov UNPAUSE while open", "            if (!paused) revert BadConfig();\n", "", "test_gov_boundsOnTermsAndLimits"),
     ("gov the floor need not be reached", "        if (n == 0 || (uint256(t.startMultipleBps) >> (n > 33 ? 32 : n - 1)) > t.floorBps) revert BadConfig();\n", "", "test_gov_boundsOnTermsAndLimits"),
     ("affirm by anyone", "function affirm(bytes32 h) external onlyGovernor", "function affirm(bytes32 h) external", "test_gov_onlyTheSafe"),
-    ("open not guarded", "function open(uint256 shares, uint256 minOut) external nonReentrant", "function open(uint256 shares, uint256 minOut) external", "test_reentrancy_everyFunctionFromEveryTokenMovement"),
+    ("open not guarded", "function open(uint256 shares, uint256 minOut) public nonReentrant", "function open(uint256 shares, uint256 minOut) public", "test_reentrancy_everyFunctionFromEveryTokenMovement"),
     ("repay not guarded", "function repay(uint256 id, uint256 amount) external nonReentrant", "function repay(uint256 id, uint256 amount) external", "test_reentrancy_everyFunctionFromEveryTokenMovement"),
-    ("extend not guarded", "function extend(uint256 id, uint256 maxPay) external nonReentrant", "function extend(uint256 id, uint256 maxPay) external", "test_reentrancy_everyFunctionFromEveryTokenMovement"),
+    ("extend not guarded", "function extend(uint256 id, uint256 maxPay) public nonReentrant", "function extend(uint256 id, uint256 maxPay) public", "test_reentrancy_everyFunctionFromEveryTokenMovement"),
     ("take not guarded", "uint256 maxPay) external nonReentrant returns (uint256 taken", "uint256 maxPay) external returns (uint256 taken", "test_reentrancy_everyFunctionFromEveryTokenMovement"),
     ("close not guarded", "function close(uint256 id) external nonReentrant", "function close(uint256 id) external", "test_reentrancy_everyFunctionFromEveryTokenMovement"),
     ("forfeit not guarded", "function forfeit(uint256 id) external nonReentrant", "function forfeit(uint256 id) external", "test_reentrancy_everyFunctionFromEveryTokenMovement"),
@@ -129,44 +130,22 @@ ROWS = [
     ("D14 extend ignores the pause", "        if (paused) revert IsPaused();\n        (uint256 liveUntil", "        (uint256 liveUntil", "test_D14_pauseStopsExtensions_anUnpauseAppliedReopensThemOnTheAffirmedNumbers"),
     ("J6 a zero fee is allowed", "t.feeBps == 0 || t.feeBps > 1_000", "t.feeBps > 1_000", "test_J6_zeroFeeTermsAreRefused"),
     # A review before wave 7 (FixReview2FixedFlBatch.t.sol): the FL Safe file is never built across a pending SET_TERMS / SET_LIMITS.
+    # Wave-7 panel 3 judge (AuditW7JudgeFixed.t.sol).
+    ("W7 L2 lowerAndAffirm does not lower", "        _lower(p);\n        bytes32 now_ = configHash();", "        bytes32 now_ = configHash();", "test_L2_flFileLowerLandsAfterALaterProposalMatures"),
+    ("W7 L2 lowerAndAffirm affirms numbers nobody read", "        if (h != now_) {", "        if (false) {", "test_L2_flFileLowerLandsAfterALaterProposalMatures"),
+    ("W7 L3 the bound open binds nothing", "        if (expect != configHash()) revert ConfigChanged();\n        return open(shares, minOut);", "        expect;\n        return open(shares, minOut);", "test_L3_openBoundToWhatSheReadIsRefusedAfterAnApplyAndSignedAffirmInFront"),
+    ("W7 L3 the bound extend binds nothing", "        if (expect != extendHash()) revert ConfigChanged();", "        expect;", "test_L3_extendBoundToWhatSheReadIsRefusedAfterASignedAffirmInFront"),
+    ("W7 L3 extendHash leaves out the terms", "        return keccak256(abi.encode(lend, t, minDebt));", "        t;\n        return keccak256(abi.encode(lend, minDebt));", "test_L3_extendBoundToWhatSheReadIsRefusedAfterASignedAffirmInFront"),
+    ("W7 L4 the mixed rule (the paid-down debt against the higher minimum)", "        if (dA < _affirmedMinDebt || dC < _limits.minDebt) revert TooSmall();", "        if ((dA < dC ? dA : dC) < (_affirmedMinDebt > _limits.minDebt ? _affirmedMinDebt : _limits.minDebt)) revert TooSmall();", "test_L4_appliesInFrontDoNotRefuseWhatBothSetsAllow"),
+    ("W7 L4 the affirmed set is not checked", "        if (dA < _affirmedMinDebt || dC < _limits.minDebt) revert TooSmall();", "        if (dC < _limits.minDebt) revert TooSmall();", "test_L4_theAffirmedSetStillRefuses"),
+    ("W7 L4 the set in force is not checked", "        if (dA < _affirmedMinDebt || dC < _limits.minDebt) revert TooSmall();", "        if (dA < _affirmedMinDebt) revert TooSmall();", "test_L4_theSetInForceStillRefuses|test_D14_minDebtIsTheHigher"),
+    ("W7 L4 a minimum above the loan's own debt", "        if (minDebt > debt) minDebt = uint96(debt);\n", "", "test_L4_appliesInFrontDoNotRefuseWhatBothSetsAllow|test_D14_aLowerMinimumAppliedIsNotTaken"),
     ("FR2 D3 the FL gate passes everything (before the fix: only SET_LEND_PRICE was checked)", "        return pendingKinds & ((uint256(1) << SET_TERMS) | (uint256(1) << SET_LIMITS));", "        return 0;", "test_FR2D3_matureSetTermsBlocksTheBuild|testFuzz_FR2D3_whatTheGatePassesNoApplyCanRevert", "script/launch/FlGate.sol"),
     ("FR2 D3 the FL gate forgets SET_LIMITS", "(uint256(1) << SET_TERMS) | (uint256(1) << SET_LIMITS)", "(uint256(1) << SET_TERMS)", "test_FR2D3_setLimitsBlocksTheBuild", "script/launch/FlGate.sol"),
 ]
 
-def run():
-    out = subprocess.run(["forge", "test", "--use", "solar", "--no-dynamic-test-linking", "--out", "/tmp/solar-d1fixed-mut", "--cache-path",
-                          "/tmp/solar-d1fixed-mut-cache", "--match-path", "{test/*/Fixed*,test/unit/AuditW6Fixed*,test/unit/AuditW6JudgeFixed*,test/unit/FixReviewD3*,test/unit/FixReview2FixedFlBatch*}", "--no-match-path", "test/fork/*", "--json"],
-                         capture_output=True, text=True)
-    failed = set()
-    try:
-        j = json.loads(out.stdout[out.stdout.index("{"):])
-        for suite in j.values():
-            for name, r in suite["test_results"].items():
-                if r["status"] != "Success":
-                    failed.add(name.split("(")[0])
-    except Exception:
-        return None
-    return failed
-
-killed = 0
-only = sys.argv[1] if len(sys.argv) > 1 else ""
-ROWS = [r for r in ROWS if only in r[0]]
-for row in ROWS:
-    (label, old, new, want), path = row[:4], (row[4] if len(row) > 4 else F)
-    src = open(path).read()
-    if src.count(old) != 1:
-        print(f"SKIP (pattern count {src.count(old)}): {label}", flush=True)
-        continue
-    open(path, "w").write(src.replace(old, new))
-    try:
-        failed = run()
-    finally:
-        subprocess.run(["git", "checkout", "-q", "--", path])
-    if failed is None:
-        print(f"DOES NOT COMPILE: {label}", flush=True)
-        continue
-    hit = [w for w in want.split("|") if w in failed]
-    killed += bool(hit)
-    print(f"{'KILLED' if hit else 'SURVIVED'}: {label} -> named: {want}; failing: {len(failed)} {sorted(failed)[:6]}", flush=True)
-print(f"{killed}/{len(ROWS)} killed")
-sys.exit(0 if killed == len(ROWS) else 1)
+FIXED_MATCH = "{test/*/Fixed*,test/unit/AuditW6Fixed*,test/unit/AuditW6JudgeFixed*,test/unit/FixReviewD3*,test/unit/FixReview2FixedFlBatch*,test/unit/AuditW7JudgeFixed*}"
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import mutlib  # the shared runner: a harness error is an ERROR (exit 1), never a kill; killed = a named test failed
+ROWS = [(r[0], r[4] if len(r) > 4 else F, r[1], r[2], r[3]) for r in ROWS]  # (label, path, old, new, want)
+mutlib.main("fixed-loans", ROWS, sys.argv[1:], mutlib.solar(FIXED_MATCH, "solar-d1fixed-mut", extra=("--no-match-path", "test/fork/*")))

@@ -1,0 +1,51 @@
+"""Mutation check for the HOUSE Backstop (the edge and blue sleeves of the house; an internal review: 93 lines changed
+with no list: the FR1 owedEndedAt gate, the wave-7 L6 claim window over the first-loss wait, the in-kind first
+loss and its L5 cap, the sale path). Each row applies ONE textual change, runs the house suites under Solar, and is KILLED only
+when a NAMED expected test fails (the shared runner test/fixtures/mutlib.py: a harness error, a compile error or a baseline
+that is not green is an ERROR, exit 1). Restores the file after each row (git checkout), so run it only on COMMITTED source,
+in a worktree no other build is using:
+    python3 -I test/fixtures/house-backstop/mutants.py [label filter]"""
+import os, sys
+
+HB = "src/house/backstop/Backstop.sol"
+ROWS = [
+    # ---- first loss: the wait, the window, FR1
+    ("FR1 a zero-loss report ends the wait (owedEndedAt)", HB, "        if (bad != 0) owedEndedAt = uint64(block.timestamp);", "        owedEndedAt = uint64(block.timestamp);", 'testFuzz_FR_L6_zeroLossReportsNeverExtendOrRevive|test_FR_L6_lapsedRequestRevivedByAZeroLossReport'),
+    ("FR1 a report never ends the wait", HB, "        if (bad != 0) owedEndedAt = uint64(block.timestamp);", "", 'testFuzz_FR_L6_realWaitStillKeepsTheRequest|test_L6_aMaturedRequestDoesNotLapseDuringTheWait'),
+    ("W7 L6 no claim window over the wait", HB, "        if (ended >= uint256(r.at) + QUEUE && ended + CLAIM_WINDOW > end) end = ended + CLAIM_WINDOW;\n", "", 'test_L6_aMaturedRequestDoesNotLapseDuringTheWait|testFuzz_FR_L6_realWaitStillKeepsTheRequest'),
+    # EQUIVALENT, not a row: dropping `ended >= r.at + QUEUE &&` (ended + CLAIM_WINDOW > r.at + QUEUE + CLAIM_WINDOW already
+    # implies it). Mutated instead: the window over the wait is a full CLAIM_WINDOW.
+    ("W7 L6 the window over the wait is half a window", HB, ") end = ended + CLAIM_WINDOW;", ") end = ended + CLAIM_WINDOW / 2;", "testFuzz_FR_L6_realWaitStillKeepsTheRequest"),
+    ("D2 withdraw while a first loss is owed", HB, "        if (owedBadDebt() != 0) revert FirstLossOwed();\n", "", 'test_D2_aMaturedWithdrawalWaitsForTheBookedFirstLoss'),
+    ("C-r2 in kind outside reportLoss", HB, "        if (!ledger.reporting()) return covered;\n", "", 'test_inKindOnlyOnceAndOnlyInsideTheReport'),
+    ("L5 in kind past the hub outstanding", HB, "        if (rest > c_) rest = c_;\n", "", 'test_L5_inKindNeverPaysForCancelledInterest'),
+    # EQUIVALENT, not a row: wave-6 D1's re-read (`rest = bad - covered` instead) differs only by bad debt the cover
+    # CANCELLED, which happens only when the cover reached the hub outstanding; collectable() is then 0 and L5 caps the
+    # in-kind rest to it either way (the L5 row below is the binding line).
+    ("J0 a held, refused token is skipped", HB, "            if (!ok && low != 0) revert FirstLossOwed();\n", "", 'test_pushedProofSkipsTheInKindFirstLoss'),
+    ("in kind rounds the give down", HB, "uint256 give = Math.mulDiv(rest, 1e18, low, Math.Rounding.Ceil);", "uint256 give = Math.mulDiv(rest, 1e18, low);", 'test_inKindCoversTheRestAtTheLowAndStopsOncePaid'),
+    ("in kind keeps the books' collateral", HB, "            coll[t] = c - give;\n", "", 'invariant_claimsEqualAssets'),
+    ("in kind pays every token in full", HB, "            rest = value < rest ? rest - value : 0;", "            value;", 'test_inKindCoversTheRestAtTheLowAndStopsOncePaid'),
+    ("the cover spends nothing from the books", HB, "            tracked -= covered;\n            emit BadDebtCovered", "            emit BadDebtCovered", 'invariant_claimsEqualAssets|testFuzz_B7_reportLossWaterfall'),
+    ("the cover reaches under the floor", HB, "        uint256 amount = Math.min(bad, room);", "        uint256 amount = Math.min(bad, a); room;", 'test_coverStopsAtTheFloor'),
+    ("M2 netVested does not net the owed loss", HB, "        a -= Math.min(owed, a - f);", "        owed;", 'test_M2_conversionNetsBookedBadDebt'),
+    ("owedBadDebt counts a disabled type", HB, "            if (!ilks[ilk].on) continue; // a disabled type's losses", "            // a disabled type's losses", 'test_M2_disabledTypeNotNetted'),
+    ("convert prices new money over an owed loss", HB, "        if (!ok || _lossOverRoom()) return;", "        if (!ok) return;", 'test_RD_recapEatenByResidualBadDebt|test_V3_recapIntoAnOpenHole'),
+    # ---- standing bid, exits, sale
+    ("bid past the room", HB, "        if (spent > room) revert OverRoom();", "", 'test_bidOverRoomReverts'),
+    ("bid at any price", HB, "if (!ok || Math.mulDiv(received, low, 1e18, Math.Rounding.Ceil) < spent) revert BadPrice();", "if (!ok) revert BadPrice();", 'test_bidAtALossReverts'),
+    ("bid misses an imdUSD outflow", HB, "if (collAfter < collBefore || usdAfter + repaid < usdBefore) revert OverRoom();", "if (collAfter < collBefore) revert OverRoom();", 'test_closeRejectsUnderReportedBurn'),
+    # EQUIVALENT, not a row: withdraw paying `vested()` instead of `netVested()`: D2 refuses a withdrawal while any first
+    # loss is owed (owedBadDebt() != 0), and with nothing owed the two are equal (the D2 row is the binding line).
+    ("withdraw without the queue", HB, "if (r.shares == 0 || block.timestamp < uint256(r.at) + QUEUE) revert NotReady();", "if (r.shares == 0) revert NotReady();", 'test_withdrawBeforeQueueReverts'),
+    ("an unsent exit is lost", HB, "            unsent[msg.sender][tokens[i]] += collOut[i]; // a paused", "            // a paused", 'test_M3_blockedTokenNeverBlocksTheRest|test_M3_pausedTokenAndBlockedReceiver'),
+    ("edge capacity ignores the owed loss", HB, "Math.max(EDGE_MULTIPLE * netVested(), bootstrap(ilk))", "Math.max(EDGE_MULTIPLE * vested(), bootstrap(ilk))", 'test_M2_exitBeforeCoverTakesItsShare'),
+    ("sale past the limit", HB, "        if (amount > level) revert SaleLimit();\n", "", 'test_sellRateLimited'),
+    ("sale at any price (no slippage floor)", HB, "if (got < minOut || got < floorOut) revert SaleShort();", "if (got < minOut) revert SaleShort();", 'test_sellRespectsLimitAndPrice'),
+    ("sale by anyone", HB, "if (msg.sender != seller || seller == address(0)) revert Unauthorized();", "if (seller == address(0)) revert Unauthorized();", 'test_sellRespectsLimitAndPrice'),
+]
+
+HOUSE_MATCH = "{test/house/unit/*,test/house/invariant/*,test/house/unit/panel/*}"
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import mutlib  # the shared runner: a harness error is an ERROR (exit 1), never a kill; killed = a named test failed
+mutlib.main("house-backstop", ROWS, sys.argv[1:], mutlib.solar(HOUSE_MATCH, "solar-d1hb-mut"))

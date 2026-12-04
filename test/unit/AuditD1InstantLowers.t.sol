@@ -64,11 +64,11 @@ contract AuditD1InstantLowersTest is System {
 
     function test_argumentErrorsStillRevert() public {
         vm.startPrank(governor);
-        vm.expectRevert();
+        vm.expectRevert(bytes4(keccak256("OutOfBounds()")));
         params.lowerCap(ETH, 0);
-        vm.expectRevert();
+        vm.expectRevert(bytes4(keccak256("OutOfBounds()")));
         params.lowerCap(ETH, 1e18); // under 1/100 of the live price: a unit error
-        vm.expectRevert();
+        vm.expectRevert(bytes4(keccak256("UnknownIlk()")));
         params.lowerLine("NOPE", 0);
         vm.stopPrank();
     }

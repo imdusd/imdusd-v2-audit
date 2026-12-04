@@ -41,7 +41,7 @@ contract AuditW6FixedCoveredTest is FixedBase {
         assertEq(owed, s.covered, "visible to the keeper and the Safe's affirm");
         _affirm();
         assertLt(fl.openRoom(), 100e18, "no room came back: the cap bounds the loss");
-        vm.expectRevert();
+        vm.expectRevert(bytes4(keccak256("OverCap()")));
         this.openAs(9_000e18);
         // The Safe sells the unsold shares the Treasury got and repays the reserve (anyone may): room is back.
         uint256 c = s.covered;

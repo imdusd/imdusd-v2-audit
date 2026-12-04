@@ -101,10 +101,12 @@ contract FixReviewD2StableGasTest is StableBase {
         }
     }
 
-    /// FUZZ: any honest withdraw cost up to 4.9M, any gas limit: the leg is never halted.
+    /// FUZZ: any honest withdraw cost up to 4.9M (inside the vault: ~4.96M measured at the adapter), any gas limit: the leg is
+    /// never halted. Wave-7 judge L5: half the runs step finely through the band just above PULL_GAS, where a starved
+    /// withdraw two call levels down could still leave the module PULL_GAS (the 256-run spread missed it).
     function testFuzz_D2_honestHeavyVaultNeverHalts(uint32 cost, uint32 gasLimit, bool viaRebalance) public {
         heavy.setCost(uint256(cost) % 4_900_000);
-        uint256 g = 100_000 + uint256(gasLimit) % 12_000_000;
+        uint256 g = gasLimit % 2 == 0 ? 5_050_000 + uint256(gasLimit) % 500_000 : 100_000 + uint256(gasLimit) % 12_000_000;
         if (viaRebalance) {
             vm.prank(governor);
             mod.lowerYield(1, 0);

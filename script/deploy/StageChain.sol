@@ -55,22 +55,20 @@ abstract contract StageChain is DeployBase {
                     calendar: address(d.calendar),
                     morpho: StocksConfig.MORPHO,
                     governor: cfg.governor,
-                    hours24: t[i].hours24,
-                    hold: t[i].hold,
-                    bound: t[i].bound,
-                    up: t[i].up,
-                    down: t[i].down,
-                    soft: t[i].soft,
+                    sessionRounds: t[i].sessionRounds,
+                    jump: t[i].jump,
                     smallStep: StocksConfig.SMALL_STEP,
-                    maxAnswer: StocksConfig.MAX_ANSWER
+                    maxAnswer: StocksConfig.MAX_ANSWER,
+                    minAnswer: t[i].minAnswer,
+                    pulse: address(d.pulse) // the sequencer grace: the chain's sequencer grace (4663 deploys one for the core)
                 })
             );
-            _rec("StockOracle", g, type(StockOracle).creationCode.length + 448);
+            _rec("StockOracle", g, type(StockOracle).creationCode.length + 384);
         }
         g = gasleft();
         d.lender = new MorphoLender(
             IMorpho(StocksConfig.MORPHO), IMinterHub(address(d.hub)), address(d.treasury), cfg.governor, StocksConfig.IRM,
-            StocksConfig.ALLOCATOR, true
+            StocksConfig.ALLOCATOR, address(d.calendar) // the chain's calendar: STOCK_ORACLES on
         );
         _rec("MorphoLender", g, type(MorphoLender).creationCode.length + 224);
         g = gasleft();
@@ -90,7 +88,7 @@ abstract contract StageChain is DeployBase {
         uint256 g = gasleft();
         d.lender = new MorphoLender(
             IMorpho(BaseConfig.MORPHO), IMinterHub(address(d.hub)), address(d.treasury), cfg.governor, BaseConfig.IRM,
-            BaseConfig.LENDER_ALLOCATOR, false
+            BaseConfig.LENDER_ALLOCATOR, address(0) // no calendar: a blue-chip lender (STOCK_ORACLES off)
         );
         _rec("MorphoLender", g, type(MorphoLender).creationCode.length + 224);
     }

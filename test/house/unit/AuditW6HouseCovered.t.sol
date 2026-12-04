@@ -93,7 +93,7 @@ contract AuditW6HouseCoveredTest is HouseRig {
         usd.approve(address(hub), burned / 2);
         hub.repayReserve(houseRow, burned / 2);
         vm.stopPrank();
-        vm.expectRevert();
+        vm.expectPartialRevert(bytes4(keccak256("TooEarly(uint256)"))); // RELEASE_COVERED waits 48 h
         hub.applyPending(uint8(RELEASE_COVERED | uint8(houseRow)));
         _skip(48 hours);
         uint256 used = _houseUsed();

@@ -150,6 +150,13 @@ abstract contract LedgerBase is TransientReentrancyGuard {
     uint256 public reserveBacked;
     /// @notice Σ ilkState.badDebt over every type: what liquidation could not cover and nobody has burned yet.
     uint256 public totalBadDebt;
+    /// @notice Collateral held in a Join for the Treasury that the token would not send it (an internal review:
+    /// the owed rule): a liquidation's Treasury cut, a marker's chip that fell back to the Treasury, a redemption fee or a
+    /// yield harvest whose transfer to the Treasury reverted (the token's issuer blocklisted it, or paused it for it). The
+    /// settlement goes through without it; the amount stays in that Join, outside every position, until `payOwed`: anyone
+    /// pushes all of it to the Treasury (a retry once the token sends there again), and the Treasury's 48 h payout sends any
+    /// part of it to an address the Safe picks. Keyed by the Join (the custody that holds it), not the token.
+    mapping(address join => uint256) public owedToTreasury;
 
     error Unauthorized();
     /// @notice Unbacked supply (`unbacked()`) is past `Parameters.unbackedBrake` of the standing supply (`feeBase`): no new debt on
@@ -182,6 +189,8 @@ abstract contract LedgerBase is TransientReentrancyGuard {
     event Covered(bytes32 indexed ilk, uint256 amount);
     event UpfrontFee(uint256 indexed id, bytes32 indexed ilk, uint256 fee);
     event Retired(uint256 amount);
+    event OwedToTreasury(address indexed join, uint256 amount);
+    event OwedPaid(address indexed join, address indexed to, uint256 amount);
 
     constructor(
         ImdUSD token_,
@@ -389,9 +398,21 @@ abstract contract LedgerBase is TransientReentrancyGuard {
         s.collateral -= taken.toUint128();
         s.debt -= credit.toUint128();
         reserveBacked += credit;
-        Join(c.join).exit(treasury, taken);
+        _toTreasury(Join(c.join), taken);
         emit Harvested(id, ilk, taken, credit);
         return debt - credit;
+    }
+
+    /// @dev Send `amount` of a Join's collateral to the Treasury; if the token refuses (its issuer blocklisted or paused it for
+    /// the Treasury), keep it in the Join as owed (`owedToTreasury`) and go on: no settlement waits on the Treasury's
+    /// standing with an issuer (an internal review). A call starved of gas can also land here; nothing is lost
+    /// then either, the amount is anyone's `payOwed` away from the Treasury.
+    function _toTreasury(Join join, uint256 amount) internal {
+        try join.exit(treasury, amount) {}
+        catch {
+            owedToTreasury[address(join)] += amount;
+            emit OwedToTreasury(address(join), amount);
+        }
     }
 
     /// @dev The harvest's arithmetic: the yield shares since `mark` leave (`taken`) and (1 - fee) of their worth at `price`

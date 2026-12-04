@@ -16,12 +16,15 @@ interface IHubReads {
     function reserve() external view returns (uint256);
 }
 
-/// @dev What `StockOracle` exposes (src/stocks/StockOracle.sol), checked at approval when `STOCK_ORACLES`.
+/// @dev What `StockOracle` exposes (src/stocks/StockOracle.sol), checked at approval when `STOCK_ORACLES` (VERSION 2 = design S).
 interface IStockOracleReads {
     function VERSION() external view returns (uint256);
     function token() external view returns (address);
     function loanToken() external view returns (address);
     function morpho() external view returns (address);
+    function governor() external view returns (address);
+    function calendar() external view returns (address);
+    function JUMP() external view returns (uint256);
 }
 
 /// @notice The Morpho lender spoke: imdUSD minted through the MinterHub and supplied DIRECT to approved
@@ -38,7 +41,8 @@ interface IStockOracleReads {
 ///    no function takes an address to send to; imdUSD goes only to Morpho (supply), the hub (burn, payReserve, cover)
 ///    and the Treasury (the interest left after the reserve share). Allowances are exact and spent in the same call.
 ///  - L3 exit: `pull` (anyone) withdraws principal above the cap as far as Morpho has it idle; `withdraw` (allocator /
-///    Safe) down to zero; principal leaves by `hub.burn` of the lender's own balance. No exit calls `hub.mint` or reads the
+///    Safe) down to zero; principal leaves by `hub.burn` of the lender's own balance. The settle before an exit harvests
+///    interest only from idle beyond the principal that exit (or a `pull`) is owed (wave-7 judge L3). No exit calls `hub.mint` or reads the
 ///    oracle (a settle's `hub.restore` re-mints into the hub's OWN reserve only what that reserve burned for this spoke's
 ///    reported loss, then the lender burns as much).
 ///  - L4 loss is seen: `settle` accrues the market and reports claim < principal to the hub in that call; every entry
@@ -84,6 +88,12 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
     address public immutable irm;
     /// @notice Approval also requires a `StockOracle` priced for this market (4663). False for a blue-chip lender.
     bool public immutable STOCK_ORACLES;
+    /// @notice The chain's MarketCalendar2 every approved StockOracle must read (zero for a blue-chip lender: STOCK_ORACLES
+    /// is `calendar != 0`).
+    address public immutable calendar;
+    /// @dev Morpho Blue's liquidation incentive (morpho-blue ConstantsLib): LIF = min(MAX_LIF, 1 / (1 - CURSOR x (1 - LLTV))).
+    uint256 internal constant MAX_LIF = 1.15e18;
+    uint256 internal constant LIF_CURSOR = 0.3e18;
 
     /// @notice May call `supply` and `withdraw` (besides the Safe). Set by SET_ALLOCATOR (48 h); revoked at once.
     address public allocator;
@@ -113,7 +123,7 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
         address governor_,
         address irm_,
         address allocator_,
-        bool stockOracles_
+        address calendar_
     ) GovernedByKind(governor_) {
         if (address(morpho_) == address(0) || address(hub_) == address(0) || treasury_ == address(0) || irm_ == address(0))
         {
@@ -124,7 +134,8 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
         token = IERC20(IHubReads(address(hub_)).token());
         treasury = treasury_;
         irm = irm_;
-        STOCK_ORACLES = stockOracles_;
+        calendar = calendar_;
+        STOCK_ORACLES = calendar_ != address(0);
         allocator = allocator_;
         emit AllocatorSet(allocator_);
     }
@@ -140,7 +151,7 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
     function supply(uint256 index, uint256 amount) external onlyOps nonReentrant {
         if (amount == 0) revert ZeroAmount();
         Row storage r = _row(index);
-        _settle(index, r);
+        _settle(index, r, 0);
         uint256 p = uint256(r.principal) + amount;
         if (p > r.cap) revert OverCap(); // L1
         r.principal = uint128(p);
@@ -154,21 +165,21 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
     /// @inheritdoc IMorphoLender
     function withdraw(uint256 index, uint256 amount) external onlyOps nonReentrant returns (uint256) {
         Row storage r = _row(index);
-        _settle(index, r);
+        _settle(index, r, amount);
         return _exit(index, r, amount);
     }
 
     /// @inheritdoc IMorphoLender
     function pull(uint256 index) external nonReentrant returns (uint256) {
         Row storage r = _row(index);
-        _settle(index, r);
+        _settle(index, r, 0);
         uint256 p = r.principal;
         return p > r.cap ? _exit(index, r, p - r.cap) : 0;
     }
 
     /// @inheritdoc IMorphoLender
     function settle(uint256 index) external nonReentrant {
-        _settle(index, _row(index));
+        _settle(index, _row(index), 0);
     }
 
     // ---------------------------------------------------------------- views
@@ -270,9 +281,16 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
             if (STOCK_ORACLES) {
                 IStockOracleReads o = IStockOracleReads(p.oracle);
                 if (
-                    o.VERSION() != 1 || o.token() != p.collateralToken || o.loanToken() != address(token)
+                    o.VERSION() != 2 || o.token() != p.collateralToken || o.loanToken() != address(token)
                         || o.morpho() != address(morpho)
                 ) revert BadMarket();
+                // an internal review: the oracle's forced release is the Safe's, its calendar the chain's, and one
+                // wrong round cannot make a liquidation at the market's LLTV realise bad debt: LLTV x LIF / (1 - JUMP) < 1
+                // (StockOracle CLAIMS, LIQUIDATION AT THE ORACLE PRICE; StocksConfigRules R1b).
+                if (o.governor() != governor || o.calendar() != calendar) revert BadMarket();
+                uint256 lif = 1e36 / (1e18 - LIF_CURSOR * (1e18 - p.lltv) / 1e18);
+                if (lif > MAX_LIF) lif = MAX_LIF;
+                if (p.lltv * lif / 1e18 * 1e4 >= (1e4 - o.JUMP()) * 1e18) revert BadMarket();
             }
             if (atPropose) {
                 if (
@@ -333,7 +351,11 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
 
     /// @dev L4 + interest. Accrue; claim < principal -> report the shortfall; claim > principal -> withdraw the surplus
     /// that is idle (by shares, keeping exactly enough shares to cover principal) and hand it on.
-    function _settle(uint256 index, Row storage r) internal {
+    /// PRINCIPAL FIRST (wave-7 panel 4 judge L3, L3/P8): the harvest leaves idle for the principal an exit is owed: the
+    /// principal above the cap (anyone's `pull`, also on a bare `settle`, so nobody's settle takes it first) or `exitWant` (the
+    /// allocator's / Safe's `withdraw`), whichever is larger. Interest piled up while the market was fully borrowed is
+    /// harvested only from idle beyond that; until then it stays in the market as the buffer a later loss is netted against.
+    function _settle(uint256 index, Row storage r, uint256 exitWant) internal {
         MarketParams memory p = r.params;
         morpho.accrueInterest(p);
         (Market memory m, uint256 shares, uint256 v) = _read(p);
@@ -345,6 +367,9 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
             if (keep >= shares) return;
             uint256 k = shares - keep;
             uint256 idle = uint256(m.totalSupplyAssets) - m.totalBorrowAssets;
+            uint256 owed = pr > r.cap ? pr - r.cap : 0;
+            if (exitWant > owed) owed = exitWant < pr ? exitWant : pr;
+            idle = idle > owed ? idle - owed : 0;
             if (k.toAssetsDown(m.totalSupplyAssets, m.totalSupplyShares) > idle) {
                 k = idle.toSharesDown(m.totalSupplyAssets, m.totalSupplyShares);
             }

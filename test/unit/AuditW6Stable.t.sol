@@ -255,8 +255,7 @@ contract AuditW6StableTest is StableBase {
     function test_D4_anAbandonedAdapterIsNeverListedAgain() public {
         _mint(alice, USDS, 12_000e18);
         mod.rebalance(USDS);
-        vm.prank(governor);
-        mod.abandonVault(1);
+        _abandon(1);
         mod.recover(address(adapter));
         vm.prank(governor);
         vm.expectRevert(StableModule.BadConfig.selector);
@@ -283,7 +282,7 @@ contract AuditW6StableTest is StableBase {
         assertEq(eta, 0, "the refusal dropped the pending REOPEN");
         _pass(1 hours);
         vm.prank(stranger);
-        vm.expectRevert();
+        vm.expectRevert(bytes4(keccak256("NothingPending()")));
         mod.applyPending(REOPEN | 1);
         assertFalse(mod.mintOpen(USDS));
     }

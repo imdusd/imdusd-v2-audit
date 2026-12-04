@@ -218,6 +218,13 @@ abstract contract StableBase is System {
         mod.applyPending(abi.decode(payload, (uint8)));
     }
 
+    /// @dev The Safe drops leg `i`'s vault, naming the adapter listed now (wave-7 judge M2: the act names what it drops).
+    function _abandon(uint256 i) internal {
+        address a = mod.leg(i).adapter;
+        vm.prank(governor);
+        mod.abandonVault(i, a);
+    }
+
     function _scale(address stable) internal view returns (uint256) {
         return stable == address(usdc) ? 1e12 : 1;
     }
@@ -271,6 +278,23 @@ library StableViews {
     function settleLoss(StableModule m) internal returns (uint256 owed) {
         m.poke(m.leg(0).stable);
         (owed,) = m.hub().lossOf(address(m));
+    }
+
+    /// @dev `maxMint`, removed from the module for size (wave-7 panel-2 fixes), as it was.
+    function maxMint(StableModule m, address stable) internal view returns (uint256 room) {
+        if (!m.mintOpen(stable)) return 0;
+        StableModule.Leg memory l = m.leg(m.legIndex(stable) - 1);
+        room = m.hub().room(address(m));
+        uint256 capRoom = l.cap > l.minted ? l.cap - l.minted : 0;
+        if (capRoom < room) room = capRoom;
+        (uint256 owed,) = m.hub().lossOf(address(m));
+        uint256 held = m.usd().balanceOf(address(m));
+        if (held > owed) room += held - owed;
+        uint256 used = l.dayUsed;
+        uint256 refill = uint256(l.dailyCap) * (block.timestamp - l.dayAt) / 1 days;
+        used = used > refill ? used - refill : 0;
+        uint256 dayRoom = l.dailyCap > used ? l.dailyCap - used : 0;
+        if (dayRoom < room) room = dayRoom;
     }
 
     function mintedOf(StableModule m, address stable) internal view returns (uint256) {

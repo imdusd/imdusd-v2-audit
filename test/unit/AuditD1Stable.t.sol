@@ -53,8 +53,7 @@ contract AuditD1StableVaultTest is StableBase {
         assertFalse(mod.mintOpen(USDS), "(a) unreadable: closed");
         // (b) the Safe drops the vault at once; the 26k it cannot read is reported now.
         uint256 minted0 = mod.mintedOf(USDS);
-        vm.prank(governor);
-        mod.abandonVault(1);
+        _abandon(1);
         assertEq(mod.leg(1).adapter, address(0));
         assertEq(mod.leg(1).booked, 0);
         assertEq(mod.strandedOf(address(adapter)), 2);
@@ -63,12 +62,11 @@ contract AuditD1StableVaultTest is StableBase {
         assertEq(mod.mintedOf(USDS) + _bad(), minted0, "outstanding + loss = what was minted");
         assertTrue(_backed(USDS), "idle backs what is left");
         // A second call is a no-op, never a revert.
-        vm.prank(governor);
-        mod.abandonVault(1);
+        _abandon(1);
         // Exits keep working from idle.
         assertGt(_redeem(alice, USDS, 1_000e18), 0);
         // Nothing can be recovered while the vault is blind (anyone may try).
-        vm.expectRevert();
+        vm.expectRevert(bytes("blind")); // the blind vault's own refusal
         mod.recover(address(adapter));
         // (c) the vault answers again: anyone pulls it back to idle.
         vault.setBlind(false);
@@ -98,8 +96,7 @@ contract AuditD1StableVaultTest is StableBase {
     function test_abandonDropsThePendingSetYield() public {
         _fill();
         _propose(abi.encode(SET_YIELD | 1, address(0), uint16(0), uint16(2_500), uint128(10_000e18), uint16(0)));
-        vm.prank(governor);
-        mod.abandonVault(1);
+        _abandon(1);
         (, uint256 eta) = mod.pendingOf(SET_YIELD | 1);
         assertEq(eta, 0);
     }
@@ -120,8 +117,7 @@ contract AuditD1StableVaultTest is StableBase {
         vm.prank(bob);
         mod.mint(USDS, 1_000e18, 0, bob);
         // (b) SET_YIELD to idle would revert at apply (it empties the vault first): the Safe abandons instead.
-        vm.prank(governor);
-        mod.abandonVault(1);
+        _abandon(1);
         assertApproxEqAbs(_bad(), 26_000e18, 50e18);
         // (c) the queue clears: recovered.
         vault.setStuck(false);
@@ -176,8 +172,7 @@ contract AuditD1StableVaultTest is StableBase {
         assertFalse(mod.mintOpen(USDS), "(a) reads short: closed");
         mod.poke(USDS);
         assertApproxEqAbs(_bad(), 26_000e18, 50e18, "read as a vault loss (fails closed)");
-        vm.prank(governor);
-        mod.abandonVault(1);
+        _abandon(1);
         vault.setUnits(1, 1);
         mod.recover(address(adapter));
         assertGt(mod.owned(USDS), 25_000e18, "the value is back with the leg");

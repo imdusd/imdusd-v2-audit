@@ -456,7 +456,9 @@ library EthConfig {
         c.migratorClosed = true;
         c.bridge.enabled = true;
         (c.chain.capped, c.chain.chainLine) = (true, CHAIN_LINE); // set at genesis (stage 3); raisable by SET_CHAIN_LINE
-        c.chain.exoticMargin = 15_000e18; // PLACEHOLDER(eth: exotic margin 15k = 10% of the 150k exotic cap, Parameters genesis)
+        // The margin rule (an internal review): sized against the exotic hub rows IN FORCE, not the 150k exotic cap (15k
+        // would forgive the loss of the whole launch exotic book): 10% of house 5,000 + fixed loans 3,000 + Migrator 2,000 = 10,000.
+        c.chain.exoticMargin = 1_000e18; // PLACEHOLDER(eth: exotic margin 1k = 10% of the 10k exotic rows in force, Parameters genesis)
         c.launch.lines = new uint128[](c.ilks.length);
         for (uint256 i; i < c.ilks.length; ++i) {
             c.launch.lines[i] = _launchLine(c.ilks[i].ilk); // C1's first lines: the launch split (below)
@@ -649,7 +651,9 @@ library RobinhoodConfig {
     function launch() internal pure returns (DeployTypes.Config memory c) {
         c = get();
         c.hub = DeployTypes.Hub({totalCap: 100_000e18, exoticCap: 30_000e18, exoticFloor: 30_000e18, reserveMultiple: 3}); // PLACEHOLDER(robinhood: hub totalCap 100k / exoticCap 30k / exoticFloor 30k, constructor)
-        c.chain.exoticMargin = 3_000e18; // PLACEHOLDER(robinhood: exotic margin 3k = 10% of the 30k exotic cap, Parameters genesis)
+        // 3k = 10% of the 30k exotic CAP, but 60% of the 5k lender row in force; 10% of the row would be 500. The margin
+        // rule resized Ethereum only: left as it was, for the caps round.
+        c.chain.exoticMargin = 3_000e18; // PLACEHOLDER(robinhood: exotic margin 3k = 60% of the 5k lender row in force; 10% would be 500, Parameters genesis)
         // THE LAUNCH PEG RULE: 4663's share of the 50,000 borrowed bootstrap is 9,000 = lines 4,000 + lender row 5,000.
         c.launch.lines = new uint128[](c.ilks.length);
         for (uint256 i; i < c.ilks.length; ++i) {
@@ -852,8 +856,8 @@ library BaseConfig {
 }
 
 /// @notice Robinhood Chain stage 6: MarketCalendar2 (seeded 2026-2028), one StockOracle per ticker, the
-/// MorphoLender (hub spoke), the StockMarketSeeder and the StockLiquidator. Oracle constants are taken from the design,
-/// flagged for review. LLTV and caps per ticker are GOVERNANCE'S: the values below
+/// MorphoLender (hub spoke), the StockMarketSeeder and the StockLiquidator. Oracle constants are design S's
+/// (the design report). LLTV and caps per ticker are GOVERNANCE'S: the values below
 /// are the researched CANDIDATES and placeholder caps, used only by the Safe's ML files and the rehearsals. A market's
 /// LLTV is immutable once created: decide it before file ML / the market's creation.
 library StocksConfig {
@@ -877,36 +881,36 @@ library StocksConfig {
         bytes32 name;
         address token;
         address feed;
-        bool hours24;
-        uint256 hold;
-        uint256 bound;
-        uint256 up;
-        uint256 down; // > the fall the LLTV absorbs, 1 - LLTV x LIF (StocksConfigRules.t.sol)
-        uint256 soft; // <= down: below it a drop prices only once held (the held median); == down: no held region
+        bool sessionRounds; // both rounds printed in this regular session (feeds that print often in session: CRCL, MSTR)
+        uint256 jump; // bps: the largest move between the last two rounds that prices (design S)
         uint256 lltv; // OPEN: the researched candidate
         uint128 cap; // OPEN: placeholder
+        /// @dev StockOracle.MIN_ANSWER (feed units, 8 decimals), immutable: below it the market is unpriced as a dead feed
+        /// (F7; the answer floor). A tenth of the level at deploy; the recorded 2026-06..11 answers never come near it
+        /// (lowest honest answer / MIN_ANSWER >= 7.8x on every ticker, USO the closest: StockOracleReplay asserts it).
+        uint256 minAnswer;
     }
 
     function tickers() internal pure returns (Ticker[] memory t) {
         // PLACEHOLDER(robinhood: per-ticker LLTV and cap below, files ML; a market's LLTV is immutable)
-        // PLACEHOLDER(robinhood: per-ticker DOWN band, immutable in each StockOracle; wider than 1 - LLTV x LIF)
-        // PLACEHOLDER(robinhood: per-ticker SOFT line, immutable in each StockOracle; the old DOWN where DOWN widened)
-        // SOFT per market: the old line where DOWN was widened (CRCL, MSTR 35% under DOWN 60%; SGOV 3% under
-        // 12%): a drop past it prices only once it is held at most of 5 instants 75 s apart over HOLD_DROP (the held median: the
-        // median of the held answers), so one glitch round cannot liquidate. Where DOWN
-        // did not move, SOFT = DOWN (no held region; behaviour as before).
-        // DOWN per market: a real crash the LLTV can absorb must still price, so Morpho can liquidate
-        // it cleanly: 1 - LLTV x LIF (Morpho's incentive, min(1.15, 1 / (1 - 0.3 (1 - LLTV)))) lies strictly inside DOWN.
-        // 77%: 17.3% < 20%; 62.5%: 29.6% < 35%; 38.5% (CRCL, MSTR): 55.7% < 60% (was 35%); 86% (SGOV): 10.2% < 12% (was 3%).
+        // PLACEHOLDER(robinhood: per-ticker SESSION_ROUNDS and JUMP, immutable in each StockOracle; design S)
+        // Design S (the design report): regular session only; the price is
+        // min(latest, previous round), unpriced when they differ by more than JUMP. SESSION_ROUNDS on where the feed prints
+        // often in session (CRCL, MSTR: ~2.5-3 min to two in-session rounds); off elsewhere (SPY priced only 19.9% of the
+        // session with it on, SGOV 0%). JUMP 5%, SGOV 2%. The config rule (StocksConfigRules.t.sol):
+        // LLTV x (1 + JUMP) x LIF < 1 per market: 77% 0.868; 62.5% 0.740; 38.5% 0.465; SGOV 86% 0.916.
+        // PLACEHOLDER(robinhood: per-ticker MIN_ANSWER below, a tenth of the level at deploy, immutable in each StockOracle; the answer floor)
+        // MIN_ANSWER = a tenth of the last recorded answer (2026-11, data-stock-oracle), rounded down: SPY 699 -> 69, AAPL 344
+        // -> 34, NVDA 130 -> 13, TSLA 350 -> 35, USO 139 -> 13, SPCX 129 -> 12, CRCL 48.8 -> 4.8, MSTR 79.4 -> 7.9, SGOV 101.6 -> 10.
         t = new Ticker[](9);
-        t[0] = Ticker("SPY", RobinhoodConfig.SPY, RobinhoodConfig.CL_SPY, true, 3600, 800, 1000, 2000, 2000, 0.77e18, 5_000e18);
-        t[1] = Ticker("AAPL", RobinhoodConfig.AAPL, RobinhoodConfig.CL_AAPL, true, 3600, 1000, 2000, 3500, 3500, 0.625e18, 3_000e18);
-        t[2] = Ticker("NVDA", RobinhoodConfig.NVDA, RobinhoodConfig.CL_NVDA, true, 3600, 1000, 2000, 3500, 3500, 0.625e18, 5_000e18);
-        t[3] = Ticker("TSLA", RobinhoodConfig.TSLA, RobinhoodConfig.CL_TSLA, true, 3600, 1000, 2000, 3500, 3500, 0.625e18, 3_000e18);
-        t[4] = Ticker("USO", RobinhoodConfig.USO, RobinhoodConfig.CL_USO, true, 7200, 1000, 2000, 3500, 3500, 0.625e18, 2_000e18);
-        t[5] = Ticker("SPCX", RobinhoodConfig.SPCX, RobinhoodConfig.CL_SPCX, true, 7200, 1000, 2000, 3500, 3500, 0.625e18, 2_000e18);
-        t[6] = Ticker("CRCL", RobinhoodConfig.CRCL, RobinhoodConfig.CL_CRCL, false, 0, 1000, 2000, 6000, 3500, 0.385e18, 1_500e18);
-        t[7] = Ticker("MSTR", RobinhoodConfig.MSTR, RobinhoodConfig.CL_MSTR, false, 0, 1000, 2000, 6000, 3500, 0.385e18, 1_500e18);
-        t[8] = Ticker("SGOV", RobinhoodConfig.SGOV, RobinhoodConfig.CL_SGOV, false, 0, 300, 100, 1200, 300, 0.86e18, 7_000e18);
+        t[0] = Ticker("SPY", RobinhoodConfig.SPY, RobinhoodConfig.CL_SPY, false, 500, 0.77e18, 5_000e18, 69e8);
+        t[1] = Ticker("AAPL", RobinhoodConfig.AAPL, RobinhoodConfig.CL_AAPL, false, 500, 0.625e18, 3_000e18, 34e8);
+        t[2] = Ticker("NVDA", RobinhoodConfig.NVDA, RobinhoodConfig.CL_NVDA, false, 500, 0.625e18, 5_000e18, 13e8);
+        t[3] = Ticker("TSLA", RobinhoodConfig.TSLA, RobinhoodConfig.CL_TSLA, false, 500, 0.625e18, 3_000e18, 35e8);
+        t[4] = Ticker("USO", RobinhoodConfig.USO, RobinhoodConfig.CL_USO, false, 500, 0.625e18, 2_000e18, 13e8);
+        t[5] = Ticker("SPCX", RobinhoodConfig.SPCX, RobinhoodConfig.CL_SPCX, false, 500, 0.625e18, 2_000e18, 12e8);
+        t[6] = Ticker("CRCL", RobinhoodConfig.CRCL, RobinhoodConfig.CL_CRCL, true, 500, 0.385e18, 1_500e18, 4.8e8);
+        t[7] = Ticker("MSTR", RobinhoodConfig.MSTR, RobinhoodConfig.CL_MSTR, true, 500, 0.385e18, 1_500e18, 7.9e8);
+        t[8] = Ticker("SGOV", RobinhoodConfig.SGOV, RobinhoodConfig.CL_SGOV, false, 200, 0.86e18, 7_000e18, 10e8);
     }
 }

@@ -11,6 +11,9 @@ via_ir = true
 bytecode_hash = "none"
 # Each top-level call is its own transaction, so transient storage (the reentrancy lock) clears between them.
 isolate = true
+# Forge 1.9's default (dynamic test linking) let a constructor-refusal test pass a mutant: every script already passes
+# --no-dynamic-test-linking; this keeps a plain `forge test` the same.
+dynamic_test_linking = false
 # Read-only: the recorded feed rounds the StockOracle replay test loads (test/unit/StockOracleReplay.t.sol) and the recorded
 # IMD prices of the fixed-loans replay (test/unit/FixedLoansReplay.t.sol).
 fs_permissions = [

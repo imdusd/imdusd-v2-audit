@@ -15,6 +15,12 @@ interface ICoverable {
         returns (uint128 debt, uint128 collateral, uint256 weighted, uint64 lastAccrual, uint128 badDebt);
 }
 
+/// @dev The Ledger's owed-collateral payout (an internal review).
+interface ILedgerOwed {
+    function owedToTreasury(address join) external view returns (uint256);
+    function payOwed(address join, address to, uint256 amount) external;
+}
+
 /// @dev The fee notes' face sold and not yet redeemed (FeeNotes.outstanding).
 interface INoteBook {
     function outstanding() external view returns (uint256);
@@ -81,6 +87,10 @@ contract Treasury is Governed {
     }
 
     /// @notice Name the fee-notes contract. Once; the wirer's only other power here.
+    /// Unlike the house Treasury there is no "refused once the Ledger is wired" guard: the core plan wires the Ledger at stage 2
+    /// and the notes at genesis (stage 4). Every launch config sets `pegQuote`, so the plan spends this slot on every chain
+    /// (test/unit/LaunchConfigs.t.sol, an internal review); a config without notes must spend it some other way, or
+    /// the deployer keeps an untimelocked `payNote` of this balance.
     function wireNotes(address notes_) external {
         if (msg.sender != wirer) revert Unauthorized();
         if (notes != address(0)) revert AlreadyWired();
@@ -168,10 +178,18 @@ contract Treasury is Governed {
         abi.decode(payload, (address, address, uint256));
     }
 
-    /// @dev payload = (asset, to, amount)
+    /// @dev payload = (asset, to, amount). OWED COLLATERAL (an internal review, the owed rule): when `asset` is a
+    /// Join in which the Ledger holds collateral owed here (`ledger.owedToTreasury(asset) != 0`: a Treasury cut, fee or
+    /// harvest the token would not send to this address), the payout is `amount` of that collateral from the Join to `to`
+    /// (`Ledger.payOwed`), so a Treasury the token's issuer has blocklisted is still paid, where the Safe chose, after the same
+    /// 48 h. A Join is never a token this contract holds, so the two readings cannot meet. Anyone may instead push the whole
+    /// amount here (`Ledger.payOwed` called by anyone) once the token sends here again.
     function _apply(bytes memory payload) internal override {
         (address asset, address to, uint256 amount) = abi.decode(payload, (address, address, uint256));
-        IERC20(asset).safeTransfer(to, amount);
+        (bool ok, bytes memory owed) =
+            address(ledger).staticcall(abi.encodeCall(ILedgerOwed.owedToTreasury, (asset))); // unwired: empty, not owed
+        if (ok && owed.length >= 32 && abi.decode(owed, (uint256)) != 0) ILedgerOwed(address(ledger)).payOwed(asset, to, amount);
+        else IERC20(asset).safeTransfer(to, amount);
         emit Paid(asset, to, amount);
     }
 }

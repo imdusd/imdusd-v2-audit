@@ -80,9 +80,32 @@ contract LenderHandler is Test {
     // ------------------------------------------------------------------ the walk
 
     function act(uint256 seed) external {
+        _act(seed, false);
+    }
+
+    // An internal review: the campaign's entry. Hashed seeds (forge's dictionary starves most kinds of `act`), and a
+    // price move into the band where alice's loan is liquidatable but not under water past the incentive (or under water),
+    // followed by an outside liquidation or ours (3 times in 4): the campaign never liquidated without bad debt (0 in 128
+    // runs) and our liquidator ran once.
+    uint256 internal _nonce;
+    uint256 internal _follow;
+    uint256 internal _follow2; // tried after _follow
+    uint256 internal _followAt; // on this market
+    uint256 public okBand;
+
+    function actHashed(uint256 seed) external {
+        _act(uint256(keccak256(abi.encode(seed, ++_nonce))), true);
+    }
+
+    function _act(uint256 seed, bool gates) internal {
         uint256 kind = seed % 17;
         if (kind == 9 && (seed >> 50) % 4 != 0) kind = 8; // repay less often than borrow
+        if (gates && (kind == 10 || (kind == 15 && (seed >> 60) % 2 == 0))) kind = 17;
         uint256 i = (seed >> 8) % mps.length;
+        if (gates && _follow != 0) {
+            if ((seed >> 70) % 4 != 0) (kind, i) = (_follow, _followAt);
+            (_follow, _follow2) = (_follow2, 0);
+        }
         uint256 amt = (seed >> 16) % 60_000e18;
         (lastKind, lastIndex) = (kind, i);
         Snap memory s0 = _snap();
@@ -201,12 +224,31 @@ contract LenderHandler is Test {
             Position memory p = mm.position(_id(i), alice);
             if (p.collateral != 0 && p.borrowShares != 0) {
                 vm.prank(operator);
-                try liq.liquidate(mps[i], alice, p.collateral, 0, 0, 1_000_000e18) {
+                try liq.liquidate(mps[i], alice, p.collateral, 0, 1_000_000e18) {
                     ++okOurLiq;
                     // obligation (c): our own liquidation reports in its own transaction
                     (,, uint256 pr) = lender.marketOf(i);
                     if (pr > _claim(i)) _bad("L4: our liquidation left principal above the claim");
                 } catch {}
+            }
+        } else if (kind == 17) {
+            // alice's loan into (debt x LIF, debt / LLTV) per unit of collateral: liquidatable, the collateral still covers
+            Position memory p = mm.position(_id(i), alice);
+            Market memory m = mm.market(_id(i));
+            if (p.collateral != 0 && p.borrowShares != 0 && m.totalBorrowShares != 0) {
+                uint256 debt = uint256(p.borrowShares) * m.totalBorrowAssets / m.totalBorrowShares + 1;
+                uint256 lltv = mps[i].lltv;
+                uint256 lif = 1e36 / (1e18 - 0.3e18 * (1e18 - lltv) / 1e18);
+                if (lif > 1.15e18) lif = 1.15e18;
+                uint256 mid = (lif + 1e36 / lltv) / 2;
+                // two in five: inside the band (an outsider then liquidates without bad debt); else under water at 80% of
+                // debt x LIF (an outsider realises bad debt, or, two in five, our liquidator seizes it all)
+                uint256 x = (seed >> 80) % 5;
+                oracles[i].set(debt * 1e36 / p.collateral * (x < 2 ? mid : lif * 8 / 10) / 1e18);
+                ++okBand;
+                (_follow, _followAt) = (x >= 3 ? 12 : 11, i);
+            } else {
+                (_follow, _follow2, _followAt) = (8, 17, i); // no loan to move yet: alice borrows, then the band move
             }
         } else if (kind == 13) {
             uint256 dt = (seed >> 24) % 30 days;
