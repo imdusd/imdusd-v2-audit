@@ -38,8 +38,9 @@ contract TreasurySpendTest is Test {
         t.propose(abi.encode(address(usd), gov, uint256(bal))); // Safe's routine payout, no bad debt at propose
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         ledger.book(bad); // a liquidation books bad debt (its own-tx cover found nothing or was starved)
-        // property: Treasury imdUSD never leaves (other than to cover) while core bad debt is booked
-        vm.prank(stranger);
+        // property: Treasury imdUSD never leaves (other than to cover) while core bad debt is booked (goal-2 TGE-1: an imdUSD
+        // payout is the governor's to apply, so the guard is checked as the Safe applies it)
+        vm.prank(gov);
         vm.expectRevert(Treasury.BadDebtOutstanding.selector);
         t.applyPending();
     }
@@ -55,7 +56,7 @@ contract TreasurySpendTest is Test {
         vm.prank(gov);
         t.propose(abi.encode(address(usd), gov, uint256(amt)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.prank(stranger);
+        vm.prank(gov); // goal-2 TGE-1: governor-applied
         if (uint256(amt) + face > bal) {
             vm.expectRevert(Treasury.NotesShort.selector);
             t.applyPending();

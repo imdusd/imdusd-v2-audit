@@ -17,7 +17,7 @@ import {StockMarketSeeder} from "../../src/morpho/StockMarketSeeder.sol";
 import {StockLiquidator} from "../../src/morpho/StockLiquidator.sol";
 import {RobinhoodConfig} from "../../script/DeployConfig.sol";
 import {TestSpoke} from "../utils/HubKit.sol";
-import {HasCode} from "../utils/LenderBase.sol";
+import {HasCode, QuietPulse} from "../utils/LenderBase.sol";
 
 interface IFeedF {
     function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);
@@ -71,7 +71,8 @@ contract MorphoLenderForkTest is Test {
         hub = new MinterHub(usd, safe, treasury, 1_000_000e18, 100_000e18, 100_000e18, 3);
         usd.wire(address(new HasCode()), address(hub), address(new HasCode()));
         faucet = new TestSpoke(hub);
-        lender = new MorphoLender(MORPHO, IMinterHub(address(hub)), treasury, safe, IRM, allocator, address(cal));
+        address quiet = address(new QuietPulse());
+        lender = new MorphoLender(MORPHO, IMinterHub(address(hub)), treasury, safe, IRM, allocator, address(cal), quiet);
         MinterHub.NewSpoke[] memory list = new MinterHub.NewSpoke[](2);
         list[0] = MinterHub.NewSpoke(address(faucet), 500_000e18, false, 0);
         list[1] = MinterHub.NewSpoke(address(lender), 50_000e18, true, 2_000);
@@ -95,7 +96,7 @@ contract MorphoLenderForkTest is Test {
                 smallStep: 0.01e18,
                 maxAnswer: 1e13,
                 minAnswer: 1e8, // $1: far under every live answer (the answer floor's tenth is StocksConfig's; these forks test the rule)
-                pulse: address(0)
+                pulse: quiet // the lender's Pulse (goal audit 2 SO-2: APPROVE binds it)
             })
         );
         mp = MarketParams(address(usd), NVDA, address(oracle), IRM, LLTV);

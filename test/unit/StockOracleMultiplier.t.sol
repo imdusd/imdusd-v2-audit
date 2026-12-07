@@ -36,8 +36,9 @@ contract StockOracleMultiplierTest is StockOracleBase {
         _schedule(1.002267e18, 563); // SGOV's November step, scheduled 9.5 minutes ahead
         _unpriced(o, StockOracle.Frozen.selector); // from the block it is scheduled
         _unpriced(oS, StockOracle.Frozen.selector);
-        vm.expectRevert(StockOracle.MultiplierPending.selector);
-        o.sync(); // not yet in effect
+        o.sync(); // not yet in effect: records the time it saw the change pending (goal audit 2 SO-1), never a revert
+        assertEq(o.heldAt(), vm.getBlockTimestamp());
+        assertEq(o.syncedAt(), 0);
         _at(monOpen + 10 minutes + 563);
         assertEq(token.uiMultiplier(), 1.002267e18);
         _unpriced(o, StockOracle.Frozen.selector); // in effect, not recorded
@@ -275,7 +276,7 @@ contract StockOracleMultiplierTest is StockOracleBase {
             }
             if (wasPending && !o.pendingRelease()) assertEq(act, 5, "only forceRelease() ends a strict freeze");
             bool held = token.newUIMultiplier() != token.uiMultiplier() || token.uiMultiplier() != o.seenMultiplier()
-                || o.pendingRelease();
+                || o.pendingRelease() || token.effectiveAt() > vm.getBlockTimestamp(); // SO-1: a change still to come
             if (held) _unpriced(o, StockOracle.Frozen.selector);
             assertEq(o.frozen(), held);
         }

@@ -295,7 +295,7 @@ contract Liquidator is TransientReentrancyGuard {
     function releaseEdgeMark(uint256 id) external {
         if (ledger.debtOf(id) != 0) {
             bytes32 ilk = ledger.ilkOf(id);
-            _tick(ilk, pricer.quote(ilk).priced);
+            tick(ilk); // goal audit 2 LRH-4: through `tick`'s try, so a type whose quote read reverts is unpriced, not stuck
             uint256 since = clocks[ilk].unpricedSince;
             if (since == 0 || block.timestamp <= since + EDGE_MARK_MAX_UNPRICED) revert EdgeMarkLive();
         }

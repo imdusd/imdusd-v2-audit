@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IOracle} from "../vendor/morpho/IOracle.sol";
 import {MarketCalendar2} from "./MarketCalendar2.sol";
 
@@ -30,8 +31,9 @@ interface IPulseGrace {
 ///   4. the latest round is the first of its proxy phase (uint64(id) <= 1)         -> revert NoPrevious
 ///      round id - 1 unreadable, undated or dated after t0                         -> revert BadRound
 ///      a1 < MIN_ANSWER or a1 > MAX_ANSWER                                         -> revert BadAnswer
-///   5. t0 <= syncedAt (no round since the last recorded multiplier change), or SESSION_ROUNDS, t1 < today's regular open
-///      and less than SESSION_WAIT since it (the session has not printed two rounds yet)  -> revert NotYet
+///   5. t0 <= the latest multiplier change (max of the token's `effectiveAt`, `syncedAt` and `heldAt`: no round since it),
+///      or SESSION_ROUNDS, t1 < today's regular open and less than SESSION_WAIT since it (the session has not printed two
+///      rounds yet)                                                                -> revert NotYet
 ///   6. |a0 - a1| > a1 x JUMP                                                      -> revert Jump
 ///   7. price = min(a0, a1) x SCALE
 /// CLAIMS (the audit's F1-F8, corrected by later reviews; F7 is the answer floor, F8 the sequencer grace).
@@ -74,7 +76,8 @@ interface IPulseGrace {
 /// revert makes Morpho refuse `borrow`, `liquidate` and `withdrawCollateral` with debt, while `repay`, `supply`,
 /// `withdraw`, `supplyCollateral` and a debt-free `withdrawCollateral` never read the oracle.
 ///
-/// MULTIPLIER (split or dividend). Frozen from the block a change is scheduled until `sync` records it. A change of at
+/// MULTIPLIER (split or dividend). Frozen from the block a change is scheduled (the token reads two multipliers, or an
+/// `effectiveAt` still to come) until `sync` records it. A change of at
 /// most SMALL_STEP measured against the step base is released by `sync` itself. The step base is the multiplier recorded
 /// before the last change while that change is younger than STEP_SETTLE of open-market time, else the last recorded
 /// multiplier: quick small steps add up against the base and a large total still freezes. A larger step stays frozen until
@@ -86,6 +89,14 @@ interface IPulseGrace {
 /// the price, only to which changes need the Safe). The round before it may predate the change: it can only lower the price,
 /// within JUMP (F1's class). Cost: after a change the market waits for the feed's next round (a 0.5% move or the 24 h
 /// heartbeat). Residual: a round the DON prints after `sync` still in the old unit (its own lag) is trusted.
+/// UNRECORDED CHANGES (goal audit 2 SO-1): a change that takes effect and is undone (A -> B -> A) before
+/// any `sync` can record it (while the return is scheduled the token is unsettled) leaves `seenMultiplier` at A, so the
+/// rounds the DON printed in B units would price after the return. So the price never uses a latest round printed at or
+/// before the LATEST change the chain shows, recorded or not: the token's `effectiveAt()` (Robinhood's stock token, read on
+/// 4663: `updateMultiplier(m, at)` needs at >= now and overwrites a change still pending, `updateMultiplier(m)` sets
+/// at = now, so `effectiveAt` never moves back and is the time of the latest change once it has passed), `syncedAt`, and
+/// `heldAt`: `sync` called while a change is pending records the time instead of reverting (the keeper syncs every pass
+/// while frozen), which bounds a token whose `effectiveAt` cannot be read (then read as 0, never a freeze by itself).
 /// `sync` never reverts on a readable settled multiplier (goal audit SMF-2: the step saturates instead of overflowing), so a
 /// freeze always reaches `pendingRelease` and the Safe's forced release.
 contract StockOracle is IOracle {
@@ -145,6 +156,8 @@ contract StockOracle is IOracle {
     uint64 public forceEta;
     /// @notice When `sync` last recorded a multiplier change (0: never). `price` needs a latest round printed after it.
     uint64 public syncedAt;
+    /// @notice When `sync` last saw a change pending (0: never; SO-1). `price` needs a latest round printed after it.
+    uint64 public heldAt;
     /// @notice The token's multiplier as last recorded by `sync` (at construction: the one then live).
     uint256 public seenMultiplier;
     /// @notice The step base (see MULTIPLIER).
@@ -224,7 +237,8 @@ contract StockOracle is IOracle {
 
     /// @inheritdoc IOracle
     function price() external view returns (uint256) {
-        if (frozen()) revert Frozen();
+        (bool f, uint256 last) = _hold();
+        if (f) revert Frozen();
         if (address(pulse) != address(0) && pulse.inGrace()) revert Grace();
         (uint80 id, uint256 a0, uint256 t0) = _latest();
         if (block.timestamp - t0 > MAX_AGE && calendar.openTime(t0, block.timestamp) > MAX_AGE) revert Stale();
@@ -235,7 +249,9 @@ contract StockOracle is IOracle {
         if (!ok || t1 == 0 || t1 > t0) revert BadRound();
         if (ans1 <= 0 || uint256(ans1) < MIN_ANSWER || uint256(ans1) > MAX_ANSWER) revert BadAnswer();
         uint256 a1 = uint256(ans1);
-        if (t0 <= syncedAt || (SESSION_ROUNDS && t1 < open && block.timestamp < open + SESSION_WAIT)) revert NotYet();
+        if (syncedAt > last) last = syncedAt;
+        if (heldAt > last) last = heldAt;
+        if (t0 <= last || (SESSION_ROUNDS && t1 < open && block.timestamp < open + SESSION_WAIT)) revert NotYet();
         if ((a0 > a1 ? a0 - a1 : a1 - a0) * BPS > a1 * JUMP) revert Jump();
         return (a0 < a1 ? a0 : a1) * SCALE;
     }
@@ -243,10 +259,8 @@ contract StockOracle is IOracle {
     /// @notice True while the issuer or a multiplier change holds the market: the token or registry is paused, the token's
     /// oracle flag is set, Morpho is blocked, any of those reads fails, a multiplier change is scheduled or not yet recorded
     /// by `sync`, or a large step awaits the forced release.
-    function frozen() public view returns (bool) {
-        if (pendingRelease || issuerHold()) return true;
-        (bool ok, uint256 current) = _settled();
-        return !ok || current != seenMultiplier;
+    function frozen() public view returns (bool f) {
+        (f,) = _hold();
     }
 
     /// @notice The issuer-state part of `frozen` (fail closed: an unreadable flag counts as set).
@@ -259,10 +273,15 @@ contract StockOracle is IOracle {
     // ---------------------------------------------------------------- the multiplier
 
     /// @notice Record the token's multiplier once a change has taken effect (anyone). A change of at most SMALL_STEP from
-    /// the step base is released here; a larger one freezes the market until the forced release.
+    /// the step base is released here; a larger one freezes the market until the forced release. While a change is pending
+    /// it records the time in `heldAt` and never reverts (SO-1: a return scheduled while the change is live must not keep
+    /// the change unrecorded).
     function sync() external {
-        (bool ok, uint256 current) = _settled();
-        if (!ok) revert MultiplierPending();
+        (bool ok, uint256 current,) = _settled();
+        if (!ok) {
+            heldAt = uint64(block.timestamp);
+            return;
+        }
         if (current == seenMultiplier) return;
         // the last recorded change has settled: the next step is measured from it (never while a freeze stands: the base
         // stays the multiplier before the large step until the release)
@@ -272,10 +291,11 @@ contract StockOracle is IOracle {
         uint256 base = baseMultiplier;
         // rounded up; to a multiplier of 0 is a step of 100%, from one of 0 is a step with no bound, and one too large to
         // compute saturates (never a revert: a sync that cannot run would leave the market frozen with no exit; SMF-2)
+        // goal audit 2 SO-3: the bound is on the ratio (diff / base), never on diff x WAD, so a small step at a large base
+        // is measured, not saturated
         uint256 diff = current > base ? current - base : base - current;
-        uint256 step = base == 0 || diff > (type(uint256).max - base) / WAD
-            ? type(uint256).max / WAD
-            : (diff * WAD + base - 1) / base;
+        uint256 step = type(uint256).max / WAD;
+        if (base != 0 && diff / base < step) step = Math.mulDiv(diff, WAD, base, Math.Rounding.Ceil);
         if (!pendingRelease && step <= SMALL_STEP) {
             emit MultiplierSeen(current, step, false);
             return;
@@ -307,7 +327,7 @@ contract StockOracle is IOracle {
         uint256 eta = forceEta;
         if (eta == 0 || forceId != freezeId) revert NoForce();
         if (block.timestamp < eta || block.timestamp > eta + FORCE_EXPIRY) revert TooEarly();
-        (bool ok, uint256 current) = _settled();
+        (bool ok, uint256 current,) = _settled();
         if (!ok || current != seenMultiplier) revert MultiplierPending();
         pendingRelease = false;
         forceEta = 0;
@@ -337,11 +357,19 @@ contract StockOracle is IOracle {
         (, answer,, at,) = abi.decode(ret, (uint80, int256, uint256, uint256, uint80));
     }
 
-    /// @dev (true, m) when no change is scheduled: `uiMultiplier() == newUIMultiplier() == m`.
-    function _settled() private view returns (bool, uint256) {
+    /// @dev (frozen, the token's latest change time): see `frozen` and THE RULE 5.
+    function _hold() private view returns (bool, uint256) {
+        (bool ok, uint256 current, uint256 at) = _settled();
+        return (pendingRelease || issuerHold() || !ok || current != seenMultiplier, at);
+    }
+
+    /// @dev (true, m, at) when no change is scheduled: `uiMultiplier() == newUIMultiplier() == m` and `effectiveAt() = at`
+    /// has passed (an unreadable `effectiveAt` reads 0: the sync records bound it, SO-1).
+    function _settled() private view returns (bool, uint256, uint256) {
         (bool ok1, uint256 current) = _word(token, abi.encodeWithSignature("uiMultiplier()"));
         (bool ok2, uint256 next) = _word(token, abi.encodeWithSignature("newUIMultiplier()"));
-        return (ok1 && ok2 && current == next, current);
+        (, uint256 at) = _word(token, abi.encodeWithSignature("effectiveAt()"));
+        return (ok1 && ok2 && current == next && at <= block.timestamp, current, at);
     }
 
     /// @dev True unless the call succeeds and returns false.

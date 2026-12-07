@@ -145,6 +145,7 @@ contract SeatsTest is SeatSystem {
         vm.prank(governor);
         treasury.propose(abi.encode(asset, to, amount));
         _skip(48 hours);
+        vm.prank(governor); // goal-2 TGE-1: an imdUSD payout is governor-applied
         treasury.applyPending();
         _refresh();
     }
@@ -905,7 +906,7 @@ contract SeatsTest is SeatSystem {
             uint256 acc = seatFeed.acceptedMedian();
             if (raw <= prev) assertEq(acc, viewed, "view == recorded (a fall)");
             else assertEq(viewed, prev, "an unrecorded rise waits");
-            uint256 lowest = prev * 8000 / 10_000;
+            uint256 lowest = (prev * 8000 + 9999) / 10_000; // rounded up (goal audit 2 SFJ-2)
             assertGe(acc, lowest, "at most 20% per update");
             if (raw >= lowest) assertEq(acc, raw, "raw within the cap passes through");
             else assertEq(acc, lowest);

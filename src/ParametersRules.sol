@@ -97,6 +97,9 @@ contract ParametersRules is ParametersBase {
             uint256 cur = cap[ilk];
             if (!exists(ilk)) revert UnknownIlk();
             if (cur == 0 || cap_ <= cur || (cap_ > 2 * cur && cap_ > _liveLow(ilk))) revert OutOfBounds();
+            // FR2-1: a new raise proposed = the Safe has seen the cap standing; the pre-raise record goes (at apply the
+            // apply below writes it again, so this clear only bites at propose).
+            delete capBeforeRaise[ilk];
         } else if (kind == BATCH) {
             (, bytes[] memory items) = abi.decode(payload, (uint8, bytes[]));
             if (items.length == 0 || items.length > MAX_BATCH) revert OutOfBounds();
@@ -207,6 +210,7 @@ contract ParametersRules is ParametersBase {
             emit ExoticMarginSet(margin);
         } else if (kind == SET_CAP) {
             (, bytes32 ilk, uint256 cap_) = abi.decode(payload, (uint8, bytes32, uint256));
+            capBeforeRaise[ilk] = cap[ilk]; // goal-2 M1 / FR2-1: the cap standing before THIS raise (non-zero: a raise)
             _setCap(ilk, cap_);
         } else if (kind == SET_TARGET) {
             (, bytes32 ilk, uint64 buffer) = abi.decode(payload, (uint8, bytes32, uint64));

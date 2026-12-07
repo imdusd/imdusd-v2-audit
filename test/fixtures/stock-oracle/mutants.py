@@ -32,10 +32,23 @@ PREV_ROUND = 'if (!ok || t1 == 0 || t1 > t0) revert BadRound();'
 PREV_ANS = 'if (ans1 <= 0 || uint256(ans1) < MIN_ANSWER || uint256(ans1) > MAX_ANSWER) revert BadAnswer();'
 GRACE = 'if (address(pulse) != address(0) && pulse.inGrace()) revert Grace();'
 S12 = 'test/unit/AuditS12StockFloor.t.sol'
-NOTYET = 'if (t0 <= syncedAt || (SESSION_ROUNDS && t1 < open && block.timestamp < open + SESSION_WAIT)) revert NotYet();'
+NOTYET = 'if (t0 <= last || (SESSION_ROUNDS && t1 < open && block.timestamp < open + SESSION_WAIT)) revert NotYet();'
 NOSR = NOTYET.replace(' || (SESSION_ROUNDS && t1 < open && block.timestamp < open + SESSION_WAIT)', '')
 G = 'test/unit/AuditGoalStocks.t.sol'
-STEP_SAT = 'uint256 step = base == 0 || diff > (type(uint256).max - base) / WAD'
+STEP_SAT = 'if (base != 0 && diff / base < step) step = Math.mulDiv(diff, WAD, base, Math.Rounding.Ceil);'
+STEP_OLD = '''        uint256 step = type(uint256).max / WAD;
+        if (base != 0 && diff / base < step) step = Math.mulDiv(diff, WAD, base, Math.Rounding.Ceil);'''
+# goal audit 2 SO-1: every term of the latest-change time, the pending sync record, effectiveAt in settled
+LAST_EFF = '(bool f, uint256 last) = _hold();'
+LAST_SYNC = '        if (syncedAt > last) last = syncedAt;\n'
+LAST_HELD = '        if (heldAt > last) last = heldAt;\n'
+HELD_REC = '''        if (!ok) {
+            heldAt = uint64(block.timestamp);
+            return;
+        }'''
+SETTLED_AT = 'current == next && at <= block.timestamp'
+G2 = 'test/unit/Goal2StockOracle.t.sol'
+FM = 'test/fork/StockMultiplier.fork.t.sol'
 FLOOR = '            if (s < floor) s = floor;\n'
 JUMPL = 'if ((a0 > a1 ? a0 - a1 : a1 - a0) * BPS > a1 * JUMP) revert Jump();'
 MIN = 'return (a0 < a1 ? a0 : a1) * SCALE;'
@@ -79,20 +92,37 @@ MUTANTS = [
     ('R5 round at the open refused', O, NOTYET, NOTYET.replace('t1 < open', 't1 <= open'), U, 'test_R5_sessionRounds_bothRoundsInThisSession'),
     ('R5 SESSION_ROUNDS ignored (model)', O, NOTYET, NOSR, U, 'testFuzz_modelAgreement'),
     # Goal audit fixes (AuditGoalStocks.t.sol): SMF-1, SOS-1, SMF-2, stock-calendar F1
-    ('SMF-1 a round before the recorded change prices', O, NOTYET, NOTYET.replace('t0 <= syncedAt || ', ''), G, 'test_SMF1_threeStepsInsideMaxAge'),
-    ('SMF-1 a round before the recorded change prices (proof fuzz)', O, NOTYET, NOTYET.replace('t0 <= syncedAt || ', ''), G, 'testFuzz_SMF1_stalledFeed_stepChainNeverMisprices'),
-    ('SMF-1 a round before the recorded change prices (sequences)', O, NOTYET, NOTYET.replace('t0 <= syncedAt || ', ''), G, 'testFuzz_S_roundSequences_neverAboveTheValue'),
-    ('SMF-1 a round before the forced release prices', O, NOTYET, NOTYET.replace('t0 <= syncedAt || ', ''), G, 'test_SMF1_forcedReleaseWaitsForARoundAfterTheChange'),
-    ('SMF-1 a round printed at the sync instant prices', O, NOTYET, NOTYET.replace('t0 <= syncedAt', 't0 < syncedAt'), G, 'test_SMF1_roundAtTheSyncInstantIsNotAfterIt'),
-    ('SMF-1 dividend step priced before the next round', O, NOTYET, NOTYET.replace('t0 <= syncedAt || ', ''), MU, 'test_O8_dividendStep_frozenFromScheduleToSync_thenPricedUnchanged'),
-    ('SMF-1 (replay SGOV)', O, NOTYET, NOTYET.replace('t0 <= syncedAt || ', ''), RP, 'test_replay_SGOV'),
+    ('SMF-1 a round before the recorded change prices', O, NOTYET, NOTYET.replace('t0 <= last || ', ''), G, 'test_SMF1_threeStepsInsideMaxAge'),
+    ('SMF-1 a round before the recorded change prices (proof fuzz)', O, NOTYET, NOTYET.replace('t0 <= last || ', ''), G, 'testFuzz_SMF1_stalledFeed_stepChainNeverMisprices'),
+    ('SMF-1 a round before the recorded change prices (sequences)', O, NOTYET, NOTYET.replace('t0 <= last || ', ''), G, 'testFuzz_S_roundSequences_neverAboveTheValue'),
+    ('SMF-1 a round before the forced release prices', O, NOTYET, NOTYET.replace('t0 <= last || ', ''), G, 'test_SMF1_forcedReleaseWaitsForARoundAfterTheChange'),
+    ('SMF-1 a round printed at the sync instant prices', O, NOTYET, NOTYET.replace('t0 <= last', 't0 < last'), G, 'test_SMF1_roundAtTheSyncInstantIsNotAfterIt'),
+    ('SMF-1 dividend step priced before the next round', O, NOTYET, NOTYET.replace('t0 <= last || ', ''), MU, 'test_O8_dividendStep_frozenFromScheduleToSync_thenPricedUnchanged'),
+    ('SMF-1 (replay SGOV)', O, NOTYET, NOTYET.replace('t0 <= last || ', ''), RP, 'test_replay_SGOV'),
     ('SOS-1 no SESSION_WAIT: a quiet tape never prices', O, NOTYET, NOTYET.replace(' && block.timestamp < open + SESSION_WAIT', ''), G, 'test_SOS1_sessionRoundsGapPricesWithinTheHeartbeat'),
     ('SOS-1 SESSION_WAIT edge inclusive', O, NOTYET, NOTYET.replace('block.timestamp < open + SESSION_WAIT', 'block.timestamp <= open + SESSION_WAIT'), G, 'test_SOS1_sessionWaitEdges'),
     ('SOS-1 SESSION_WAIT 0', O, 'uint256 public constant SESSION_WAIT = 30 minutes;', 'uint256 public constant SESSION_WAIT = 0;', U, 'test_R5_sessionRounds_bothRoundsInThisSession'),
     ('SOS-1 SESSION_WAIT 60 min', O, 'uint256 public constant SESSION_WAIT = 30 minutes;', 'uint256 public constant SESSION_WAIT = 60 minutes;', G, 'test_SOS1_sessionWaitEdges'),
     ('SOS-1 (sequences: NotYet only for its two causes)', O, NOTYET, NOTYET.replace(' && block.timestamp < open + SESSION_WAIT', ''), G, 'testFuzz_S_roundSequences_neverAboveTheValue'),
-    ('SMF-2 the step overflows', O, STEP_SAT, 'uint256 step = base == 0', G, 'test_SMF2_hugeMultiplierFreezesWithAnExit'),
-    ('SMF-2 the step overflows (fuzz)', O, STEP_SAT, 'uint256 step = base == 0', G, 'testFuzz_SMF2_syncNeverRevertsOnASettledMultiplier'),
+    # goal audit 2: SO-1 every route of the latest-change time, SO-3 the ratio
+    ('SO-1 effectiveAt not read by price', O, LAST_EFF, '(bool f,) = _hold(); uint256 last;', G2, 'test_SO1_math_changeAndBackNoSyncNeverPricesForeignUnitRounds'),
+    ('SO-1 effectiveAt not read by price (order)', O, LAST_EFF, '(bool f,) = _hold(); uint256 last;', G2, 'test_SO1_order_unrecordedReversalNeverPricesOtherUnitRounds'),
+    ('SO-1 effectiveAt not read by price (property)', O, LAST_EFF, '(bool f,) = _hold(); uint256 last;', G2, 'testFuzz_SO1_neverPricesARoundOlderThanTheLatestChange'),
+    ('SO-1 effectiveAt not read by price (W6 before deploy)', O, LAST_EFF, '(bool f,) = _hold(); uint256 last;', G2, 'test_SO1_W6_changeBeforeDeployment'),
+    ('SO-1 effectiveAt not read by price (real token)', O, LAST_EFF, '(bool f,) = _hold(); uint256 last;', FM, 'test_fork_S1_unrecordedReturnNeverPricesTheOtherUnit'),
+    ('SO-1 heldAt not read by price (W7)', O, LAST_HELD, '', G2, 'test_SO1_W7_unreadableEffectiveAtFallsBackToSyncRecords'),
+    ('SO-1 heldAt not read by price (property, blind)', O, LAST_HELD, '', G2, 'testFuzz_SO1_neverPricesARoundOlderThanTheLatestChange'),
+    ('SO-1 syncedAt not read by price', O, LAST_SYNC, '', G2, 'test_SO1_syncedAtStillBoundsALaggingDon'),
+    ('SO-1 sync reverts while pending again', O, HELD_REC, '        if (!ok) revert MultiplierPending();', G2, 'test_SO1_order_unrecordedReversalNeverPricesOtherUnitRounds'),
+    ('SO-1 sync reverts while pending again (econ)', O, HELD_REC, '        if (!ok) revert MultiplierPending();', G2, 'test_SO1_econ_unsyncedReversalNeverPricesForeignUnitRound'),
+    ('SO-1 sync records nothing while pending (W7)', O, HELD_REC, '        if (!ok) return;', G2, 'test_SO1_W7_unreadableEffectiveAtFallsBackToSyncRecords'),
+    ('SO-1 a change still to come reads settled (W5)', O, SETTLED_AT, 'current == next', G2, 'test_SO1_W5_sameValueScheduleFreezesUntilItPasses'),
+    ('SO-1 a change still to come reads settled (property)', O, SETTLED_AT, 'current == next', MU, 'testFuzz_O8_frozenUnderEveryOrdering'),
+    ('SO-3 saturation on diff x WAD again', O, STEP_OLD, '        uint256 step = base == 0 || diff > (type(uint256).max - base) / WAD ? type(uint256).max / WAD : (diff * WAD + base - 1) / base;', G2, 'test_SO3_smallStepAtALargeBaseIsReleased'),
+    ('SO-3 saturation on diff x WAD again (fuzz)', O, STEP_OLD, '        uint256 step = base == 0 || diff > (type(uint256).max - base) / WAD ? type(uint256).max / WAD : (diff * WAD + base - 1) / base;', G2, 'testFuzz_SO3_stepIsTheExactRatioAtAnyBase'),
+    ('SO-3 ratio rounded down', O, STEP_SAT, STEP_SAT.replace('Rounding.Ceil', 'Rounding.Floor'), G2, 'test_SO3_ratioRoundedUpAtTheLimit'),
+    ('SMF-2 the step overflows', O, STEP_SAT, 'if (base != 0) step = Math.mulDiv(diff, WAD, base, Math.Rounding.Ceil);', G2, 'test_SO3_hugeRatioSaturatesToAFreeze'),
+    ('SMF-2 the step overflows (fuzz)', O, STEP_SAT, 'if (base != 0) step = Math.mulDiv(diff, WAD, base, Math.Rounding.Ceil);', G, 'testFuzz_SMF2_syncNeverRevertsOnASettledMultiplier'),
     ('cal F1 overlapping windows counted twice', C, FLOOR, '', G, 'test_CAL1_offsetStepCountsEachSecondOnce'),
     ('cal F1 overlapping windows counted twice (fuzz)', C, FLOOR, '', G, 'testFuzz_CAL1_openTimeNeverExceedsTheSpan'),
     ('cal F1 the floor never advances', C, '                floor = e;\n', '', G, 'test_CAL1_offsetStepCountsEachSecondOnce'),
@@ -115,9 +145,9 @@ MUTANTS = [
     ('config: JUMP 0 accepted', O, 'c.jump == 0 || c.jump > MAX_JUMP', 'c.jump > MAX_JUMP', U, 'test_badConfigRefused'),
     ('config: any JUMP', O, 'c.jump == 0 || c.jump > MAX_JUMP', 'c.jump == 0', U, 'test_badConfigRefused'),
     ('config: governor 0', O, '|| c.governor == address(0)', '', U, 'test_badConfigRefused'),
-    ('F5 frozen ignored', O, 'if (frozen()) revert Frozen();', '', U, 'test_F5_failsClosed'),
-    ('O8 a pending release is not frozen', O, 'if (pendingRelease || issuerHold()) return true;', 'if (issuerHold()) return true;', MU, 'test_O8_split_frozenUntilThe48hForcedRelease'),
-    ('O8 a scheduled change is not frozen', O, 'return !ok || current != seenMultiplier;', 'return current != seenMultiplier;', MU, 'test_O8_dividendStep_frozenFromScheduleToSync_thenPricedUnchanged'),
+    ('F5 frozen ignored', O, 'if (f) revert Frozen();', '', U, 'test_F5_failsClosed'),
+    ('O8 a pending release is not frozen', O, 'return (pendingRelease || issuerHold() ||', 'return (issuerHold() ||', MU, 'test_O8_split_frozenUntilThe48hForcedRelease'),
+    ('O8 a scheduled change is not frozen', O, 'issuerHold() || !ok || current != seenMultiplier, at);', 'issuerHold() || current != seenMultiplier, at);', MU, 'test_O8_dividendStep_frozenFromScheduleToSync_thenPricedUnchanged'),
     ('O8 a step just above small released', O, 'if (!pendingRelease && step <= SMALL_STEP) {', 'if (!pendingRelease && step <= SMALL_STEP + 1) {', MU, 'test_O8_stepJustAboveSmallIsStrict'),
     ('O8 small steps never add up', O, SETTLE, 'if (!pendingRelease) baseMultiplier = seenMultiplier;', MU, 'test_O8_smallStepsAddUpUntilTheLastOneSettles'),
     ('O8 the base never moves on a settled change', O, SETTLE, '', MU, 'test_O8_smallStepsAddUpUntilTheLastOneSettles'),
@@ -164,7 +194,7 @@ def main():
     flt = args[0] if args else ''
     rpc = os.environ.get('ROBINHOOD_RPC_URL')
     rows = [m for m in MUTANTS if not flt or flt in m[0] or flt in m[5]]
-    left_out = [m for m in rows if offline and m[4] == FK]
+    left_out = [m for m in rows if offline and m[4] in (FK, FM)]
     rows = [m for m in rows if m not in left_out]
     if not rows:
         print(f'ERROR: no row matches {flt!r}')
@@ -179,7 +209,7 @@ def main():
     out = []
     # Baseline: every named test runs and passes on the unmutated copy (a test failing on clean code would kill every row).
     for tfile in sorted({m[4] for m in rows}):
-        if tfile == FK and not rpc:
+        if tfile in (FK, FM) and not rpc:
             continue
         names = sorted({m[5] for m in rows if m[4] == tfile})
         try:
@@ -191,7 +221,7 @@ def main():
             print(f'ERROR (baseline, {tfile}): failing {sorted(failed)}, not run {sorted(set(names) - ran)}')
             sys.exit(1)
     for name, path, old, new, tfile, test in rows:
-        if tfile == FK and not rpc:
+        if tfile in (FK, FM) and not rpc:
             out.append((name, test, 'ERROR: fork row not run (no ROBINHOOD_RPC_URL; pass --offline to leave the fork rows out)'))
             bad += 1
             print(out[-1], flush=True)

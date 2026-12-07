@@ -209,6 +209,10 @@ abstract contract ParametersBase is GovernedByKind {
 
     /// @notice Per type borrow price ceiling (SET_CAP). 0 = none.
     mapping(bytes32 ilk => uint256) public cap;
+    /// @notice Goal-2 M1 / FR2-1: the cap that stood just before the last SET_CAP raise applied (0: none). Cleared when a new
+    /// SET_CAP is proposed and by `lowerCap`. `lowerCap`'s unit guard reads min(it, cap), so a raise anyone applied in front
+    /// of the Safe's lower (built against the cap it saw) cannot make it revert, and it never reads a cap older than that.
+    mapping(bytes32 ilk => uint256) public capBeforeRaise;
 
     /// @notice Versioned liquidation risk (goal audit GLP-1/2/3). EVERY number a liquidation
     /// reads is kept per version: `mat` and `chop`, the `skew` that decides the liquidation price (`Pricer.quoteAt`), the
@@ -303,7 +307,12 @@ abstract contract ParametersBase is GovernedByKind {
         if (c.token.code.length == 0 || c.join.code.length == 0) revert BadConfig();
         if (IJoinView(c.join).token() != c.token || IJoinView(c.join).ledger() != ledger) revert BadConfig();
         if (address(c.median).code.length == 0 || address(c.spot).code.length == 0) revert BadConfig();
-        if (c.yieldRate != address(0) && c.yieldRate.code.length == 0) revert BadConfig();
+        if (c.yieldRate != address(0)) {
+            // Goal-2 FR2-D2: the yield source must answer highRate() (LedgerBase._freshMark reads it on every harvest; one without
+            // it would revert deposit, repay, borrow and liquidation of the type). A static read here, at propose and at apply.
+            (bool ok, bytes memory ret) = c.yieldRate.staticcall(abi.encodeWithSelector(bytes4(keccak256("highRate()"))));
+            if (!ok || ret.length < 32) revert BadConfig();
+        }
         if (c.pegAggregator != address(0) && c.pegAggregator.code.length == 0) revert BadConfig();
         _checkRisk(c, r);
     }

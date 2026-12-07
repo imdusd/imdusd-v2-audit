@@ -1,5 +1,5 @@
 """Mutation check for the HOUSE Backstop (the edge and blue sleeves of the house; an internal review: 93 lines changed
-with no list: the FR1 owedEndedAt gate, the wave-7 L6 claim window over the first-loss wait, the in-kind first
+since 2026-11 with no list: the first-loss wait (goal-2 M05: `noteOwed`, the one writer), the wave-7 L6 claim window over the first-loss wait, the in-kind first
 loss and its L5 cap, the sale path). Each row applies ONE textual change, runs the house suites under Solar, and is KILLED only
 when a NAMED expected test fails (the shared runner test/fixtures/mutlib.py: a harness error, a compile error or a baseline
 that is not green is an ERROR, exit 1). Restores the file after each row (git checkout), so run it only on COMMITTED source,
@@ -13,11 +13,16 @@ SJ = "src/house/seats/SeatJoin.sol"
 HN = "src/house/PositionNFT.sol"
 ROWS = [
     # ---- first loss: the wait, the window, FR1
-    ("FR1 a zero-loss report ends the wait (owedEndedAt)", HB, "        if (bad != 0) {\n            uint256 since", "        if (true) {\n            uint256 since", 'testFuzz_FR_L6_zeroLossReportsNeverExtendOrRevive|test_FR_L6_lapsedRequestRevivedByAZeroLossReport'),
-    ("FR1 a report never ends the wait", HB, "                owedEndedAt = uint64(block.timestamp);\n", "", 'testFuzz_FR_L6_realWaitStillKeepsTheRequest|test_L6_aMaturedRequestDoesNotLapseDuringTheWait'),
-    ("HEFL-1 a same-block report ends a wait", HB, "            if (since < block.timestamp) {", "            if (since <= block.timestamp) {", 'testFuzz_HEFL1_lapsedRequestNotRevivedBySameTxReport|test_HEFL1_sameTxReportDoesNotExtendALiveWindow'),
-    ("HEFL-1 a request lapsed before the wait is revived", HB, " && owedStartedAt < end && ended + CLAIM_WINDOW > end)", " && ended + CLAIM_WINDOW > end)", 'test_HEFL1_onlyRequestsTheWaitHeldGetTheWindow'),
-    ("HEFL-1 the wait start is not recorded", HB, "                if (owedEndedAt < since) owedStartedAt = uint64(since);\n", "                if (owedEndedAt < since) {}\n", 'test_HEFL1_onlyRequestsTheWaitHeldGetTheWindow|testFuzz_FR_L6_realWaitStillKeepsTheRequest|test_L6_aMaturedRequestDoesNotLapseDuringTheWait'),
+    # Goal-2 M05-1/2/3: ONE writer of the wait, `noteOwed`, called after every change to owedBadDebt.
+    ("G2 M05 a zero-length wait is recorded (HEFL-1/FR1)", HB, "        if (since == block.timestamp) return;\n", "", 'testFuzz_HEFL1_lapsedRequestNotRevivedBySameTxReport|test_HEFL1_sameTxReportDoesNotExtendALiveWindow|test_modelSeeds'),
+    ("G2 M05 a wait never ends", HB, "        owedEndedAt = uint64(block.timestamp);\n    }", "    }", 'test_L6_aMaturedRequestDoesNotLapseDuringTheWait|test_M05_3_FB2_waitEndedByAnyonesCover|test_modelSeeds'),
+    ("G2 M05-1 every wait starts a new chain", HB, "        if (since >= uint256(owedEndedAt) + CLAIM_WINDOW) owedStartedAt = uint64(since);", "        owedStartedAt = uint64(since);", 'test_M05_1_disjointShortWaitKeepsTheEarlierWindow|test_M05_1_FA1_secondWaitKeepsTheExtendedWindow|test_modelSeeds'),
+    ("G2 M05 the chain never restarts (revives lapsed requests)", HB, "        if (since >= uint256(owedEndedAt) + CLAIM_WINDOW) owedStartedAt = uint64(since);", "        if (owedStartedAt == 0) owedStartedAt = uint64(since);", 'test_HEFL1_onlyRequestsTheWaitHeldGetTheWindow|test_waitOpenedByAStrangersRelisting|test_modelSeeds'),
+    ("G2 M05 the chain gap is half a window", HB, "        if (since >= uint256(owedEndedAt) + CLAIM_WINDOW) owedStartedAt", "        if (since >= uint256(owedEndedAt) + CLAIM_WINDOW / 2) owedStartedAt", 'test_modelSeeds'),
+    ("G2 M05-2 the wait start moves while a wait is open", HB, "            if (since == 0) owedSince = uint64(block.timestamp);\n", "            owedSince = uint64(block.timestamp);\n", 'test_M05_2_twoTypeChainKeepsItsStart|test_modelSeeds'),
+    ("HEFL-1 a request lapsed before the wait is revived", HB, " && owedStartedAt < end && ended + CLAIM_WINDOW > end)", " && ended + CLAIM_WINDOW > end)", 'test_HEFL1_onlyRequestsTheWaitHeldGetTheWindow|test_modelSeeds'),
+    ("G2 M05 a re-listing opens no wait", HB, "            noteOwed(); // a re-listed type's booked bad debt counts again (goal-2 M05)\n", "", 'test_waitOpenedByAStrangersRelisting|test_modelSeeds'),
+    ("G2 M05 a disable ends no wait", HB, "        noteOwed(); // goal-2 M05: a disabled type's bad debt is the Treasury's: it no longer holds withdrawals", "", 'test_waitEndedByTheSafesDisable|test_modelSeeds'),
     ("W7 L6 no claim window over the wait", HB, "        if (ended >= uint256(r.at) + QUEUE && owedStartedAt < end && ended + CLAIM_WINDOW > end) end = ended + CLAIM_WINDOW;\n", "", 'test_L6_aMaturedRequestDoesNotLapseDuringTheWait|testFuzz_FR_L6_realWaitStillKeepsTheRequest|test_HEFL1_onlyRequestsTheWaitHeldGetTheWindow'),
     # EQUIVALENT, not a row: dropping `ended >= r.at + QUEUE &&` (ended + CLAIM_WINDOW > r.at + QUEUE + CLAIM_WINDOW already
     # implies it). Mutated instead: the window over the wait is a full CLAIM_WINDOW.
@@ -77,6 +82,14 @@ ROWS = [
      "test_HS3_pendingClaimStaysTheBorrowersAfterTakeFloor|test_treasuryKeepsSeatAtFloor"),
     ("GoalE HS-3 the window includes its end", SJ, "address who = block.timestamp < sold.until ?", "address who = block.timestamp <= sold.until ?",
      "test_HS3_afterTheWindowCreditFollowsTheHolder"),
+    # ---- Goal audit 2 fixes: SFJ-1 (earliest unexpired sale window), SFJ-2 (fall bound rounded up)
+    ("G2 SFJ-1 a second forced sale replaces the window", SJ, "        if (soldFrom[tokenId].until > block.timestamp) return;\n", "",
+     "test_SFJ1_secondTakeInsideWindowKeepsTheFirstBorrowersCredit|test_SFJ1_secondSaleByTakeFloorInsideWindowKeepsTheFirstBorrowersCredit"),
+    ("G2 SFJ-1 an expired window is never replaced", SJ, "        if (soldFrom[tokenId].until > block.timestamp) return;\n", "        if (soldFrom[tokenId].until != 0) return;\n",
+     "test_SFJ1_secondSaleAfterWindowOpensANewOne"),
+    ("G2 SFJ-2 the fall bound rounds down", SF, "        return Math.mulDiv(base, 10_000 - MAX_FALL_PER_UPDATE_BPS, 10_000, Math.Rounding.Ceil);",
+     "        return Math.mulDiv(base, 10_000 - MAX_FALL_PER_UPDATE_BPS, 10_000);",
+     "test_SFJ2_smallFigureFallsAtMost20Percent|test_SFJ2_figureOneDoesNotFallToZero|testFuzz_SFJ2_eachNewAttestationFallsAtMost20Percent"),
     ("GoalE TA-1 house permit binds no epoch", HN, "keccak256(abi.encode(PERMIT_TYPEHASH, owner, id, operator, mask, _useNonce(owner), deadline, epochOf[id]));",
      "keccak256(abi.encode(PERMIT_TYPEHASH, owner, id, operator, mask, _useNonce(owner), deadline, 0));", "test_TA1_preSalePermitDoesNotRevive"),
     ("GoalE TA-1 house BorrowFor binds no epoch", HN, "_useNonce(owner), deadline, epochOf[id])\n", "_useNonce(owner), deadline, 0)\n",

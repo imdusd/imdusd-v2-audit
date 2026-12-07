@@ -10,6 +10,7 @@ import {_pid} from "../utils/Pid.sol";
 
 contract D2YRate {
     uint256 public rate = 1e18;
+    uint256 public constant highRate = 0; // no accepted high: marks follow the rate
 
     function set(uint256 r) external {
         rate = r;
@@ -154,5 +155,39 @@ contract GoalFixD2BoundQuoteTest is System {
         ledger.harvest(Y2, ids);
         assertEq(ledger.debtOf(id), debtBefore, "no credit");
         assertEq(ledger.position(id).yieldMark, markBefore, "mark kept");
+    }
+
+    /// Core mutation survivor "B-harvest unpriced" (goal audit 2 fixes). PROPERTY: a harvest runs only while the type's LIVE
+    /// quote (stored skew, the one borrowing, deposits and `_afterHarvest` read) prices it; otherwise the mark is kept and the
+    /// yield waits. The bound quote alone is not enough: here a skew RAISE was applied (the position still binds the old,
+    /// lower skew), the legs are 7% apart (agree at the stored 10%, so the live quote reads the peg aggregator, whose answer
+    /// overflows: unpriced), while the bound 5% read never reaches the aggregator and prices. Every touch (anyone's harvest,
+    /// repayFor) keeps the mark; once the live quote prices again the yield is harvested.
+    function test_harvestWaitsWhileTheLiveQuoteIsUnpriced() public {
+        ParametersBase.Risk memory r = params.storedRisk(Y2);
+        r.skew = 0.1e18;
+        _set(r);
+        assertEq(params.boundRisk(Y2, ledger.position(id).version).skew, 0.05e18, "old skew still bound");
+        efeed.set(2000e18);
+        yrate.set(1.2e18);
+        med.set(100e18);
+        spot.set(93e18);
+        peg.set(type(int256).max);
+        uint256 debtBefore = ledger.debtOf(id);
+        uint256 markBefore = ledger.position(id).yieldMark;
+        uint256[] memory ids = new uint256[](1);
+        ids[0] = id;
+        vm.prank(stranger);
+        ledger.harvest(Y2, ids);
+        assertEq(ledger.debtOf(id), debtBefore, "no credit while the live quote is unpriced");
+        assertEq(ledger.position(id).yieldMark, markBefore, "mark kept");
+        vm.prank(dave);
+        ledger.repayFor(id, 1e18);
+        assertEq(ledger.debtOf(id), debtBefore - 1e18, "a repay lands, no harvest");
+        assertEq(ledger.position(id).yieldMark, markBefore, "mark kept");
+        peg.set(1);
+        vm.prank(stranger);
+        ledger.harvest(Y2, ids);
+        assertGt(ledger.position(id).yieldMark, markBefore, "harvested once the live quote prices");
     }
 }

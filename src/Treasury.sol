@@ -194,6 +194,10 @@ contract Treasury is Governed {
     /// imdUSD (goal audit CBS-1): the payout is a spend like `retireReserve` and `payNote`, and anyone picks the block it lands
     /// in, so it is refused while bad debt is booked (`BadDebtOutstanding`: cover keeps first call on this balance) and past the
     /// fee notes' outstanding face (`NotesShort`). The Safe re-proposes, or cancels, once the loss is covered.
+    /// GOVERNOR-APPLIED (goal-2 TGE-1): the guard reads only bad debt already BOOKED, so a stranger applying
+    /// the matured imdUSD payout one transaction ahead of a liquidation that will book a loss left that loss uncovered
+    /// (the same shape that made `retireReserve` governor-only). An imdUSD payout lands only when the governor applies it;
+    /// every other asset (and owed collateral) is still applied by anyone.
     function _apply(bytes memory payload) internal override {
         (address asset, address to, uint256 amount) = abi.decode(payload, (address, address, uint256));
         (bool ok, bytes memory owed) =
@@ -201,7 +205,10 @@ contract Treasury is Governed {
         if (ok && owed.length >= 32 && abi.decode(owed, (uint256)) != 0) {
             ILedgerOwed(address(ledger)).payOwed(asset, to, amount);
         } else {
-            if (asset == address(token)) _spendable(amount);
+            if (asset == address(token)) {
+                if (msg.sender != governor) revert NotGovernor();
+                _spendable(amount);
+            }
             IERC20(asset).safeTransfer(to, amount);
         }
         emit Paid(asset, to, amount);

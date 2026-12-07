@@ -41,7 +41,7 @@ contract GoalDHouseTreasurySpendTest is Test {
         t.propose(abi.encode(address(usd), gov, uint256(amt)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         ledger.book(bad);
-        vm.prank(address(0xBAD));
+        vm.prank(gov); // goal-2 TGE-1: an imdUSD payout is governor-applied
         if (bad != 0) {
             vm.expectRevert(Treasury.BadDebtOutstanding.selector);
             t.applyPending();

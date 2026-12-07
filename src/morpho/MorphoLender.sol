@@ -25,6 +25,7 @@ interface IStockOracleReads {
     function governor() external view returns (address);
     function calendar() external view returns (address);
     function JUMP() external view returns (uint256);
+    function pulse() external view returns (address);
 }
 
 /// @notice The Morpho lender spoke: imdUSD minted through the MinterHub and supplied DIRECT to approved
@@ -96,6 +97,9 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
     /// @notice The chain's MarketCalendar2 every approved StockOracle must read (zero for a blue-chip lender: STOCK_ORACLES
     /// is `calendar != 0`).
     address public immutable calendar;
+    /// @notice The chain's Pulse (sequencer-outage grace) every approved StockOracle must read (goal audit 2 SO-2: an oracle
+    /// built without it prices through a grace). Nonzero exactly when STOCK_ORACLES.
+    address public immutable pulse;
     /// @dev Morpho Blue's liquidation incentive (morpho-blue ConstantsLib): LIF = min(MAX_LIF, 1 / (1 - CURSOR x (1 - LLTV))).
     uint256 internal constant MAX_LIF = 1.15e18;
     uint256 internal constant LIF_CURSOR = 0.3e18;
@@ -128,10 +132,13 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
         address governor_,
         address irm_,
         address allocator_,
-        address calendar_
+        address calendar_,
+        address pulse_
     ) GovernedByKind(governor_) {
-        if (address(morpho_) == address(0) || address(hub_) == address(0) || treasury_ == address(0) || irm_ == address(0))
-        {
+        if (
+            address(morpho_) == address(0) || address(hub_) == address(0) || treasury_ == address(0) || irm_ == address(0)
+                || (calendar_ == address(0)) != (pulse_ == address(0))
+        ) {
             revert ZeroAddress();
         }
         morpho = morpho_;
@@ -140,6 +147,7 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
         treasury = treasury_;
         irm = irm_;
         calendar = calendar_;
+        pulse = pulse_;
         STOCK_ORACLES = calendar_ != address(0);
         allocator = allocator_;
         emit AllocatorSet(allocator_);
@@ -312,8 +320,9 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
                 ) revert BadMarket();
                 // an internal review: the oracle's forced release is the Safe's, its calendar the chain's, and one
                 // wrong round cannot make a liquidation at the market's LLTV realise bad debt: LLTV x LIF / (1 - JUMP) < 1
-                // (StockOracle CLAIMS, LIQUIDATION AT THE ORACLE PRICE; StocksConfigRules R1b).
-                if (o.governor() != governor || o.calendar() != calendar) revert BadMarket();
+                // (StockOracle CLAIMS, LIQUIDATION AT THE ORACLE PRICE; StocksConfigRules R1b). Goal audit 2 SO-2: and its
+                // sequencer grace is the chain's Pulse (F8).
+                if (o.governor() != governor || o.calendar() != calendar || o.pulse() != pulse) revert BadMarket();
                 uint256 lif = 1e36 / (1e18 - LIF_CURSOR * (1e18 - p.lltv) / 1e18);
                 if (lif > MAX_LIF) lif = MAX_LIF;
                 if (p.lltv * lif / 1e18 * 1e4 >= (1e4 - o.JUMP()) * 1e18) revert BadMarket();

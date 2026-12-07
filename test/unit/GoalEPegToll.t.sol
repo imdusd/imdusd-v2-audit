@@ -163,7 +163,62 @@ abstract contract GoalEPegTollTest is PegHookTest {
         (uint160 now_,,,) = pm.getSlot0(key.toId());
         assertEq(hook.lastSqrtPriceX96(), now_, "the start moves to the swap's end");
     }
+
+    // ---------------------------------------------------------------- goal 2 F1 (P1)
+    /// PROPERTY (P1): a split pays what one swap over the same path pays, within one unit per swap, wherever a piece ends.
+    /// `afterSwap`'s early return tested the WHOLE-pip rate, so a piece ending in the sliver past +-0.25% where the rate is
+    /// positive in FINE units but under one pip paid nothing, and moved the next piece's start past the sliver. The early
+    /// return now tests the FINE rate (the path's own unit). Both directions; each FAILS before the fix.
+    function _edgeF1(bool buy) internal view returns (uint160 x) {
+        bool zf = _sells(!buy);
+        uint160 a = _sqrtAt(buy ? int24(24) : int24(-24));
+        uint160 b = _sqrtAt(buy ? int24(26) : int24(-26));
+        (uint160 lo, uint160 hi) = a < b ? (a, b) : (b, a);
+        bool awayIsUp = buy == hook.stableIsToken0();
+        for (uint256 i; i < 200; ++i) {
+            uint160 m = uint160((uint256(lo) + hi) / 2);
+            bool zero = hook.surchargeFor(m, zf) == 0;
+            if (zero == awayIsUp) lo = m;
+            else hi = m;
+            if (hi - lo <= 1) break;
+        }
+        x = awayIsUp ? lo : hi;
+    }
+
+    function _pushF1(uint160 limit) internal {
+        (uint160 now_,,,) = pm.getSlot0(key.toId());
+        router.swap(key, SwapParams(limit < now_, -int256(1e30), limit));
+    }
+
+    function _splitAtSubPipEdge(bool buy) internal {
+        int24 t = hook.pegTick();
+        _fund(address(router), 5_000_000_000e18, 5_000_000_000e6);
+        router.addLiquidity(key, ModifyLiquidityParams(t - 1000, t + 1000, 2e21, bytes32(uint256(9))));
+        uint160 x = _edgeF1(buy);
+        assertEq(hook.surchargeFor(x, _sells(!buy)), 0, "a whole-pip rate of 0 at the cut");
+        uint160 end_ = _sqrtAt(buy ? int24(63) : int24(-63));
+        uint256 snap = vm.snapshotState();
+        uint256 t0 = _tolls();
+        _pushF1(end_);
+        uint256 single = _tolls() - t0;
+        vm.revertToState(snap);
+        t0 = _tolls();
+        _pushF1(x);
+        _pushF1(end_);
+        uint256 split = _tolls() - t0;
+        assertGt(single, 0);
+        assertLe(single > split ? single - split : 0, 2, "P1: a split pays less than one swap by more than a wei per swap");
+    }
+
+    function test_F1g2_splitAtSubPipEdgeBuy() public {
+        _splitAtSubPipEdge(true);
+    }
+
+    function test_F1g2_splitAtSubPipEdgeSell() public {
+        _splitAtSubPipEdge(false);
+    }
 }
+
 
 contract GoalEPegToll0Test is GoalEPegTollTest {
     function _quoteAddr() internal pure override returns (address) {

@@ -16,6 +16,13 @@ import {MockMorpho, MockIrm, MockStockOracle} from "./MockMorpho.sol";
 
 contract HasCode {}
 
+/// @notice A chain Pulse that never reads a grace (fork tests warp without pokes).
+contract QuietPulse {
+    function inGrace() external pure returns (bool) {
+        return false;
+    }
+}
+
 /// @notice A real ImdUSD + MinterHub (rows: 0 = a faucet spoke for test imdUSD, 1 = the lender, exotic, 20% share), a
 /// Morpho Blue stand-in (MockMorpho, same accounting) with three stock markets created by the real seeder (dead deposit +
 /// dead borrow) and approved through the lender's 48 h APPROVE, and our liquidator with a float.
@@ -39,6 +46,7 @@ abstract contract LenderBase is Test {
     address outsider = makeAddr("outside liquidator");
     address operator = makeAddr("keeper operator");
     address calendar = makeAddr("the chain's calendar");
+    address pulse = makeAddr("the chain's Pulse");
     address feeTo = makeAddr("morpho fee recipient");
 
     ImdUSD usd;
@@ -63,7 +71,7 @@ abstract contract LenderBase is Test {
         irm.set(uint256(0.1e18) / 365 days); // 10% a year
         mm = new MockMorpho(address(irm), feeTo);
         morpho = IMorpho(address(mm));
-        lender = new MorphoLender(morpho, IMinterHub(address(hub)), treasury, governor, address(irm), allocator, calendar);
+        lender = new MorphoLender(morpho, IMinterHub(address(hub)), treasury, governor, address(irm), allocator, calendar, pulse);
         faucet = new TestSpoke(hub);
         MinterHub.NewSpoke[] memory list = new MinterHub.NewSpoke[](2);
         list[0] = MinterHub.NewSpoke(address(faucet), 1_000_000e18, false, 0);
@@ -96,10 +104,10 @@ abstract contract LenderBase is Test {
         }
     }
 
-    /// @dev A mock StockOracle bound to this lender's governor and calendar (what APPROVE checks).
+    /// @dev A mock StockOracle bound to this lender's governor, calendar and Pulse (what APPROVE checks).
     function _mockOracle(address tok, address loan) internal returns (MockStockOracle o) {
         o = new MockStockOracle(tok, loan, address(morpho), PX);
-        o.bind(governor, calendar);
+        o.bind(governor, calendar, pulse);
     }
 
     function _seed(MarketParams memory p) internal {

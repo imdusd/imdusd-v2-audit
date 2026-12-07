@@ -39,6 +39,7 @@ contract AuditW4BridgeBurnSkipHeadTest is W4Bridge {
     }
 
     /// A stranger's apply with too little gas for the endpoint to decide reverts (the act is never dropped by starving it).
+    /// Goal audit 2 M08-F1: no fixed floor; at EVERY gas limit the apply either lands the act or reverts and keeps it.
     function test_starvedEndpointActReverts() public {
         uint256 f = _forge(20_000e18);
         (uint64 n, bytes32 sender) = _origin(f);
@@ -48,9 +49,21 @@ contract AuditW4BridgeBurnSkipHeadTest is W4Bridge {
         vm.prank(safe);
         rh.propose(nil);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        (bool ok,) = address(rh).call{gas: 300_000}(abi.encodeWithSignature("applyPending()"));
-        assertFalse(ok, "starved apply landed");
-        assertGt(rh.pendingEta(), 0, "proposal kept");
+        bytes32 h = homeEp.payloadHashOf(f);
+        uint256 starved;
+        for (uint256 g = 30_000; g <= 300_000; g += 1_000) {
+            uint256 s = vm.snapshotState();
+            (bool ok,) = address(rh).call{gas: g}(abi.encodeWithSignature("applyPending()"));
+            bytes32 at = rhEp.inboundPayloadHash(address(rh), HOME, sender, n);
+            if (ok) assertEq(at, rhEp.NIL_PAYLOAD_HASH(), "an apply that landed nilified (never a starved no-op)");
+            else {
+                assertGt(rh.pendingEta(), 0, "a reverted apply keeps the proposal");
+                assertEq(at, h);
+            }
+            if (!ok && starved == 0) starved = g;
+            vm.revertToState(s);
+        }
+        assertGt(starved, 0, "some gas limits starve the call (and revert)");
         rh.applyPending();
         assertEq(rhEp.inboundPayloadHash(address(rh), HOME, sender, n), rhEp.NIL_PAYLOAD_HASH(), "nilified with gas");
     }

@@ -286,6 +286,10 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
         }
         if (frozen) {
             if (!_pull(l, out, to)) revert VaultStuck();
+            // Goal audit 2 SM-M1: the trim above read the PRE-pull reserve and this pull pays the exiter straight from the
+            // vault, so its withdraw rounding is checked here: an exit never opens R < minted (the exiter asks less).
+            s = _snap(l);
+            if (!short && (s.idle + s.vault) * scale < l.minted) revert WouldShort();
         } else {
             IERC20(stable).safeTransfer(to, out);
         }

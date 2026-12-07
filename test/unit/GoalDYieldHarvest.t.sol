@@ -35,7 +35,7 @@ contract YFeed is IFeed {
     function isStale() external view returns (bool) { return stale || value == 0; }
     function maxAge() external pure returns (uint256) { return 1 hours; }
 }
-contract YRate { uint256 public rate = 1e18; function set(uint256 r) external { rate = r; } }
+contract YRate { uint256 public rate = 1e18; uint256 public constant highRate = 0; function set(uint256 r) external { rate = r; } }
 /// ERC-4626-style rate source (convertToAssets); a donation lifts `r`.
 contract YVault { uint256 public r = 1e18; function set(uint256 x) external { r = x; }
     function convertToAssets(uint256 s) external view returns (uint256) { return s * r / 1e18; } }
@@ -264,7 +264,8 @@ contract YieldHarvestTest is Test {
 
     // ---------------------------------------------------------------- P4
     function testFuzz_P4_reserveBackedFallsOnlyByOwnBurn(uint256 amt, address who) public {
-        vm.assume(who != address(0) && who != address(treasury));
+        // the fuzzer draws addresses from storage: the governor may retire (the expectRevert below), so it is excluded
+        vm.assume(who != address(0) && who != address(treasury) && who != treasury.governor());
         vm.prank(alice); uint256 a = ledger.open(R, 0, _adj(4_000e18, 3_000e18, 0.01e18));
         rRate.set(1.1e18);
         ledger.harvest(R, _ids(a));
@@ -282,5 +283,103 @@ contract YieldHarvestTest is Test {
         assertEq(ledger.reserveBacked(), rb - burned);
         assertEq(usd.totalSupply(), supply - burned, "burned the caller's own imdUSD");
         assertEq(usd.balanceOf(who), amt - burned);
+    }
+
+    // ---------------------------------------------------------------- goal 2 FG-3 (P4)
+    /// PROPERTY (P4): a return of the rate to its accepted high (`highRate`) is never harvested as yield: shares that join a
+    /// position while the rate reads below that high are marked at max(rate, highRate). Every route that sets or blends a mark
+    /// (`_harvest`'s first-mark branch for a new position, a debt-free position or an emptied one; `_blendMark` for a deposit
+    /// into a marked position) reads it. Trade-off (stated): after a REAL loss nothing is harvested until the rate passes the
+    /// old high. The dip and blend tests FAIL before the fix.
+
+    /// The finding's sequence: opened (and borrowed) while the Chainlink rate answer reads 4% low inside skew, it returns.
+    function test_FG3_openDuringDipReturnIsNotYield() public {
+        agg.set(int256(R0 * 96 / 100));
+        vm.prank(alice);
+        uint256 id = ledger.open(W, 0, _adj(10e18, 10_000e18, 0.02e18));
+        assertEq(ledger.position(id).yieldMark, R0, "first mark at the accepted high");
+        vm.warp(vm.getBlockTimestamp() + 12);
+        agg.set(int256(R0));
+        uint256 c0 = ledger.position(id).collateral;
+        vm.prank(keeper);
+        ledger.harvest(W, _ids(id));
+        assertEq(c0 - ledger.position(id).collateral, 0, "P4: the return to the high is not yield");
+    }
+
+    /// Sibling: a debt-free position marked during the dip (its mark follows the rate while debt-free), then it borrows.
+    function test_FG3_debtFreeDuringDipThenBorrowReturnIsNotYield() public {
+        agg.set(int256(R0 * 96 / 100));
+        vm.prank(alice);
+        uint256 id = ledger.open(W, 0, _adj(10e18, 0, 0.02e18));
+        vm.prank(alice);
+        ledger.adjust(id, _adj(0, 10_000e18, 0.02e18));
+        vm.warp(vm.getBlockTimestamp() + 12);
+        agg.set(int256(R0));
+        uint256 c0 = ledger.position(id).collateral;
+        ledger.harvest(W, _ids(id));
+        assertEq(c0 - ledger.position(id).collateral, 0, "P4: the return to the high is not yield");
+    }
+
+    /// Sibling: a debt-free position untouched while the rate rose to a new accepted high (the mark lags at the old rate),
+    /// then the rate dips BELOW that old mark and the owner borrows: the debt-free touch moves the mark to the high.
+    function test_FG3_debtFreeRiseThenDipBelowMarkThenBorrow() public {
+        vm.prank(alice);
+        uint256 id = ledger.open(W, 0, _adj(10e18, 0, 0.02e18));
+        vm.warp(vm.getBlockTimestamp() + 2 days);
+        uint256 r1 = R0 + R0 * 15e14 / 1e18;
+        agg.set(int256(r1));
+        mkt.set(r1 * 2000);
+        rfW.poke(); // highRate = r1; alice's mark still R0 (untouched)
+        agg.set(int256(R0 * 97 / 100)); // dips below her mark, inside skew
+        vm.prank(alice);
+        ledger.adjust(id, _adj(0, 10_000e18, 0.02e18));
+        assertEq(ledger.position(id).yieldMark, r1, "the debt-free touch marks at the accepted high");
+        agg.set(int256(r1));
+        uint256 c0 = ledger.position(id).collateral;
+        ledger.harvest(W, _ids(id));
+        assertEq(c0 - ledger.position(id).collateral, 0, "P4: neither the debt-free rise nor the return is harvested");
+    }
+
+    /// Sibling (`_blendMark`): a deposit into a marked position while the rate reads below the accepted high and the harvest is
+    /// skipped (unpriced). Only the OLD shares' yield since their mark is harvested; the new shares' return to the high is not.
+    function test_FG3_depositDuringDipBlendsAtTheHigh() public {
+        vm.prank(alice);
+        uint256 id = ledger.open(W, 0, _adj(10e18, 10_000e18, 0.02e18));
+        vm.warp(vm.getBlockTimestamp() + 2 days);
+        uint256 r1 = R0 + R0 * 15e14 / 1e18; // +0.15% over two days: inside the cap (0.2%)
+        agg.set(int256(r1));
+        mkt.set(r1 * 2000);
+        rfW.poke(); // highRate = r1
+        assertEq(rfW.highRate(), r1);
+        mkt.setStale(true); // unpriced: harvests skip, alice's mark stays R0
+        uint256 dip = R0 + R0 * 7e14 / 1e18; // the answer reads between the mark and the high
+        agg.set(int256(dip));
+        vm.prank(alice);
+        ledger.adjust(id, _adj(10e18, 0, 0.02e18)); // deposit 10 more shares
+        assertEq(ledger.position(id).collateral, 20e18);
+        mkt.setStale(false);
+        agg.set(int256(r1));
+        uint256 c0 = ledger.position(id).collateral;
+        vm.prank(keeper);
+        ledger.harvest(W, _ids(id));
+        uint256 oldYield = uint256(10e18) * (r1 - R0) / r1;
+        assertApproxEqAbs(c0 - ledger.position(id).collateral, oldYield, 2, "P4: the old shares' yield only");
+    }
+
+    /// Control (stated trade-off): after a real loss the rate stays low; a position opened then harvests nothing until the
+    /// rate passes the old high, and yield above it is harvested as usual.
+    function test_FG3_afterARealLossYieldStartsAboveTheOldHigh() public {
+        agg.set(int256(R0 * 96 / 100));
+        vm.prank(alice);
+        uint256 id = ledger.open(W, 0, _adj(10e18, 10_000e18, 0.02e18));
+        vm.warp(vm.getBlockTimestamp() + 30 days);
+        agg.set(int256(R0 * 99 / 100)); // grows, still under the old high
+        ledger.harvest(W, _ids(id));
+        assertEq(ledger.position(id).collateral, 10e18, "nothing under the old high");
+        uint256 r2 = R0 + R0 * 1e15 / 1e18;
+        agg.set(int256(r2));
+        mkt.set(r2 * 2000);
+        ledger.harvest(W, _ids(id));
+        assertApproxEqAbs(10e18 - ledger.position(id).collateral, uint256(10e18) * (r2 - R0) / r2, 2, "above it: yield");
     }
 }

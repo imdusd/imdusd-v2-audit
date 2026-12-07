@@ -68,7 +68,8 @@ abstract contract StageChain is DeployBase {
         g = gasleft();
         d.lender = new MorphoLender(
             IMorpho(StocksConfig.MORPHO), IMinterHub(address(d.hub)), address(d.treasury), cfg.governor, StocksConfig.IRM,
-            StocksConfig.ALLOCATOR, address(d.calendar) // the chain's calendar: STOCK_ORACLES on
+            StocksConfig.ALLOCATOR, address(d.calendar), // the chain's calendar: STOCK_ORACLES on
+            address(d.pulse) // the chain's Pulse: every approved oracle reads it (goal audit 2 SO-2)
         );
         _rec("MorphoLender", g, type(MorphoLender).creationCode.length + 224);
         g = gasleft();
@@ -88,7 +89,7 @@ abstract contract StageChain is DeployBase {
         uint256 g = gasleft();
         d.lender = new MorphoLender(
             IMorpho(BaseConfig.MORPHO), IMinterHub(address(d.hub)), address(d.treasury), cfg.governor, BaseConfig.IRM,
-            BaseConfig.LENDER_ALLOCATOR, address(0) // no calendar: a blue-chip lender (STOCK_ORACLES off)
+            BaseConfig.LENDER_ALLOCATOR, address(0), address(0) // no calendar, no Pulse: a blue-chip lender (STOCK_ORACLES off)
         );
         _rec("MorphoLender", g, type(MorphoLender).creationCode.length + 224);
     }

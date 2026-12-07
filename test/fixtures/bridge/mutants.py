@@ -88,10 +88,19 @@ ROWS = [
     ("GOAL hold-drop F1: a DROP over a live hold refuses only the held hash again (pre-fix)", S, NEWREL,
      ": r.until != 0 && (r.until < 3 || r.payloadHash == NIL_PAYLOAD_HASH) ? (bytes32(uint256(1)), uint64(1)) : (r.payloadHash, uint64(2));",
      "test_junkFront_dropCloses|test_oneFront_dropCloses|testFuzz_dropOverAnyHeldHashCloses|test_nextHonestMessageAtTheDroppedNonceNeedsARelease"),
-    ("GOAL BIA-F1: an endpoint refusal reverts the apply again", S, "            (bool ok,) = address(endpoint).call(c);\n", "            (bool ok,) = address(endpoint).call(c);\n            require(ok);\n",
+    ("GOAL BIA-F1: an endpoint refusal reverts the apply again", S, "            if (!ok && ret.length == 0) revert InfeasibleEndpointAct();\n", "            require(ok);\n",
      "test_GTP1_duplicateEndpointItemsApply|test_infeasibleBurnAppliesAsANoOp|test_infeasibleSkipAppliesAsANoOp"),
-    ("GOAL BIA-F1: the endpoint act's gas floor dropped", S, "            if (gasleft() < ENDPOINT_GAS) revert InfeasibleEndpointAct();\n", "",
-     "test_starvedEndpointActReverts"),
+    # goal audit 2 M08-F1 / M08-F2: out of gas is never a refusal; RELEASE(h) accepted on a never-held nonce
+    ("GOAL2 M08-F1: a starved endpoint call lands as a no-op again", S, "            if (!ok && ret.length == 0) revert InfeasibleEndpointAct();\n", "",
+     "test_starvedEndpointActReverts|testFuzz_M08F1_endpointActLandsOrRevertsAtEveryGasLimit"),
+    ("GOAL2 M08-F1: only a fixed gas floor (the rule before the fix)", S, "            (bool ok, bytes memory ret) = address(endpoint).call(c);\n            if (!ok && ret.length == 0) revert InfeasibleEndpointAct();\n",
+     "            if (gasleft() < 400_000) revert InfeasibleEndpointAct();\n            (bool ok,) = address(endpoint).call(c);\n",
+     "testFuzz_M08F1_endpointActLandsOrRevertsAtEveryGasLimit"),
+    ("GOAL2 M08-F2: RELEASE(h) needs a landed hold at propose again", S, "            (,,,, bytes32 h) = abi.decode(payload, (uint8, uint32, bytes32, uint64, bytes32));\n",
+     "            (, uint32 eid, bytes32 sender, uint64 nonce, bytes32 h) = abi.decode(payload, (uint8, uint32, bytes32, uint64, bytes32));\n            if (h != 0 && holds[eid][sender][nonce].until == 0) revert BadPayload();\n",
+     "test_M08F2_releaseBatchLandsAfterAStrangersExecute|testFuzz_M08F2_releaseBatchLandsInEveryOrder|test_H3_releaseRefusedForANonceNeverHeld"),
+    ("GOAL2 M08-F2: a NIL release accepted", S, "            if (h == NIL_PAYLOAD_HASH) revert BadPayload();\n", "",
+     "test_H3_releaseRefusedForANonceNeverHeld"),
     ("GOAL BIA-F1: NILIFY / BURN refused by the endpoint no longer void the hash", S, "                voided[h] = true;\n", "",
      "test_infeasibleBurnAppliesAsANoOp|testFuzz_F1_endpointActBatchLands"),
     ("GOAL BIA-F1: a live-payload BURN accepted on an open path", S, "            if (!paused[eid] && (kind == ENDPOINT_NILIFY || h != NIL_PAYLOAD_HASH)) revert PathOpen(eid);\n", "",
@@ -132,7 +141,7 @@ ROWS = [
     ("FR-info path check ignores the receive-library grace", P, "        require(graceEnd == 0, \"simulated: no receive-library grace\");\n", "        graceEnd;\n", "test_F2_refusesEachOffSpecValue"),
 ]
 SUITES = ("{test/unit/{AuditW5Bridge*,AuditW5SetBridge,AuditD1Bridge*,AuditW4Bridge*,AuditW6Bridge*,AuditW6JudgeBridge*,AuditW7JudgeBridge,"
-          "Bridge*,LzPaths,LzAggregate,ThreePaths},test/invariant/BridgeInvariants}.t.sol")
+          "Bridge*,Goal2Bridge,LzPaths,LzAggregate,ThreePaths},test/invariant/BridgeInvariants}.t.sol")
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import mutlib  # the shared runner: a harness error is an ERROR (exit 1), never a kill; killed = a named test failed

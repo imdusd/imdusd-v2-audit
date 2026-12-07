@@ -20,6 +20,11 @@ import {FeedTraits} from "./FeedTraits.sol";
 /// that block takes collateral up to all the headroom grown since the last poke (`maxGrowthPerSecond` x the time since it)
 /// above the real rate, and a poke then ratchets `highRate` to it. The borrower loses yieldFee x those shares (the rest pays
 /// their debt); bounded by the headroom, so the keeper pokes such a feed daily (the operator runbook, not public). A negative answer is unpriced.
+/// Goal audit 2 FG-2: a poke does NOT reset that headroom: `highRate` survives it, so a wrong-high answer in a later block
+/// (even the poke's own) still reads up to a ratcheted `highRate`. The take above the real rate stays at most ONE unpoked
+/// day's headroom (`highRate` is never more than that above a rate that only rises; marks are high-water marks), but not
+/// `maxGrowthPerSecond` x the time since the last poke. FG-3: a position's yield mark starts at max(rate, `highRate`)
+/// (LedgerBase._freshMark), so a return from a dip below `highRate` is never harvested.
 contract RateFeed is IFeed {
     address public immutable rateSource;
     /// @dev `convertToAssets(uint256)` (called with 1e18) or a zero-argument getter such as wstETH's

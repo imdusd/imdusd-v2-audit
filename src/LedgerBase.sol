@@ -24,6 +24,8 @@ interface IHubUnbacked {
 
 interface IRateSource {
     function rate() external view returns (uint256);
+    /// @dev The highest rate the source ever accepted (RateFeed.highRate): a return to it is not new value.
+    function highRate() external view returns (uint256);
 }
 
 interface IPulse {
@@ -388,11 +390,14 @@ abstract contract LedgerBase is TransientReentrancyGuard {
         if (c.yieldRate == address(0)) return debt;
         uint256 rateNow = IRateSource(c.yieldRate).rate();
         uint256 mark = p.yieldMark;
-        if (rateNow == 0 || rateNow <= mark) return debt; // a loss is never harvested; the mark holds
+        if (rateNow == 0) return debt;
         if (debt == 0 || mark == 0 || p.collateral == 0) {
-            p.yieldMark = uint192(rateNow);
+            // Nothing to pay: the mark follows the rate, never below the source's accepted high (FG-3), never down.
+            uint256 h = _freshMark(c.yieldRate, rateNow);
+            if (h > mark) p.yieldMark = uint192(h);
             return debt;
         }
+        if (rateNow <= mark) return debt; // a loss is never harvested; the mark holds
         if (!q.priced) return debt; // keep the mark: harvest later at a trustworthy price
         // The price, like the fee, is the position's BOUND one (`_liqQuote`'s quote), whoever touches it: anyone's `harvest`,
         // a redemption's harvest, an `addFor`/`repayFor`, a relayed signature, the owner's own adjust, a liquidation. So the
@@ -471,14 +476,27 @@ abstract contract LedgerBase is TransientReentrancyGuard {
     }
 
     /// @dev A deposit while the mark lags the rate (harvest skipped because unpriced) must not let the new
-    /// shares be harvested for yield they never earned: move the mark so the position's unharvested yield
-    /// is unchanged, i.e. mark' = rate - old * (rate - mark) / (old + added).
+    /// shares be harvested for yield they never earned: the new shares join at a fresh mark `h` (`_freshMark`) and the
+    /// position's mark becomes the share-weighted one, so its unharvested yield is unchanged: mark' = h - old x (h - mark) /
+    /// (old + added). Goal audit 2 FG-3: `h` was the rate, so new shares deposited while the rate read below its accepted high
+    /// were harvested on the return to it.
     function _blendMark(address rateSource, Position storage p, uint256 added) internal {
         uint256 rateNow = IRateSource(rateSource).rate();
         uint256 mark = p.yieldMark;
-        if (rateNow == 0 || mark == 0 || rateNow <= mark) return;
+        if (rateNow == 0 || mark == 0) return;
+        uint256 h = _freshMark(rateSource, rateNow);
+        if (h <= mark) return;
         uint256 old = p.collateral;
-        p.yieldMark = uint192(rateNow - Math.mulDiv(old, rateNow - mark, old + added));
+        p.yieldMark = uint192(h - Math.mulDiv(old, h - mark, old + added));
+    }
+
+    /// @dev The mark shares get when they join a position (its first mark, a debt-free or emptied position, a deposit):
+    /// max(rate, the source's accepted high). Goal audit 2 FG-3: a return from a dip below the high is not
+    /// yield, so a position marked in the dip (a Chainlink rate answer reading low inside skew) paid yieldFee on the whole
+    /// return. Trade-off (stated): after a REAL loss, nothing is harvested until the rate passes the old high again.
+    function _freshMark(address rateSource, uint256 rateNow) internal view returns (uint256) {
+        uint256 high = IRateSource(rateSource).highRate();
+        return high > rateNow ? high : rateNow;
     }
 
     /// @dev The chain's global cap, checked only where debt is created: Σ recorded debt + bad debt over every type must

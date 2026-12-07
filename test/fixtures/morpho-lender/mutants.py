@@ -54,6 +54,10 @@ ROWS = [
     ("S12 liquidate on any market", Q, "if (n == 0) revert NotOurMarket();", "", "test_stolenOperatorKeyCannotSpendTheFloatOnAForeignMarket"),
     ("S12 take any token", Q, " || !_collateral(address(t))", "", "test_stolenOperatorKeyCannotTakeTheFloat"),
     ("S12 take imdUSD as a collateral", Q, "address(t) == address(imdUSD) || ", "", "test_takeRefusesImdUSDEvenAsAnApprovedCollateral"),
+    # goal audit 2 SO-2: APPROVE binds the oracle's Pulse; the constructor pairs a stock lender with a Pulse
+    ("SO-2 any oracle Pulse", L, " || o.pulse() != pulse", "", "test_SO2_approveRefusesAStockOracleWithoutThePulse"),
+    ("SO-2 any oracle Pulse (propose + apply fuzz)", L, " || o.pulse() != pulse", "", "testFuzz_SO2_listedOnlyWithTheLendersPulse"),
+    ("SO-2 a stock lender without a Pulse", L, "\n                || (calendar_ == address(0)) != (pulse_ == address(0))", "", "testFuzz_SO2_constructorPairsCalendarAndPulse"),
     ("S12 any oracle governor", L, "o.governor() != governor || ", "", "test_approveBindsGovernorCalendarAndTheJumpRule"),
     ("S12 any calendar", L, " || o.calendar() != calendar", "", "test_approveBindsGovernorCalendarAndTheJumpRule"),
     ("S12 no JUMP rule", L, "if (p.lltv * lif / 1e18 * 1e4 >= (1e4 - o.JUMP()) * 1e18) revert BadMarket();", "", "test_approveBindsGovernorCalendarAndTheJumpRule|testFuzz_jumpRuleIsTheExactBound"),

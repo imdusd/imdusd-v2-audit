@@ -74,6 +74,21 @@ contract MockStockToken is ERC20 {
         effectiveAt = at;
     }
 
+    /// @dev The real token's two entry points (Robinhood stock token on 4663, read by a fork probe and pinned by
+    /// StockMultiplier.fork.t.sol): a scheduled change needs at >= now and overwrites one still pending (the live
+    /// multiplier rolls forward first); the immediate one sets both multipliers and effectiveAt = now; 0 is refused.
+    function updateMultiplier(uint256 next, uint256 at) external {
+        require(next != 0 && at >= block.timestamp, "Effective time must not be in the past");
+        _mult = block.timestamp >= effectiveAt ? newUIMultiplier : _mult;
+        newUIMultiplier = next;
+        effectiveAt = at;
+    }
+
+    function updateMultiplier(uint256 next) external {
+        require(next != 0, "zero");
+        (_mult, newUIMultiplier, effectiveAt) = (next, next, block.timestamp);
+    }
+
     function _update(address from, address to, uint256 value) internal override {
         if (_admin) return super._update(from, to, value);
         if (paused()) revert Paused();

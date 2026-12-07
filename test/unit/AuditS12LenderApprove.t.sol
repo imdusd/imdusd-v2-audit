@@ -31,10 +31,10 @@ contract AuditS12LenderApproveTest is LenderBase {
 
     function test_approveBindsGovernorCalendarAndTheJumpRule() public {
         MockStockOracle foreignSafe = new MockStockOracle(address(tok), address(usd), address(morpho), PX);
-        foreignSafe.bind(makeAddr("another governor"), calendar);
+        foreignSafe.bind(makeAddr("another governor"), calendar, pulse);
         _refused(_market(foreignSafe, LLTV));
         MockStockOracle otherCal = new MockStockOracle(address(tok), address(usd), address(morpho), PX);
-        otherCal.bind(governor, makeAddr("another calendar"));
+        otherCal.bind(governor, makeAddr("another calendar"), pulse);
         _refused(_market(otherCal, 0.77e18));
         // SGOV's LLTV with a 20% JUMP: 0.86 x 1.0438 / 0.8 = 1.12 >= 1
         MockStockOracle wide = _mockOracle(address(tok), address(usd));

@@ -96,4 +96,101 @@ contract GoalESeatClaimTest is SeatsTest {
         _claimFor(acct, 5e18);
         assertEq(seatJoin.owed(1, address(reward), bob), 5e18);
     }
+
+    // ---------------------------------------------------------------- goal 2 SFJ-1 (P3)
+    /// PROPERTY (P3 / README HS-3): an arrival reported inside a forced-sold borrower's SALE_CLAIM_WINDOW is that borrower's,
+    /// whatever happens to the seat in the window. Every writer of `soldFrom` is `_sold`, reached from `take` and `takeFloor`:
+    /// a SECOND forced sale of the same seat inside the first borrower's window (by either route) keeps the earliest unexpired
+    /// record. Both tests FAIL before the fix (the second sale overwrote alice's record: her pending reward went to bob).
+
+    /// Alice is forced-sold to bob; bob re-pledges at once; an in-cap fall; bob is forced-sold (by `take`) inside her window.
+    function _secondSaleInsideWindow(bool second_byTakeFloor) internal returns (address acct, uint64 until1) {
+        _allow(address(dist), MockDistributor.claim.selector, 1);
+        _pledge(alice, 1, 1_500e18);
+        acct = seatJoin.accountOf(1);
+        if (second_byTakeFloor) {
+            _cash(keeper, 5_000e18);
+            vm.prank(keeper);
+            usd.transfer(address(treasury), 3_000e18);
+            _governTreasury(address(usd), address(seatJoin), 3_000e18);
+            _refresh();
+        }
+        _crash();
+        liquidator.liquidate(_pid(SEAT, alice));
+        _cash(bob, 5_000e18);
+        vm.startPrank(bob);
+        usd.approve(address(seatJoin), type(uint256).max);
+        seatJoin.take(_pid(SEAT, alice), type(uint256).max); // first forced sale: alice's window opens
+        vm.stopPrank();
+        (, until1) = seatJoin.soldFrom(1);
+        _pledge(bob, 1, 1_100e18);
+        _skip(1 hours);
+        median.set(1.28e18);
+        spot.set(1.28e18);
+        liquidator.liquidate(_pid(SEAT, bob));
+        if (second_byTakeFloor) {
+            _skip(6 hours);
+            median.set(1.28e18);
+            spot.set(1.28e18); // raw spot above the floor
+            ethFeed.set(ethFeed.value());
+            seatJoin.takeFloor(_pid(SEAT, bob));
+        } else {
+            _cash(keeper, 5_000e18);
+            vm.startPrank(keeper);
+            usd.approve(address(seatJoin), type(uint256).max);
+            seatJoin.take(_pid(SEAT, bob), type(uint256).max);
+            vm.stopPrank();
+        }
+        assertLt(vm.getBlockTimestamp(), until1, "still inside alice's window");
+    }
+
+    function test_SFJ1_secondTakeInsideWindowKeepsTheFirstBorrowersCredit() public {
+        (address acct, uint64 until1) = _secondSaleInsideWindow(false);
+        (address h, uint64 u) = seatJoin.soldFrom(1);
+        assertEq(h, alice, "the earliest unexpired record stands");
+        assertEq(u, until1, "with its own end");
+        _claimFor(acct, 100e18);
+        assertEq(seatJoin.owed(1, address(reward), alice), 100e18, "P3: alice's reward reported inside her window is hers");
+        assertEq(seatJoin.owed(1, address(reward), bob), 0, "not the first buyer's");
+        // After alice's window the usual rule (S4): the seat is out of the join, so its last holder (bob) is credited; bob's own
+        // sale opened no window of its own (stated).
+        vm.warp(until1);
+        _claimFor(acct, 7e18);
+        assertEq(seatJoin.owed(1, address(reward), bob), 7e18, "after the earliest window: the last holder's");
+    }
+
+    function test_SFJ1_secondSaleByTakeFloorInsideWindowKeepsTheFirstBorrowersCredit() public {
+        (address acct,) = _secondSaleInsideWindow(true);
+        (address h,) = seatJoin.soldFrom(1);
+        assertEq(h, alice, "the earliest unexpired record stands (takeFloor route)");
+        _claimFor(acct, 100e18);
+        assertEq(seatJoin.owed(1, address(reward), alice), 100e18, "P3: alice's reward reported inside her window is hers");
+        assertEq(seatJoin.owed(1, address(reward), address(treasury)), 0);
+    }
+
+    /// Control: a second forced sale AFTER the first window ended opens a new window for the second borrower.
+    function test_SFJ1_secondSaleAfterWindowOpensANewOne() public {
+        _pledge(alice, 1, 1_500e18);
+        _crash();
+        liquidator.liquidate(_pid(SEAT, alice));
+        _cash(bob, 5_000e18);
+        vm.startPrank(bob);
+        usd.approve(address(seatJoin), type(uint256).max);
+        seatJoin.take(_pid(SEAT, alice), type(uint256).max);
+        vm.stopPrank();
+        _skip(WINDOW);
+        _refresh();
+        _pledge(bob, 1, 1_100e18);
+        median.set(1.28e18);
+        spot.set(1.28e18);
+        liquidator.liquidate(_pid(SEAT, bob));
+        _cash(keeper, 5_000e18);
+        vm.startPrank(keeper);
+        usd.approve(address(seatJoin), type(uint256).max);
+        seatJoin.take(_pid(SEAT, bob), type(uint256).max);
+        vm.stopPrank();
+        (address h, uint64 u) = seatJoin.soldFrom(1);
+        assertEq(h, bob, "a new window for the second borrower");
+        assertEq(u, vm.getBlockTimestamp() + WINDOW);
+    }
 }

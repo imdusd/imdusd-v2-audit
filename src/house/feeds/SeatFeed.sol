@@ -171,9 +171,11 @@ contract SeatFeed is IFeed {
     }
 
     /// @dev `raw` kept within [base x (1 - 20%), min(base x (1 + 25%) + 1, ceil)]. `base <= ceil` always (the base only
-    /// moves to a value already under the ceiling), so the range is never empty.
+    /// moves to a value already under the ceiling), so the range is never empty. The lower bound is rounded UP (goal audit 2
+    /// SFJ-2: rounded down, 4 fell to 3 and 1 to 0, a 100% fall that left the type unpriced): a figure of 4 or less does not
+    /// fall by attestation at all, since one seat is more than 20% of it.
     function _cappedFigure(uint256 raw, uint256 base, uint256 ceil) private pure returns (uint32) {
-        uint256 lowest = base * (10_000 - MAX_FALL_PER_UPDATE_BPS) / 10_000;
+        uint256 lowest = _lowest(base);
         uint256 highest = Math.min(base * (10_000 + MAX_FIGURE_RISE_BPS) / 10_000 + 1, ceil);
         return uint32(raw < lowest ? lowest : raw > highest ? highest : raw);
     }
@@ -192,8 +194,13 @@ contract SeatFeed is IFeed {
 
     /// @dev `raw`, but never below `base x (1 - 20%)`. An empty base accepts `raw` as it is.
     function _capped(uint256 raw, uint256 base) private pure returns (uint256) {
-        uint256 lowest = base * (10_000 - MAX_FALL_PER_UPDATE_BPS) / 10_000;
+        uint256 lowest = _lowest(base);
         return raw < lowest ? lowest : raw;
+    }
+
+    /// @dev The fall cap's lower bound, `base x (1 - 20%)` rounded UP, so no step falls more than 20% (SFJ-2).
+    function _lowest(uint256 base) private pure returns (uint256) {
+        return Math.mulDiv(base, 10_000 - MAX_FALL_PER_UPDATE_BPS, 10_000, Math.Rounding.Ceil);
     }
 
     /// @dev Record the live median attestation in the cap state. A strictly newer one steps the base to the recorded

@@ -142,9 +142,9 @@ contract LedgerSettlement is LedgerBase {
         s.collateral -= seized.toUint128();
         uint256 left = debt - repaid - bad; // non-zero only after a partial liquidation
         s.debt -= (debt - left).toUint128();
-        if (s.badDebt == 0 && bad != 0) badSince[ilk] = block.timestamp; // HEFL-1: when a first-loss wait could begin
         s.badDebt += bad.toUint128();
         totalBadDebt += bad;
+        if (bad != 0) _noteOwed(); // goal-2 M05: a first-loss wait may open
         if (left != 0) {
             // Partial: the position stays open at its own rate and place in the redemption order.
             _record(s, p, oldDebt, p.rate, left, p.rate);
@@ -220,9 +220,9 @@ contract LedgerSettlement is LedgerBase {
         s.collateral -= p.collateral;
         p.collateral = 0;
         s.debt -= debt.toUint128();
-        if (s.badDebt == 0) badSince[ilk] = block.timestamp; // HEFL-1 (debt != 0 here)
         s.badDebt += debt.toUint128();
         totalBadDebt += debt;
+        _noteOwed(); // goal-2 M05
         _record(s, p, oldDebt, p.rate, 0, 0); // as a liquidation: the rate is forgotten
         if (c.redeemable) _relist(ilk, id, true, false, false, 0, 0);
         if (seized != 0) Join(c.join).exit(treasury, seized);

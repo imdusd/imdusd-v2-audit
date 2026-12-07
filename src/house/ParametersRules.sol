@@ -129,6 +129,9 @@ contract ParametersRules is ParametersBase {
             uint256 cur = cap[ilk];
             if (!exists(ilk)) revert UnknownIlk();
             if (cur == 0 || cap_ <= cur || (cap_ > 2 * cur && cap_ > _liveLow(ilk))) revert OutOfBounds();
+            // FR2-1: a new raise proposed = the Safe has seen the cap standing; the pre-raise record goes (at apply the
+            // apply below writes it again, so this clear only bites at propose).
+            delete capBeforeRaise[ilk];
         } else if (kind == BATCH) {
             (, bytes[] memory items) = abi.decode(payload, (uint8, bytes[]));
             if (items.length == 0 || items.length > MAX_BATCH) revert OutOfBounds();
@@ -339,7 +342,8 @@ contract ParametersRules is ParametersBase {
             if (up) _requireDepth();
             else _flagDepth();
         } else if (kind == SET_DEPTH) {
-            // The posted ceiling, any value (0 clears it where an ImdDepth measures depth): a raise only lifts the cap.
+            // The posted ceiling, up to uint128 (checked at propose; 0 clears it where an ImdDepth measures depth): a raise only
+            // lifts the cap.
             (, uint256 depth) = abi.decode(payload, (uint8, uint256));
             depthCap = depth;
             emit DepthPosted(depth);
@@ -361,6 +365,7 @@ contract ParametersRules is ParametersBase {
             else _flagDepth();
         } else if (kind == SET_CAP) {
             (, bytes32 ilk, uint256 cap_) = abi.decode(payload, (uint8, bytes32, uint256));
+            capBeforeRaise[ilk] = cap[ilk]; // goal-2 M1 / FR2-1: the cap standing before THIS raise (non-zero: a raise)
             _setCap(ilk, cap_);
         } else if (kind == SET_TARGET) {
             (, bytes32 ilk, uint64 buffer) = abi.decode(payload, (uint8, bytes32, uint64));
@@ -382,6 +387,9 @@ contract ParametersRules is ParametersBase {
             if (o.ilkOf(token) == bytes32(0)) o.setIlk(token, ilk);
             ISleeve(sleeve).addIlk(ilk, token, genesisLine, saleMax, saleSlope);
             if (edge && !edgeIlk[ilk]) {
+                // Goal-2 LRH-1: interest earned while the type was not an edge type is the Treasury's, whoever applies and
+                // whenever (as SET_EDGE_PREMIUM settles first): settle it before the flag moves the split.
+                ILedgerAccrue(ledger).accrue(ilk);
                 edgeIlk[ilk] = true;
                 edgeIlks.push(ilk);
                 emit EdgeIlkSet(ilk);

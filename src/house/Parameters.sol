@@ -2,7 +2,7 @@
 pragma solidity 0.8.38;
 
 import "./ParametersBase.sol";
-import {ParametersRules} from "./ParametersRules.sol";
+import {ParametersRules, ILedgerAccrue} from "./ParametersRules.sol";
 
 /// @notice Collateral types ("ilks") and every economic knob, each bounded in source, behind a 48h timelock.
 /// @dev What governance can and cannot do, which is the point of this contract:
@@ -148,6 +148,7 @@ contract Parameters is ParametersBase {
         if (sealed_) revert Sealed();
         if (!exists(ilk)) revert UnknownIlk();
         if (edgeBackstop == address(0) || edgeIlk[ilk]) revert BadConfig();
+        if (ledger != address(0)) ILedgerAccrue(ledger).accrue(ilk); // goal-2 LRH-1: the split moves only forward
         edgeIlk[ilk] = true;
         edgeIlks.push(ilk);
         emit EdgeIlkSet(ilk);
@@ -159,15 +160,26 @@ contract Parameters is ParametersBase {
         if (sealed_) revert Sealed();
         if (!exists(ilk)) revert UnknownIlk();
         if (buffer > MAX_TARGET_BUFFER) revert OutOfBounds();
+        _noDebt(ilk);
         targetBuffer[ilk] = buffer;
         _versions[ilk][_versions[ilk].length - 1].buffer = buffer; // genesis: the type's newest version carries it
         emit TargetSet(ilk, buffer);
+    }
+
+    /// @dev Goal-2 LRC-1: the genesis target is written INTO the version open positions are bound to, with no new version and
+    /// no grace, so it is refused once the type has debt (a position opened before the seal: `Ledger.open` has no seal gate).
+    function _noDebt(bytes32 ilk) private view {
+        if (ledger == address(0)) return;
+        (uint128 debt,,,,) = ILedgerEdgeView(ledger).ilkState(ilk);
+        if (debt != 0) revert BadConfig();
     }
 
     /// @notice Lower the edge premium at once.
     function lowerEdgePremium(uint64 premium) external onlyGovernor {
         _cancelPending(SET_EDGE_PREMIUM, 0);
         if (premium >= edgePremium) return; // a no-op, never a revert
+        // Goal-2 LRH-1 (sibling): interest already earned keeps the premium it was earned at (SET_EDGE_PREMIUM settles too)
+        for (uint256 i; i < edgeIlks.length; ++i) ILedgerAccrue(ledger).accrue(edgeIlks[i]);
         edgePremium = premium;
         emit EdgePremiumSet(premium);
     }
@@ -204,8 +216,14 @@ contract Parameters is ParametersBase {
         // Goal audit GIA-1: the unit guard reads no price (a feed spiking past 100x the true price refused the cap at the true
         // price, and the pending raise it would have dropped survived): only a lower under 1/100 of the cap standing is a unit
         // error. With no cap standing any non-zero cap lands.
+        // Goal-2 M1 / FR2-1: measured against the lower of the cap standing and the one that stood just before
+        // the last SET_CAP raise applied (cleared by a new SET_CAP proposal and by lowerCap): a raise a stranger applies in
+        // front of the Safe's lower (built against the cap it saw) cannot make it revert. It lands; the cap ends at most `cap_` and the pending raise, if any, is dropped.
         uint256 cur = cap[ilk];
-        if (cap_ == 0 || cap_ < cur / 100) revert OutOfBounds();
+        uint256 ref = capBeforeRaise[ilk];
+        if (ref == 0 || cur < ref) ref = cur;
+        if (cap_ == 0 || cap_ < ref / 100) revert OutOfBounds();
+        delete capBeforeRaise[ilk];
         _cancelPending(SET_CAP, ilk);
         if (cur == 0 || cap_ < cur) _setCap(ilk, cap_);
     }
@@ -255,7 +273,8 @@ contract Parameters is ParametersBase {
     /// @notice Post a LOWER depth ceiling at once (a higher one, or none, goes through SET_DEPTH and the timelock). With no
     /// ImdDepth the posted figure IS the depth, so 0 means zero, not "no ceiling" (audit wave 1).
     function postLowerDepth(uint256 depth) external onlyGovernor {
-        if (depthIlk == bytes32(0) || depth == 0) revert OutOfBounds();
+        // goal-2 LRH-3: bounded like every other writer of the depth (SET_DEPTH, setGenesisDepthRule; GPA-1)
+        if (depthIlk == bytes32(0) || depth == 0 || depth > type(uint128).max) revert OutOfBounds();
         _cancelPending(SET_DEPTH, 0);
         // a figure not below the posted ceiling is a no-op, never a revert
         if ((depthCap != 0 || address(imdDepth) == address(0)) && depth >= depthCap) return;

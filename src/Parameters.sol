@@ -4,6 +4,11 @@ pragma solidity 0.8.38;
 import "./ParametersBase.sol";
 import {ParametersRules} from "./ParametersRules.sol";
 
+/// @dev The Ledger's per-type state (goal-2 LRC-1 reads its debt).
+interface ILedgerDebt {
+    function ilkState(bytes32 ilk) external view returns (uint128, uint128, uint256, uint64, uint128);
+}
+
 /// @notice Collateral types ("ilks") and every economic knob, each bounded in source, behind a 48h timelock.
 /// @dev What governance can and cannot do, which is the point of this contract:
 ///  - CAN: tune a type's risk values inside the bounds below; add a new type;
@@ -113,9 +118,18 @@ contract Parameters is ParametersBase {
         if (sealed_) revert Sealed();
         if (!exists(ilk)) revert UnknownIlk();
         if (buffer > MAX_TARGET_BUFFER) revert OutOfBounds();
+        _noDebt(ilk);
         targetBuffer[ilk] = buffer;
         _versions[ilk][_versions[ilk].length - 1].buffer = buffer; // genesis: the type's newest version carries it
         emit TargetSet(ilk, buffer);
+    }
+
+    /// @dev Goal-2 LRC-1: the genesis target is written INTO the version open positions are bound to, with no new version and
+    /// no grace, so it is refused once the type has debt (a position opened before the seal: `Ledger.open` has no seal gate).
+    function _noDebt(bytes32 ilk) private view {
+        if (ledger == address(0)) return;
+        (uint128 debt,,,,) = ILedgerDebt(ledger).ilkState(ilk);
+        if (debt != 0) revert BadConfig();
     }
 
     /// @notice Stop the sleeve's standing bid on a type at once (the safe direction; liquidations fall back to the
@@ -143,8 +157,14 @@ contract Parameters is ParametersBase {
         // Goal audit GIA-1: the unit guard reads no price (a feed spiking past 100x the true price refused the cap at the true
         // price, and the pending raise it would have dropped survived): only a lower under 1/100 of the cap standing is a unit
         // error. With no cap standing any non-zero cap lands.
+        // Goal-2 M1 / FR2-1: measured against the lower of the cap standing and the one that stood just before
+        // the last SET_CAP raise applied (cleared by a new SET_CAP proposal and by lowerCap): a raise a stranger applies in
+        // front of the Safe's lower (built against the cap it saw) cannot make it revert. It lands; the cap ends at most `cap_` and the pending raise, if any, is dropped.
         uint256 cur = cap[ilk];
-        if (cap_ == 0 || cap_ < cur / 100) revert OutOfBounds();
+        uint256 ref = capBeforeRaise[ilk];
+        if (ref == 0 || cur < ref) ref = cur;
+        if (cap_ == 0 || cap_ < ref / 100) revert OutOfBounds();
+        delete capBeforeRaise[ilk];
         _cancelPending(SET_CAP, ilk);
         if (cur == 0 || cap_ < cur) _setCap(ilk, cap_);
     }

@@ -685,7 +685,11 @@ contract SeatJoin is TransientReentrancyGuard, IHolderJoin, IAuctionJoin {
     /// sale every arrival is credited to the borrower instead: anyone may claim and sync for them in that window. The
     /// borrower chose neither the sale nor its moment; a voluntary change of holder (withdraw, a position transfer, the
     /// Treasury passing a kept seat on) leaves the holder time to claim first, and credit follows the reporter's moment.
+    /// Goal audit 2 SFJ-1: a second forced sale of the seat inside an earlier borrower's window keeps the EARLIEST unexpired
+    /// record (it replaced it, and the first borrower's pending reward went to the first buyer). The later borrower's sale opens
+    /// no window of its own then: after the earliest window, arrivals follow the holder (stated, README HS-3).
     function _sold(uint256 tokenId, address owner) private {
+        if (soldFrom[tokenId].until > block.timestamp) return;
         soldFrom[tokenId] = Sold(owner, uint64(block.timestamp + SALE_CLAIM_WINDOW));
     }
 

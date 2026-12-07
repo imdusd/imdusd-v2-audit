@@ -36,6 +36,7 @@ contract HvFeed is IFeed {
 
 contract HvRate {
     uint256 public rate = 1e18;
+    uint256 public constant highRate = 0; // no accepted high: marks follow the rate
     function set(uint256 r) external { rate = r; }
 }
 

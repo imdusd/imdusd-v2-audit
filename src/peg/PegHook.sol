@@ -168,7 +168,9 @@ contract PegHook is IHooks, IUnlockCallback, TransientReentrancyGuard {
         uint160 start = lastSqrtPriceX96;
         lastSqrtPriceX96 = end;
         // The rate never falls along a move away from $1, so the end's rate is the path's highest: 0 there, 0 all along.
-        if (surchargeFor(end, p.zeroForOne) == 0) return (IHooks.afterSwap.selector, 0);
+        // Goal audit 2 F1: tested in FINE units, the path's own unit (the whole-pip `surchargeFor` rounds a sub-pip rate to
+        // 0, so a piece ending in that sliver past +-0.25% paid nothing for it and moved the next piece's start past it).
+        if (_rate(stablePrice(end), stableIsToken0 == p.zeroForOne) == 0) return (IHooks.afterSwap.selector, 0);
         bool specifiedIs0 = p.amountSpecified < 0 == p.zeroForOne;
         (Currency currency, int128 amount) =
             specifiedIs0 ? (key.currency1, delta.amount1()) : (key.currency0, delta.amount0());

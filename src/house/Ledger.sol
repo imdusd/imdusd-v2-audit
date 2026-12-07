@@ -255,7 +255,15 @@ contract Ledger is LedgerBase {
                     emit UpfrontFee(id, ilk, fee);
                 }
             }
-            if (!hadDebt) {
+            if (hadDebt) {
+                // Goal-2 XRR-1 (the core's GLP-7): new debt is never issued below the floor in force. A position
+                // under a raised floor is moved to it when it borrows more (no premium, the cooldown untouched: the `lift`
+                // rule); an untouched position keeps its rate until `lift` or its next borrow.
+                if (p.rate < r.rateFloor) {
+                    p.rate = r.rateFloor;
+                    emit RateSet(id, ilk, r.rateFloor, 0);
+                }
+            } else {
                 if (a.rate < r.rateFloor || a.rate > MAX_RATE) revert RateOutOfRange();
                 // Reopening: the kept rate (0 if the position never had debt, or was liquidated) is the "old rate" of
                 // setRate. Another rate inside the cooldown is a charged change (either direction): the old rate
@@ -383,6 +391,7 @@ contract Ledger is LedgerBase {
         s.badDebt -= amount.toUint128();
         totalBadDebt -= amount;
         _burnAgainst(msg.sender, amount);
+        _noteOwed(); // goal-2 M05-3: a cover (anyone's) that clears the last bad debt ends the wait
         emit Covered(ilk, amount);
     }
 
@@ -431,6 +440,7 @@ contract Ledger is LedgerBase {
         totalBadDebt -= left;
         uint256 gone = left - _hub().reportLoss(left);
         _cancel(gone);
+        _noteOwed(); // goal-2 M05
         emit LossReported(ilk, left, gone);
     }
 
@@ -539,6 +549,8 @@ contract Ledger is LedgerBase {
     /// @notice The debt one liquidation of `id` at `price` would repay now: the whole debt on a type that closes
     /// in full, or what restores `mat + targetBuffer`. 0 if already at the target. Measured after the pending harvest, which
     /// the liquidation runs first, with the position's bound record (buffer and dust included: goal audit GLP-3).
+    /// Goal audit 2 LRC-2: the debt it CLOSES, repaid + bad: a position worth less than its debt at `price` reads its whole
+    /// debt here, while the liquidation repays the collateral's worth and books the rest as bad debt.
     function liquidationNeed(uint256 id, uint256 price) external view returns (uint256) {
         (, ParametersBase.LiqRisk memory lr, bool auction, uint256 collateral, uint256 debt) = _liqView(id);
         return _liquidationNeed(collateral, debt, price, lr.mat, lr.chop, auction ? 0 : lr.buffer, lr.dust);

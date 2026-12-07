@@ -218,9 +218,13 @@ contract Treasury is Governed {
     /// @dev payload = (asset, to, amount). imdUSD (goal audit CBS-1): the payout is a spend like `retireReserve` and `payNote`,
     /// and anyone picks the block it lands in, so it is refused while bad debt is booked here (`BadDebtOutstanding`: cover
     /// keeps first call on this balance) and past the fee notes' outstanding face (`NotesShort`; the house has no notes, so 0).
+    /// GOVERNOR-APPLIED (goal-2 TGE-1): that guard reads only BOOKED bad debt, so a stranger applying the payout
+    /// one transaction ahead of a liquidation that books a loss left the loss uncovered: an imdUSD payout lands only when the
+    /// governor applies it (every other asset is still applied by anyone).
     function _apply(bytes memory payload) internal override {
         (address asset, address to, uint256 amount) = abi.decode(payload, (address, address, uint256));
         if (asset == address(token)) {
+            if (msg.sender != governor) revert NotGovernor();
             if (ledger.totalBadDebt() != 0) revert BadDebtOutstanding();
             uint256 keep = notes == address(0) ? 0 : INoteBook(notes).outstanding();
             if (token.balanceOf(address(this)) < amount + keep) revert NotesShort();

@@ -176,14 +176,15 @@ contract BridgeHoldTest is W4Bridge {
         vm.stopPrank();
     }
 
-    /// RELEASE only for a nonce that was held, and never of an empty or NIL payload.
+    /// RELEASE never of a NIL payload. Goal audit 2 M08-F2: a RELEASE naming a payload is accepted on a nonce never held (a
+    /// stranger's execute in front of the Safe's [hold, pause, propose(RELEASE)] must not revert it), as a DROP was.
     function test_H3_releaseRefusedForANonceNeverHeld() public {
         uint256 h = _send(alice, 100e18);
         (uint64 n, bytes32 sender) = _origin(h);
         bytes memory release = abi.encode(uint8(12), HOME, sender, n, homeEp.payloadHashOf(h));
         vm.startPrank(safe);
-        vm.expectRevert(ImdBridge.BadPayload.selector);
         rh.propose(release);
+        rh.cancel();
         rh.hold(HOME, n);
         vm.expectRevert(ImdBridge.BadPayload.selector);
         rh.propose(abi.encode(uint8(12), HOME, sender, n, bytes32(type(uint256).max)));

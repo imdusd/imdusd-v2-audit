@@ -36,7 +36,7 @@ import {IBackstop, IBackstopOracle, ILedgerCover, IBackstopSeller} from "./IBack
 /// Withdrawals are a 7-day queue; queued shares keep taking gains and losses until paid. A flash loan can therefore
 /// neither fund a bid nor take part in one. Nothing in the sleeve depends on who holds shares at the moment of a bid.
 /// A matured request may be paid only within CLAIM_WINDOW (2 days) after its 7 days (or, when a first-loss wait held it, after
-/// the report that ended the wait: wave-7 judge L6); after that it must be re-queued, so
+/// the wait ended, however it ended: wave-7 judge L6, goal-2 M05); after that it must be re-queued, so
 /// no holder keeps a standing instant exit.
 ///
 /// BOOKED LOSSES FIRST. On the edge sleeve, bad debt the Ledger has booked on a listed edge type but nobody has yet
@@ -160,14 +160,23 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
     uint256 public openHead;
     mapping(address user => Pend[2]) internal _pend;
     mapping(address user => Request) public requests;
-    /// @notice When the last report of a type with bad debt booked landed (inside `Ledger.reportLoss`): the end of a
-    /// FirstLossOwed wait. A zero-loss report does not move it (a review, FR1).
-    /// A withdrawal request that had matured by then may be claimed for CLAIM_WINDOW after it (wave-7 panel 3 judge L6).
-    /// Goal audit HEFL-1: moved only by a report that ENDED A WAIT: one whose type's bad debt was booked in an earlier block
-    /// (`Ledger.badSince`). A liquidation's own same-transaction report ended no wait and moves nothing.
+    /// @notice THE FIRST-LOSS WAIT, at sleeve level (goal-2 M05-1/2/3). A wait is an interval in which
+    /// `owedBadDebt()` is non-zero (every withdrawal reverts FirstLossOwed), whatever booked it (a liquidation, a write-off,
+    /// a re-listing of a type with bad debt) and whatever ended it (a report, the sleeve's or the Treasury's cover, anyone's
+    /// `Ledger.cover`, the Safe's instant disable). Every writer of what `owedBadDebt` reads calls `noteOwed` in the same
+    /// transaction (the Ledger after each bad-debt change, this sleeve on listing changes), so the records below are exact.
+    /// A wait that began and ended at the same timestamp (a liquidation's own report) held nobody and is not recorded.
+    /// `owedSince`: when the wait now open began (0: none open).
+    uint64 public owedSince;
+    /// @notice The end of the last recorded wait (when `owedBadDebt` returned to 0).
     uint64 public owedEndedAt;
-    /// @notice When that wait began (the earliest `badSince` of the waits that ran into each other). Only a request still
-    /// claimable then (not lapsed) gets the window after `owedEndedAt` (goal audit HEFL-1).
+    /// @notice The start of the CHAIN of waits that ends at `owedEndedAt`: waits each beginning less than CLAIM_WINDOW after
+    /// the previous one ended run into each other, and the chain keeps the earliest unbroken start. A request is held by the
+    /// chain (and may be claimed for CLAIM_WINDOW after `owedEndedAt`) exactly when some wait of the chain overlapped its own
+    /// claim period [maturity, maturity + CLAIM_WINDOW): a request still claimable when a wait began, or one that matured
+    /// during it, keeps its claim window, and the windows of earlier waits it was held by carry it into the next one. A
+    /// request that had lapsed before the chain began is never revived (a lapse takes CLAIM_WINDOW, longer than any gap
+    /// inside a chain).
     uint64 public owedStartedAt;
     /// @notice Collateral an exit could not send (the token refused the transfer): the leaver's to `claim`.
     mapping(address user => mapping(address token => uint256)) public unsent;
@@ -259,6 +268,7 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
             k.listedAt = uint64(block.timestamp);
             k.genesisLine = edge ? genesisLine : 0;
             emit IlkListed(ilk, token, edge ? genesisLine : 0);
+            noteOwed(); // a re-listed type's booked bad debt counts again (goal-2 M05)
             return;
         }
         if (token == address(0) || token == address(imdUSD)) revert UnknownIlk();
@@ -272,6 +282,7 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
         ilkList.push(ilk);
         ilks[ilk] = Ilk({token: token, listedAt: uint64(block.timestamp), genesisLine: edge ? genesisLine : 0, on: true});
         emit IlkListed(ilk, token, edge ? genesisLine : 0);
+        noteOwed(); // goal-2 M05: a listed type with booked bad debt opens a wait
     }
 
     /// @notice Stop bidding on a type (instant: the safe direction). Parameters after seal, the deployer before.
@@ -280,6 +291,7 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
         if (ilks[ilk].token == address(0)) revert UnknownIlk();
         ilks[ilk].on = false;
         emit IlkDisabled(ilk);
+        noteOwed(); // goal-2 M05: a disabled type's bad debt is the Treasury's: it no longer holds withdrawals
     }
 
     function seal() external {
@@ -516,12 +528,12 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
         // yet covered (a report that did not land), a withdrawal waits: anyone's `Ledger.reportLoss(ilk)` takes the first loss
         // (imdUSD, then in kind) first, so no depositor leaves with collateral that owes it.
         if (owedBadDebt() != 0) revert FirstLossOwed();
-        // Wave-7 panel 3 judge L6 (C7): a request does not lapse during that wait: one that had matured by the time the report
-        // landed may be claimed for a whole CLAIM_WINDOW after it (the lock is the wait itself, not the wait + a new queue).
+        // Wave-7 panel 3 judge L6 (C7): a request does not lapse during that wait: one the last chain of waits held may be
+        // claimed for a whole CLAIM_WINDOW after the chain ended (the lock is the wait itself, not the wait + a new queue).
+        // Held = matured by the chain's end and still claimable when the chain began (goal audit HEFL-1: a request that had
+        // lapsed before is not revived); the chain carries a request from one wait into the next (goal-2 M05-1/2/3).
         uint256 end = uint256(r.at) + QUEUE + CLAIM_WINDOW;
         uint256 ended = owedEndedAt;
-        // Goal audit HEFL-1: and only for a request the wait actually held, i.e. still claimable when it began (`owedStartedAt`):
-        // a request that had lapsed before is not revived.
         if (ended >= uint256(r.at) + QUEUE && owedStartedAt < end && ended + CLAIM_WINDOW > end) end = ended + CLAIM_WINDOW;
         if (block.timestamp >= end) revert Expired();
         uint256 shares = r.shares;
@@ -638,20 +650,8 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
         // a review before wave 6: in kind only inside Ledger.reportLoss, which clears the bad debt in the same call; otherwise a
         // booked, unreported loss would be paid in kind again on every call.
         if (!ledger.reporting()) return covered;
-        // wave-7 panel 3 judge L6 (C7): the report lands here, so a wait for the first loss (FirstLossOwed) ends now: a request
-        // that matured during it keeps a whole CLAIM_WINDOW from this moment (`withdraw`). A review (FR1): only when this type
-        // HAD bad debt booked on entry (`bad`, read before the cover): a zero-loss report (anyone, any time) ended no wait, so it
-        // never extends a matured request's window or revives a lapsed one.
-        // Goal audit HEFL-1: nor does a report of bad debt booked in this block (the liquidation's own report: nobody could
-        // have waited); a wait that ran into the previous one keeps its earlier start.
-        if (bad != 0) {
-            uint256 since = ledger.badSince(ilk);
-            if (since < block.timestamp) {
-                if (owedEndedAt < since) owedStartedAt = uint64(since);
-                else if (since < owedStartedAt) owedStartedAt = uint64(since);
-                owedEndedAt = uint64(block.timestamp);
-            }
-        }
+        // The wait's end is recorded by the Ledger's `noteOwed` call when the report clears the bad debt (goal-2 M05: one
+        // writer for every route that ends a wait, report or cover alike).
         (,,,, uint128 rest_) = ledger.ilkState(ilk);
         uint256 rest = rest_;
         // wave-7 panel 3 judge L5 (P7): in kind only for what a cover would collect (the hub outstanding); bad debt above it is
@@ -691,6 +691,24 @@ contract Backstop is ERC20, TransientReentrancyGuard, IBackstop {
             rest = value < rest ? rest - value : 0;
             emit FirstLossInKind(ilk, t, give, value);
         }
+    }
+
+    /// @notice Record a change in `owedBadDebt()` (goal-2 M05-1/2/3): open a wait when it rose from 0, close it when it
+    /// returned to 0. Permissionless and idempotent: it only writes what it reads now, so a call can never move a wait;
+    /// the Ledger calls it after every bad-debt change and this sleeve after every listing change, so no change goes
+    /// unrecorded. A wait closed at the timestamp it opened held nobody: dropped. A wait that opens less than CLAIM_WINDOW
+    /// after the last one ended joins its chain (keeps `owedStartedAt`); otherwise it starts a new chain.
+    function noteOwed() public {
+        uint256 since = owedSince;
+        if (owedBadDebt() != 0) {
+            if (since == 0) owedSince = uint64(block.timestamp);
+            return;
+        }
+        if (since == 0) return;
+        owedSince = 0;
+        if (since == block.timestamp) return;
+        if (since >= uint256(owedEndedAt) + CLAIM_WINDOW) owedStartedAt = uint64(since);
+        owedEndedAt = uint64(block.timestamp);
     }
 
     // ================================================================ arrivals

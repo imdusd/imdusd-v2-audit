@@ -24,6 +24,8 @@ ROWS = [
     ("the quote and stable measures swapped", P, "p = (w.unspec1 == stableIsToken0) ?", "p = (w.unspec1 != stableIsToken0) ?", SPLIT),
     ("the rate rounded to whole pips on the path", P, "        if (dev < wall) return SOFT_CAP * FINE * (dev - band) / (wall - band);",
      "        if (dev < wall) return SOFT_CAP * (dev - band) / (wall - band) * FINE;", "test_F1_twoSwapsOverTheWallPayTheSameToll|testFuzz_F1_splitAtWallPaysTheSameToll"),
+    ("G2 F1 the early return tests the whole-pip rate", P, "        if (_rate(stablePrice(end), stableIsToken0 == p.zeroForOne) == 0) return (IHooks.afterSwap.selector, 0);",
+     "        if (surchargeFor(end, p.zeroForOne) == 0) return (IHooks.afterSwap.selector, 0);", "test_F1g2_splitAtSubPipEdgeBuy|test_F1g2_splitAtSubPipEdgeSell"),
     ("9c PegHook built at an address without its hook bits", P, "        if (uint160(address(this)) & Hooks.ALL_HOOK_MASK != FLAGS) revert HookAddressMismatch();\n", "", "test_constructorNeedsItsAddresses"),
 ]
 

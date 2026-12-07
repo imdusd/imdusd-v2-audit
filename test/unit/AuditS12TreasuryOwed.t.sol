@@ -174,6 +174,7 @@ contract AuditS12TreasuryOwedTest is System {
         vm.prank(governor);
         treasury.propose(abi.encode(address(usd), safeDest, 5e18));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
+        vm.prank(governor); // goal-2 TGE-1: an imdUSD payout is governor-applied
         treasury.applyPending();
         assertEq(usd.balanceOf(safeDest), 5e18);
     }

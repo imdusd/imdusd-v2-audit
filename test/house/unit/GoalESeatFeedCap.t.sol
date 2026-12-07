@@ -138,9 +138,9 @@ contract GoalESeatFeedCapTest is Test {
         assertEq(feed.acceptedFigure(), 158, "a new time moves the ceiling");
         // The fall side still holds against the live value: a low equal-time replacement steps 20% from 158, not from 126.
         median.set(1e18, uint64(T0 + 2), 10);
-        assertEq(feed.acceptedFigure(), 126, "158 x 0.8");
+        assertEq(feed.acceptedFigure(), 127, "158 x 0.8, rounded up (goal audit 2 SFJ-2)");
         feed.poke();
-        assertEq(feed.acceptedFigure(), 126);
+        assertEq(feed.acceptedFigure(), 127);
         // and the same-time ceiling still binds after the fall was recorded
         median.set(1e18, uint64(T0 + 2), 250);
         feed.poke();

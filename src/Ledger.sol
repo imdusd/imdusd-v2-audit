@@ -454,6 +454,8 @@ contract Ledger is LedgerBase {
     /// @notice The debt one liquidation of `id` at `price` would repay now: the whole debt on a type that closes
     /// in full, or what restores `mat + targetBuffer`. 0 if already at the target. Measured after the pending harvest, which
     /// the liquidation runs first, with the position's bound record (buffer and dust included: goal audit GLP-3).
+    /// Goal audit 2 LRC-2: the debt it CLOSES, repaid + bad: a position worth less than its debt at `price` reads its whole
+    /// debt here, while the liquidation repays the collateral's worth and books the rest as bad debt.
     function liquidationNeed(uint256 id, uint256 price) external view returns (uint256) {
         (, ParametersBase.LiqRisk memory lr, uint256 collateral, uint256 debt) = _liqView(id);
         return _liquidationNeed(collateral, debt, price, lr.mat, lr.chop, lr.buffer, lr.dust);

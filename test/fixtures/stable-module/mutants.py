@@ -112,9 +112,11 @@ ROWS = [
      "test_SRBG1_setBandToANewFeedClosesUntilTheNewFeedHeldTheDelay"),
     ("GoalE SRBG-1 any SET_BAND closes the band", S, "            if (feed != l.feed) (l.bandClosed", "            if (true) (l.bandClosed",
      "test_SRBG1_setBandOnTheSameFeedKeepsTheLegOpen"),
+    ("G2 SM-M1 a frozen exit's pull is not re-checked", S, "            s = _snap(l);\n            if (!short && (s.idle + s.vault) * scale < l.minted) revert WouldShort();\n", "",
+     "test_SMM1_frozenExitNeverOpensAShortfall_zeroFee"),
 ]
 
-STABLE_MATCH = "{test/unit/StableModule.t.sol,test/unit/AuditD1Stable.t.sol,test/invariant/StableInvariants.t.sol,test/unit/PegHook.t.sol,test/unit/AuditW6Stable.t.sol,test/unit/AuditW6JudgeStable.t.sol,test/unit/FixReviewD2StableGas.t.sol,test/unit/FramingR1StableExit.t.sol,test/unit/AuditW7JudgeStable.t.sol,test/unit/AuditS12StableViews.t.sol,test/unit/FRStableFrozenViews.t.sol,test/unit/GoalEStable.t.sol}"
+STABLE_MATCH = "{test/unit/StableModule.t.sol,test/unit/AuditD1Stable.t.sol,test/invariant/StableInvariants.t.sol,test/unit/PegHook.t.sol,test/unit/AuditW6Stable.t.sol,test/unit/AuditW6JudgeStable.t.sol,test/unit/FixReviewD2StableGas.t.sol,test/unit/FramingR1StableExit.t.sol,test/unit/AuditW7JudgeStable.t.sol,test/unit/AuditS12StableViews.t.sol,test/unit/FRStableFrozenViews.t.sol,test/unit/GoalEStable.t.sol,test/unit/Goal2FixStableFrozenExit.t.sol}"
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import mutlib  # the shared runner: a harness error is an ERROR (exit 1), never a kill; killed = a named test failed
 mutlib.main("stable-module", ROWS, sys.argv[1:], mutlib.solar(STABLE_MATCH, "solar-d1sm-mut"))

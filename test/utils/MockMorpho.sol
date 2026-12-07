@@ -294,6 +294,7 @@ contract MockStockOracle {
     // what MorphoLender's APPROVE binds (an internal review): set by `bind`
     address public governor;
     address public calendar;
+    address public pulse; // goal audit 2 SO-2: APPROVE binds it too
     uint256 public JUMP = 500;
 
     constructor(address token_, address loanToken_, address morpho_, uint256 px_) {
@@ -304,8 +305,8 @@ contract MockStockOracle {
         px = p;
     }
 
-    function bind(address governor_, address calendar_) external {
-        (governor, calendar) = (governor_, calendar_);
+    function bind(address governor_, address calendar_, address pulse_) external {
+        (governor, calendar, pulse) = (governor_, calendar_, pulse_);
     }
 
     function setJump(uint256 j) external {

@@ -97,36 +97,49 @@ contract ProofSeatClockUnpricedFigureTest is Test {
         join.wire(address(new L(address(p))));
     }
 
+    /// Goal audit 2 SFJ-2: the fall cap's lower bound is rounded up, so a figure of 1 can no longer fall to 0 by attestation
+    /// (a 100% step): the route this proof took to an unpriced type with fresh legs is closed. The figure holds at 1 and the
+    /// type stays priced, so the clock counts time in which a take can settle.
     function test_clockRunsWhileTheTypeIsUnpricedByAZeroFigure() public {
         (uint256 v0,) = feed.latestValue();
         assertGt(v0, 0, "priced at the opening");
         vm.prank(address(0x11));
         join.open(1, address(0x22));
-        uint256 start = join.price(1);
-        assertEq(start, 3000e18, "opened at the fall-capped median (no factor)");
-
-        // T0 + 1 h: a newer, honestly signed median attestation with figure 0 (no distinct seat sold in 7 days); both
-        // legs fresh, ETH/USD refreshed hourly.
         vm.warp(T0 + 1 hours);
         median.set(1e18, uint64(T0 + 1 hours), 0);
         eth.set(3000e18, uint64(T0 + 1 hours), 0);
         feed.poke();
-        assertEq(feed.acceptedFigure(), 0, "figure 1 -> 0 passes the 20% fall cap");
+        assertEq(feed.acceptedFigure(), 1, "figure 1 -> 0 is capped at 1 (SFJ-2)");
         (uint256 v,) = feed.latestValue();
-        assertEq(v, 0, "SeatFeed reads 0: Pricer.quote(ilk).priced is false, take reverts NotPriced");
-        assertFalse(feed.isStale(), "yet both legs are fresh: the clock sees priced time");
+        assertGt(v, 0, "the type stays priced");
+    }
 
-        for (uint256 h = 2; h <= 7; ++h) {
+    /// The clock property itself (audit wave 3) where a type still reads 0 with fresh legs: a FIRST attestation with figure 0
+    /// (recorded raw). No priced second passes, so the auction clock does not run.
+    function test_clockDoesNotRunWhileAFirstZeroFigureLeavesTheTypeUnpriced() public {
+        Leaf m0 = new Leaf(26 hours, 0);
+        Leaf s0 = new Leaf(26 hours, 0);
+        m0.set(1e18, uint64(T0), 0);
+        s0.set(1e18, uint64(T0), 0);
+        SeatFeed f0 = new SeatFeed(m0, s0, eth);
+        P p = new P();
+        p.setMedian(IFeed(address(f0)));
+        SeatJoin j = new SeatJoin("SEAT", IERC721(address(0x55)), IImdAgentAdapter(address(0x66)), address(this), 25, 3);
+        j.wire(address(new L(address(p))));
+        (uint256 v,) = f0.latestValue();
+        assertEq(v, 0, "unpriced with fresh legs");
+        assertFalse(f0.isStale());
+        vm.prank(address(0x11));
+        j.open(1, address(0x22));
+        uint256 start = j.price(1);
+        for (uint256 h = 1; h <= 7; ++h) {
             vm.warp(T0 + h * 1 hours);
             eth.set(3000e18, uint64(T0 + h * 1 hours), 0);
+            m0.set(1e18, uint64(T0 + h * 1 hours), 0);
+            j.tick(1);
         }
-        (v,) = feed.latestValue();
-        assertEq(v, 0, "still unpriced at T0 + 7 h");
-        emit log_named_uint("priced seconds counted", join.elapsed(1));
-        emit log_named_uint("price now (start 3000e18)", join.price(1));
-        // Expected: at most the 1 h in which the type was priced. Actual: 7 h, the price sits at the 70% floor.
-        assertLe(join.elapsed(1), 1 hours, "the clock ran while no take could settle");
-        assertGt(join.price(1), start * 7 / 10, "sold at the floor the moment the figure returns");
+        assertEq(j.elapsed(1), 0, "the clock ran while no take could settle");
+        assertEq(j.price(1), start, "the price did not decay");
     }
 }
 /// @notice PROPERTY (audit wave 3): the auction clock counts only time in which a take could settle, i.e. SeatFeed reads a

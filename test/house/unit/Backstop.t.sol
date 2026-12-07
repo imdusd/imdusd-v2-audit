@@ -92,12 +92,34 @@ contract BLedger is ILedgerCover {
     function setBad(bytes32 ilk, uint128 b) external {
         if (bad[ilk] == 0 && b != 0) badSince[ilk] = block.timestamp;
         bad[ilk] = b;
+        _noteOwed();
     }
 
     function cover(bytes32 ilk, uint256 amount) external {
         if (amount > bad[ilk]) amount = bad[ilk];
         bad[ilk] -= uint128(amount);
         usd.burn(msg.sender, amount);
+        _noteOwed();
+    }
+
+    /// @dev Goal-2 M05: the house Ledger calls the edge sleeve's `noteOwed` after every bad-debt change (`_noteOwed`); this
+    /// mock serves several sleeves, so it tells each one registered.
+    address[] public sleeves;
+
+    function addSleeve(address s) external {
+        sleeves.push(s);
+    }
+
+    function _noteOwed() internal {
+        // low-level, so the regression tests built on this mock also compile and run on the code before the fix
+        for (uint256 i; i < sleeves.length; ++i) {
+            (bool ok,) = sleeves[i].call(abi.encodeWithSignature("noteOwed()"));
+            ok;
+        }
+    }
+
+    function setReporting(bool r) external {
+        reporting = r;
     }
 
     /// @dev Wave-7 L5: the in-kind cap (the house's hub outstanding): unbounded in this mock.
@@ -220,6 +242,8 @@ abstract contract BackstopBase is Test {
         seller = new BSeller(usd);
         blue = new Backstop(IERC20(address(usd)), ledger, oracle, false, "Backstop blue", "sBACK-B");
         edgeS = new Backstop(IERC20(address(usd)), ledger, oracle, true, "Backstop edge", "sBACK-E");
+        ledger.addSleeve(address(blue));
+        ledger.addSleeve(address(edgeS));
         blue.wire(address(liq), address(this), address(seller));
         edgeS.wire(address(liq), address(this), address(seller));
         blue.addIlk(ETH, address(weth), 0, 100e18, uint128(100e18) / 1 days);

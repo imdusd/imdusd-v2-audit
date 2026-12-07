@@ -143,7 +143,10 @@ contract PositionNFT is ERC721, EIP712 {
     }
 
     /// @notice Borrow `amount` on position `id` to `to` (zero: its owner), by its owner's `BorrowFor` signature. Meant for a
-    /// position that has debt: the borrow keeps the position's rate (it passes rate 0). Nothing here checks that: on a
+    /// position that has debt: the borrow keeps the position's rate (it passes rate 0), except that a position under the rate
+    /// floor in force is moved to that floor, its whole debt with it (goal audit GLP-7 / goal-2 XRR-1: a floor raise, 48 h
+    /// timelocked, applied by anyone; the signature binds no rate, so a signer bounds it only by the type's floor and its
+    /// pending SET_RISK; goal-2 PSM-1). Nothing here checks that the position has debt: on a
     /// position whose debt reached zero before inclusion the Ledger takes rate 0 as the opening rate, which reverts
     /// (RateOutOfRange) on every type whose `rateFloor` is above 0 (all beta types).
     function borrowFor(uint256 id, uint256 amount, address to, uint256 maxUpfrontFee, uint256 deadline, bytes calldata sig)
