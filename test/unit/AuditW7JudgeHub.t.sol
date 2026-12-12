@@ -8,6 +8,7 @@ import {ImdUSD} from "../../src/ImdUSD.sol";
 import {MinterHub} from "../../src/hub/MinterHub.sol";
 import {IMinterHub} from "../../src/hub/IMinterHub.sol";
 import {Migrator} from "../../src/Migrator.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract W7HubStub {}
 
@@ -45,10 +46,10 @@ contract W7ParkSpoke {
     function sandwich(uint256 a) external returns (bool released, bool raised) {
         hub.mint(address(this), a);
         hub.payReserve(a);
-        try hub.applyPending(0x03) {
+        Gov.asGov(address(hub)); try Gov.tlOf(address(hub)).execute(Gov.idOf(address(hub), 0x03)) {
             released = true;
         } catch {}
-        try hub.applyPending(0x01) {
+        Gov.asGov(address(hub)); try Gov.tlOf(address(hub)).execute(Gov.idOf(address(hub), 0x01)) {
             raised = true;
         } catch {}
         hub.reportLoss(a);
@@ -68,35 +69,38 @@ contract AuditW7JudgeHubReserveLowTest is Test {
     uint128 constant FLOOR = 100_000e18;
     uint32 constant MULT = 3;
     uint256 constant R = 100_000e18;
+    uint256 releaseId;
+    uint256 raiseId;
 
     function setUp() public {
         vm.warp(1_800_000_000);
         usd = new ImdUSD(address(this), 1_000_000e18, address(0));
-        hub = new MinterHub(usd, gov, treasury, 1_000_000e18, FLOOR, FLOOR, MULT);
+        hub = new MinterHub(usd, Gov.tl(gov), treasury, 1_000_000e18, FLOOR, FLOOR, MULT);
         ledger = address(new W7HubStub());
         usd.wire(ledger, address(hub), address(new W7HubStub()));
         spoke = new W7ParkSpoke(hub);
         MinterHub.NewSpoke[] memory rows = new MinterHub.NewSpoke[](1);
         rows[0] = MinterHub.NewSpoke(address(spoke), 300_000e18, false, 0);
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x10), rows));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), rows));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        hub.applyPending(0x10);
+        Gov.exec(address(hub), 0x10);
         vm.prank(ledger);
         usd.mint(address(hub), R); // a real reserve of R
         vm.startPrank(gov);
-        hub.propose(abi.encode(uint8(0x03), R)); // release all of it
-        hub.propose(abi.encode(uint8(0x01), uint128(FLOOR + R * MULT))); // or raise the exotic cap on it
+        releaseId = Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x03), R)); // release all of it
+        raiseId = Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x01), uint128(FLOOR + R * MULT))); // or raise the exotic cap on it
         vm.stopPrank();
-        assertEq(hub.reserveLow(), R);
+        assertEq(hub.reserveLowOf(releaseId), R);
+        assertEq(hub.reserveLowOf(raiseId), R);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
     }
 
     function test_L1_control_releaseThenRaiseRefused() public {
-        hub.applyPending(0x03);
-        assertEq(hub.reserveLow(), 0);
+        Gov.exec(address(hub), 0x03);
+        assertEq(hub.reserveLowOf(raiseId), 0);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.applyPending(0x01);
+        Gov.exec(address(hub), 0x01);
     }
 
     function test_L1_parkedMintDoesNotHideTheRelease() public {
@@ -110,9 +114,9 @@ contract AuditW7JudgeHubReserveLowTest is Test {
         spoke.mint(address(spoke), R);
         spoke.pay(R); // reserve 2R, mark R
         spoke.report(R); // the reserve covers the spoke's own loss: burns R; the mark falls by R
-        assertEq(hub.reserveLow(), 0, "the mark did not fall by the cover");
+        assertEq(hub.reserveLowOf(raiseId), 0, "the mark did not fall by the cover");
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.applyPending(0x01);
+        Gov.exec(address(hub), 0x01);
     }
 }
 
@@ -132,7 +136,7 @@ contract AuditW7JudgeHubRestoreFrozenTest is Test {
     function setUp() public {
         vm.warp(1_800_000_000);
         usd = new ImdUSD(address(this), 1_000_000e18, address(0));
-        hub = new MinterHub(usd, gov, treasury, 1_000_000e18, FLOOR, FLOOR, MULT);
+        hub = new MinterHub(usd, Gov.tl(gov), treasury, 1_000_000e18, FLOOR, FLOOR, MULT);
         usd.wire(address(new W7HubStub()), address(hub), address(new W7HubStub()));
         stable = new W7ParkSpoke(hub);
         exotic = new W7ParkSpoke(hub);
@@ -140,9 +144,9 @@ contract AuditW7JudgeHubRestoreFrozenTest is Test {
         rows[0] = MinterHub.NewSpoke(address(stable), 300_000e18, false, 0);
         rows[1] = MinterHub.NewSpoke(address(exotic), 100_000e18, true, 0);
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x10), rows));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), rows));
         vm.warp(block.timestamp + 48 hours);
-        hub.applyPending(0x10);
+        Gov.exec(address(hub), 0x10);
         stable.mint(address(stable), 100_000e18);
         stable.pay(30_000e18);
         exotic.mint(address(exotic), 40_000e18);
@@ -170,9 +174,9 @@ contract AuditW7JudgeHubRestoreFrozenTest is Test {
     function test_L2_frozenExoticRowCannotLiftTheExoticCeilingWithRestore() public {
         try exotic.restore(30_000e18) {} catch {}
         vm.prank(gov);
-        try hub.propose(abi.encode(uint8(0x01), uint128(FLOOR + 30_000e18 * MULT))) {} catch {}
+        try Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x01), uint128(FLOOR + 30_000e18 * MULT))) {} catch {}
         vm.warp(block.timestamp + 48 hours);
-        try hub.applyPending(0x01) {} catch {}
+        Gov.asGov(address(hub)); try Gov.tlOf(address(hub)).execute(Gov.idOf(address(hub), 0x01)) {} catch {}
         try exotic.report(30_000e18) {} catch {}
         assertEq(hub.exoticCap(), FLOOR, "exotic cap raised on a frozen spoke's restore mint-back");
     }
@@ -204,7 +208,7 @@ contract AuditW7JudgeHubMigratorKnownTest is Test {
     function test_known_L3_migratorRoundTripLowersTheFeeBaseUpToOutstanding() public {
         vm.warp(1_800_000_000);
         ImdUSD token = new ImdUSD(address(this), 1_000_000e18, address(0));
-        MinterHub hub = new MinterHub(token, address(0x60), address(0x77), 10_000_000e18, 500_000e18, 500_000e18, 3);
+        MinterHub hub = new MinterHub(token, Gov.tl(address(0x60)), address(0x77), 10_000_000e18, 500_000e18, 500_000e18, 3);
         token.wire(address(new W7HubStub()), address(hub), address(new W7HubStub()));
         W7V1 v1 = new W7V1();
         Migrator migrator = new Migrator(IERC20(address(v1)), token, IMinterHub(address(hub)));
@@ -213,9 +217,9 @@ contract AuditW7JudgeHubMigratorKnownTest is Test {
         list[0] = MinterHub.NewSpoke(address(mod), 5_000_000e18, false, 0);
         list[1] = MinterHub.NewSpoke(address(migrator), 100_000e18, true, 0);
         vm.prank(address(0x60));
-        hub.propose(abi.encode(uint8(0x10), list));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), list));
         skip(48 hours);
-        hub.applyPending(0x10);
+        Gov.exec(address(hub), 0x10);
         address griefer = makeAddr("griefer");
         mod.mint(makeAddr("alice"), 900_000e18);
         v1.mint(griefer, 100_000e18);

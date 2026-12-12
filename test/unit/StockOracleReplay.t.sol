@@ -7,6 +7,7 @@ import {StockOracle} from "../../src/stocks/StockOracle.sol";
 import {RobinhoodConfig, StocksConfig} from "../../script/DeployConfig.sol";
 import {MockStockRegistry, MockStockToken} from "../utils/StockMocks.sol";
 import {MockPhasedFeed, MockDecimals} from "../utils/StockOracleMocks.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Runs one ticker's recorded rounds through the real contracts. A separate contract so the whole loop is ONE
 /// top-level call (the suite runs with `isolate = true`).
@@ -69,7 +70,7 @@ contract ReplayRunner is Test {
         uint256 off = HEAD + nRounds * ROUND + nEvents * EVENT + nSess * SESS + nDays * 16;
         for (uint256 i; i < nClosed; ++i) all[closed.length + i] = uint32(_u(off + 4 * i, 4));
         vm.warp(roundAt(0));
-        cal = new MarketCalendar2(address(0x5AFE), all, early);
+        cal = new MarketCalendar2(Gov.tl(address(0x5AFE)), all, early);
         feed = new MockPhasedFeed(8);
         bytes memory rounds = new bytes(nRounds * ROUND);
         for (uint256 i; i < rounds.length; ++i) rounds[i] = fx[HEAD + i];

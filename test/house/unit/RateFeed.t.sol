@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {RateFeed as CoreRateFeed} from "../../../src/feeds/RateFeed.sol";
 import {Test} from "forge-std/Test.sol";
 import {RateFeed} from "../../../src/house/feeds/RateFeed.sol";
 import {MockFeed} from "../utils/Mocks.sol";
@@ -42,13 +43,13 @@ contract RateFeedTest is Test {
         uint256 at = feed.checkpointAt();
         vm.warp(block.timestamp + 1 days);
         // enough to enter poke, not enough for the source's read: the staticcall runs out, the outer frame keeps 1/64
-        (bool ok, bytes memory ret) = address(feed).call{gas: 100_000}(abi.encodeCall(RateFeed.poke, ()));
+        (bool ok, bytes memory ret) = address(feed).call{gas: 100_000}(abi.encodeCall(CoreRateFeed.poke, ()));
         assertFalse(ok, "an under-gassed poke must fail, not mine as a no-op");
-        assertEq(bytes4(ret), RateFeed.RateUnavailable.selector);
+        assertEq(bytes4(ret), CoreRateFeed.RateUnavailable.selector);
         assertEq(feed.checkpointAt(), at, "checkpoint untouched");
         // with the gas it needs, it succeeds and moves the checkpoint
         vm.expectEmit(address(feed));
-        emit RateFeed.Poked(1.01e18);
+        emit CoreRateFeed.Poked(1.01e18);
         feed.poke{gas: 1_000_000}();
         assertEq(feed.checkpointAt(), block.timestamp);
         assertEq(feed.checkpointRate(), 1.01e18);
@@ -56,7 +57,7 @@ contract RateFeedTest is Test {
 
     function test_brokenSourcePokeRevertsAndReadersFailClosed() public {
         src.set(0, true);
-        vm.expectRevert(RateFeed.RateUnavailable.selector);
+        vm.expectRevert(CoreRateFeed.RateUnavailable.selector);
         feed.poke();
         assertEq(feed.rate(), 0, "the view path is unchanged: unpriced");
         (uint256 v,) = feed.latestValue();

@@ -203,9 +203,9 @@ contract BridgeInvariantsTest is TwoChains {
         _open();
         // the rh -> home path charges the highest fee, so every send exercises the fee mint
         vm.prank(safe);
-        rh.bridge.propose(abi.encode(uint8(7), HOME_EID, uint256(25)));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), abi.encode(uint8(7), HOME_EID, uint256(25)));
         _warp(48 hours);
-        rh.bridge.applyPending();
+        Gov.exec(address(rh.bridge));
         // the launch instant cap (10,000 since 2026-11-30) equals this harness's 10,000/day outbound limit from rh, so no send
         // from rh could queue at home: the Safe tightens home's instant cap from rh to 2,500 (instant) so claims stay exercised
         vm.prank(safe);
@@ -293,11 +293,12 @@ import {GatedTok} from "../utils/W5Bridge.sol";
 import {IMintableBurnable} from "../../src/bridge/ImdBridge.sol";
 import {ILayerZeroEndpointV2} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
 import {MockMessageLib} from "../utils/MockLzEndpoint.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Wave 4 (audit 34e546c2) attack handler: honest sends, forged packets (zero, dust, normal, overwriting a waiting
-/// honest one), deliveries in any order, the Safe's instant pause / hold / void (no guardian since 2026-11-15),
+/// honest one), deliveries in any order, the Safe's instant pause / void / refuse (no guardian),
 /// compromised-DVN re-verification, and governance acts (bare path, library pins with and without config, DVN config changes,
-/// UNPAUSE alone or batched with a config change, UNVOID, RELEASE) on one path home -> rh with fixed limits.
+/// UNPAUSE alone or batched with a config change, UNVOID, UNREFUSE) on one path home -> rh with fixed limits.
 contract BridgeAttackHandler is Test {
     uint32 constant HOME = 30101;
     uint32 constant RH = 30416;
@@ -321,19 +322,13 @@ contract BridgeAttackHandler is Test {
     uint256 public ok_deliver;
     uint256 public ok_void;
     uint256 public ok_govern;
-    // holds (BridgeHold.t.sol's properties H1-H4)
-    uint256 public constant T = 72 hours;
-    uint256 public heldExecuted; // H1/H3: ran inside its hold, or with a hash the hold never bound
-    uint256 public holdRenewed; // H4: a second hold accepted on one nonce, or a hold stored longer than HOLD_TIME
-    uint256 public honestLost; // H2: an honest message whose hold ended could not run with every other gate open
-    uint256 public ok_hold;
-    uint256 public ok_release;
-    uint256 public ok_expiredRun;
-    mapping(uint64 => uint256) public ghostHoldAt; // nonce -> when its hold was placed (0 = never)
-    mapping(uint64 => bytes32) public ghostHoldHash; // the hash it binds (after a RELEASE, the released one)
-    mapping(uint64 => bool) public ghostReleased;
-    mapping(uint64 => bool) public ghostDropped; // a review before wave 5b: RELEASE with hash 0
-    uint64[] internal heldNonces;
+    // refusals at a nonce (the structure pass); the exact model of both refusals is BridgeRefuseInvariants.t.sol
+    uint256 public refusedExecuted; // a refused (nonce, hash) ran
+    uint256 public ok_refuse;
+    uint256 public ok_unrefuse;
+    mapping(uint64 => mapping(bytes32 => bool)) public ghostRefused;
+    uint64[] internal refusedNonces;
+    bytes32[] internal refusedHashes;
 
     // inbound delay
     uint256 public instantMinted; // D5: minted at receipt (honest + forged)
@@ -359,7 +354,8 @@ contract BridgeAttackHandler is Test {
     uint256 public ok_trip;
     uint256 public ok_tightenB;
     uint256 public ok_reset;
-    uint256 public staleReset; // B3: a RESET_BREAKER naming an earlier trip applied
+    uint256 public ok_batch;
+    uint256 public staleReset; // B3: a RESET_BREAKER queued before the Safe's [cancelAll, tripBreaker] landed after it
     uint256[] internal ghostQueueAt; // queue times since the last reset (with amounts)
     // a review before wave 5b: a reopening defined from the harness, not the code's list: a packet whose execution REVERTED (for any
     // reason but the inbound limiter's own refill) and that the harness later finds executable has been UNBLOCKED; when it
@@ -431,9 +427,9 @@ contract BridgeAttackHandler is Test {
         if (n != 0) this.voidPayload(n - 1);
     }
 
-    function holdLatest() external {
+    function refuseLatest() external {
         uint256 n = homeEp.packetCount();
-        if (n != 0) this.hold(n - 1);
+        if (n != 0) this.refuse(n - 1);
     }
 
     /// Since a review before wave 5b: the unblocking acts as their own actions (so the fuzzer reaches them as often as the blocking ones).
@@ -441,7 +437,7 @@ contract BridgeAttackHandler is Test {
         this.govern(6);
     }
 
-    function release() external {
+    function unrefuse() external {
         this.govern(7);
     }
 
@@ -462,8 +458,8 @@ contract BridgeAttackHandler is Test {
         this.govern(14);
     }
 
-    function letHoldsExpire() external {
-        vm.warp(vm.getBlockTimestamp() + T);
+    function passADay() external {
+        vm.warp(vm.getBlockTimestamp() + 1 days);
         _probe();
     }
 
@@ -500,12 +496,7 @@ contract BridgeAttackHandler is Test {
         ok_deliver++;
         _afterExecute(idx, nonce, amount, q0, b0);
         _checkUnblocked(idx, rhTok.totalSupply() - b0);
-        if (ghostDropped[nonce]) {
-            heldExecuted++; // goal audit hold-drop F1: a DROP closes a held nonce to EVERY payload until a RELEASE names one
-        } else if (ghostHoldAt[nonce] != 0) {
-            bool early = !ghostReleased[nonce] && vm.getBlockTimestamp() < ghostHoldAt[nonce] + T;
-            if (early || h != ghostHoldHash[nonce]) heldExecuted++;
-        }
+        if (ghostRefused[nonce][h]) refusedExecuted++;
         inboundExecuted++;
         if (ghostVoided[h]) voidedExecuted++;
         if (amount == 0) zeroExecuted++;
@@ -536,7 +527,7 @@ contract BridgeAttackHandler is Test {
         if (claimKeys.length == 0) return;
         bytes32 k = claimKeys[i % claimKeys.length];
         uint8 st = ghostClaimState[k];
-        (,, bool tripped,,,,) = rh.breakers(HOME);
+        (, bool tripped,,,) = rh.breakers(HOME);
         bool due = st == 1 && vm.getBlockTimestamp() >= ghostClaimAt[k] && !rh.paused(HOME) && !tripped && minterSet;
         vm.prank(address(uint160(bound(who, 1, type(uint160).max))));
         try rh.claim(HOME, k) {
@@ -622,56 +613,22 @@ contract BridgeAttackHandler is Test {
         _probe();
     }
 
-    /// The Safe's instant hold on packet idx's nonce (whatever the endpoint stores there).
-    function hold(uint256 idx) external {
-        uint256 n = homeEp.packetCount();
-        if (n == 0) return;
-        (,, bytes32 sender, uint64 nonce,,,,) = homeEp.packets(idx % n);
-        bytes32 stored = rhEp.inboundPayloadHash(address(rh), HOME, sender, nonce);
-        (, uint64 before) = rh.holds(HOME, sender, nonce);
-        vm.prank(safe);
-        rh.hold(HOME, nonce); // a review of the wave-5 fixes: never reverts; a no-op when held before or nothing executable is stored
-        (bytes32 boundHash, uint64 after_) = rh.holds(HOME, sender, nonce);
-        if (after_ == before) return; // nothing placed
-        if (ghostHoldAt[nonce] != 0 || before != 0) holdRenewed++;
-        ok_hold++;
-        ghostHoldAt[nonce] = vm.getBlockTimestamp();
-        ghostHoldHash[nonce] = stored;
-        if (boundHash != stored) holdRenewed++;
-        heldNonces.push(nonce);
-        _probe();
-    }
-
-    /// H2 as a liveness check: an honest packet whose hold has ended runs for anyone when nothing else stops it (path open,
-    /// configured, room in the limit, its hash still stored and not voided, every lower nonce above lazy stored).
-    function runExpired(uint256 idx) external {
+    /// The Safe's instant refusal of packet idx's payload at its nonce.
+    function refuse(uint256 idx) external {
         uint256 n = homeEp.packetCount();
         if (n == 0) return;
         idx %= n;
-        if (forged[idx] || homeEp.isDelivered(idx)) return;
         (,, bytes32 sender, uint64 nonce,,,,) = homeEp.packets(idx);
         bytes32 h = homeEp.payloadHashOf(idx);
-        if (ghostHoldAt[nonce] == 0 || ghostReleased[nonce] || ghostDropped[nonce] || ghostHoldHash[nonce] != h) return;
-        if (vm.getBlockTimestamp() < ghostHoldAt[nonce] + T) return;
-        if (rh.paused(HOME) || rh.voided(h) || rhEp.inboundPayloadHash(address(rh), HOME, sender, nonce) != h) return;
-        if (!rh.configured(rh.receiveLibrary(HOME), HOME)) return;
-        if (rh.availableIn(HOME) < homeEp.amountOf(idx)) return;
-        uint64 lazy = rhEp.lazyInboundNonce(address(rh), HOME, sender);
-        for (uint64 j = lazy + 1; j < nonce; ++j) {
-            if (rhEp.inboundPayloadHash(address(rh), HOME, sender, j) == bytes32(0)) return;
+        vm.prank(safe);
+        rh.refuse(HOME, sender, nonce, h);
+        ok_refuse++;
+        if (!ghostRefused[nonce][h]) {
+            ghostRefused[nonce][h] = true;
+            refusedNonces.push(nonce);
+            refusedHashes.push(h);
         }
-        uint256 q0 = rh.queued();
-        uint256 b0 = rhTok.totalSupply();
-        vm.prank(address(uint160(uint256(keccak256(abi.encode(idx, nonce))))));
-        if (homeEp.deliver(idx)) {
-            _afterExecute(idx, nonce, homeEp.amountOf(idx), q0, b0);
-            _checkUnblocked(idx, rhTok.totalSupply() - b0);
-            ok_expiredRun++;
-            ok_deliver++;
-            inboundExecuted++;
-        } else {
-            honestLost++;
-        }
+        _probe();
     }
 
     /// @dev An execution of packet idx reverted. A block unless the only reason is the inbound limiter at an open, nonzero
@@ -690,7 +647,7 @@ contract BridgeAttackHandler is Test {
             // to this probe, and the limiter's refill is the instant cap's normal rate, not a reopening. Date the unblock
             // NOW, not when the limiter later lets it through: the bridge restarts the instant allowance at the unblocking
             // act, so C x t / 1 day is counted from it (the counterexample [pause + SET_PATH in 0, UNPAUSE, SET_PATH in L on
-            // 1 h, RELEASE, deliver] dated it to the RELEASE's probe 48 h later; test/unit/BridgeUnblockMeter.t.sol)
+            // 1 h, UNREFUSE, deliver] dated it to the UNREFUSE's probe 48 h later; test/unit/BridgeUnblockMeter.t.sol)
             if (blockedAt[idx] != 0 && unblockedAt[idx] == 0) {
                 unblockedAt[idx] = vm.getBlockTimestamp();
                 unblocks++;
@@ -701,15 +658,14 @@ contract BridgeAttackHandler is Test {
     }
 
     /// @dev lzReceive would revert ONLY in the inbound limiter, at an open nonzero limit: every check it makes before
-    /// `_consume` passes, read from the bridge (peer, pause, configured library, void, hold in the contract's own rule).
+    /// `_consume` passes, read from the bridge (peer, pause, configured library, void, refusal).
     function _limiterOnly(uint64 nonce, bytes32 sender, bytes32 h, uint256 amount) internal view returns (bool) {
         (uint128 lim,,,) = rh.inbound(HOME);
         if (lim == 0 || rh.availableIn(HOME) >= amount) return false;
         if (rh.peers(HOME) != sender || rh.paused(HOME) || rh.voided(h)) return false;
         if (!rh.configured(rh.receiveLibrary(HOME), HOME)) return false;
-        (bytes32 hh, uint64 until) = rh.holds(HOME, sender, nonce);
-        if (until != 0 && (until == 2 ? hh == h : vm.getBlockTimestamp() < until || hh != h)) return false;
-        return true;
+        (bool refused,) = rh.refusals(HOME, sender, nonce, h);
+        return !refused;
     }
 
     /// @dev Packet idx just executed and minted `minted` at once (0 if it queued): if it had been blocked, that must fit the
@@ -742,14 +698,6 @@ contract BridgeAttackHandler is Test {
         }
     }
 
-    function heldCount() external view returns (uint256) {
-        return heldNonces.length;
-    }
-
-    function heldNonceAt(uint256 i) external view returns (uint64) {
-        return heldNonces[i];
-    }
-
     /// The (compromised or honest) DVNs verify packet idx again.
     function reverify(uint256 idx) external {
         uint256 n = homeEp.packetCount();
@@ -763,15 +711,16 @@ contract BridgeAttackHandler is Test {
     }
 
     /// 0 bare SET_PATH (same limits), 1 bare receive pin, 2 pin + config, 3 config change, 4 UNPAUSE, 5 [config, UNPAUSE],
-    /// 6 UNVOID of an honest payload voided by mistake, 7 RELEASE (early) of the last hold, with the hash it binds,
-    /// 8 UNCANCEL of the last cancelled claim, 9 RESET_BREAKER of the current trip, 10 RESET_BREAKER of an earlier trip
+    /// 6 UNVOID of an honest payload voided by mistake, 7 UNREFUSE of the last refusal,
+    /// 8 UNCANCEL of the last cancelled claim, 9 RESET_BREAKER (with UNPAUSE; pauses first if tripped), 10 [cancelAll, tripBreaker] over a queued reset,
     /// 11 SET_DELAY restoring the launch cap (D and B as they stand), 12 SET_PATH closing the inbound side (limit 0, on a
     /// paused path), 13 SET_PATH reopening it (a review of the wave-5 fixes), 14 SET_PATH shortening the inbound window to 1 h, 15 back to
     /// 1 day (a review before wave 5b); 6 UNVOIDs the last voided payload, forged or honest (a review before wave 5b)
     function govern(uint256 what) external {
-        what %= 17;
+        what %= 16;
         bytes32 unc;
         uint64 relNonce;
+        bytes32 relHash;
         bytes memory p;
         address newLib;
         if (what == 0) {
@@ -791,20 +740,19 @@ contract BridgeAttackHandler is Test {
             if (voidedAll.length == 0) return;
             p = abi.encode(uint8(11), voidedAll[voidedAll.length - 1]);
         } else if (what == 9 || what == 10) {
-            (, uint32 trips,,,,,) = rh.breakers(HOME);
-            if (what == 10 && trips < 2) return;
             // audit wave 5: a reset only on a paused path: the Safe pauses, then resets and reopens in one BATCH; a review of
-            // the wave-5 fixes: pause only for a reset that is proposable (the current trip), so a refused one leaves the path as it was
-            (,, bool tripped,,,,) = rh.breakers(HOME);
-            if (what == 9 && tripped) {
+            // P2-3: pause only when there is something to reset, so a refused one leaves the path as it was
+            (, bool tripped,,,) = rh.breakers(HOME);
+            if (tripped) {
                 vm.prank(safe);
                 rh.pause(HOME);
             }
-            p = _two(abi.encode(uint8(14), HOME, uint256(what == 9 ? trips : trips - 1)), abi.encode(uint8(5), HOME));
+            if (what == 10 && !tripped) return;
+            p = _two(abi.encode(uint8(14), HOME), abi.encode(uint8(5), HOME));
         } else if (what == 11) {
-            (,,,, uint32 d,, uint32 v) = rh.breakers(HOME);
-            (,,, uint64 bSD,,,) = rh.breakers(HOME);
-            p = abi.encode(uint8(15), HOME, LzPaths.INSTANT_CAP, uint256(d), uint256(bSD) * 1e12, uint40(0), uint256(v));
+            (,,, uint32 d,) = rh.breakers(HOME);
+            (,, uint64 bSD,,) = rh.breakers(HOME);
+            p = abi.encode(uint8(15), HOME, LzPaths.INSTANT_CAP, uint256(d), uint256(bSD) * 1e12, uint40(0));
         } else if (what == 12) {
             vm.prank(safe);
             rh.pause(HOME);
@@ -819,20 +767,34 @@ contract BridgeAttackHandler is Test {
             if (ghostClaimState[unc] != 3) return;
             p = abi.encode(uint8(13), HOME, unc);
         } else {
-            if (heldNonces.length == 0) return;
-            relNonce = heldNonces[heldNonces.length - 1];
-            // 7 RELEASE of the held hash; 16 (a review before wave 5b) a DROP (hash 0): the held payload never runs at that nonce
-            p = abi.encode(uint8(12), HOME, _b32(address(t.homeAddr())), relNonce, what == 16 ? bytes32(0) : ghostHoldHash[relNonce]);
+            if (refusedNonces.length == 0) return;
+            relNonce = refusedNonces[refusedNonces.length - 1];
+            relHash = refusedHashes[refusedHashes.length - 1];
+            p = abi.encode(uint8(12), HOME, _b32(address(t.homeAddr())), relNonce, relHash);
         }
         vm.prank(safe);
-        try rh.propose(p) {}
+        try Gov.tlOf(address(rh)).queue(address(rh), p) {}
         catch {
             _probe();
             return;
         }
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        (,, bool wasTripped,,,,) = rh.breakers(HOME);
-        try rh.applyPending() {
+        if (what == 10) {
+            // the Safe's incident batch over a matured reset: it must never land afterwards
+            uint256 id = Gov.idOf(address(rh));
+            Gov.clear(address(rh));
+            vm.prank(safe);
+            rh.tripBreaker(HOME);
+            vm.prank(safe);
+            try Gov.tlOf(address(rh)).execute(id) {
+                staleReset++;
+            } catch {}
+            ok_batch++;
+            _probe();
+            return;
+        }
+        (, bool wasTripped,,,) = rh.breakers(HOME);
+        Gov.asGov(address(rh)); try Gov.tlOf(address(rh)).execute(Gov.idOf(address(rh))) {
             ok_govern++;
             if (what == 2) ghostConfigured[newLib] = true;
             if (what == 6) {
@@ -842,33 +804,29 @@ contract BridgeAttackHandler is Test {
                 if (voidedHonest.length != 0 && voidedHonest[voidedHonest.length - 1] == uh) voidedHonest.pop();
             }
             if (what == 7) {
-                ghostReleased[relNonce] = true;
-                ghostDropped[relNonce] = false; // a later RELEASE names what runs there (a timelocked Safe decision)
-                ok_release++;
+                ghostRefused[relNonce][relHash] = false;
+                refusedNonces.pop();
+                refusedHashes.pop();
+                ok_unrefuse++;
             }
-            if (what == 16) ghostDropped[relNonce] = true;
             if (what == 8) {
                 ghostClaimState[unc] = 1;
                 ghostQueued += ghostClaimAmount[unc];
                 cancelledKeys.pop();
                 ok_uncancel++;
             }
-            if (what == 9 || what == 10) {
-                (,, bool trippedNow,,,,) = rh.breakers(HOME);
+            if (what == 9) {
+                (, bool trippedNow,,,) = rh.breakers(HOME);
                 ok_reset++;
-                // goal audit BIA-F2: a stale reset is accepted at proposal; it may apply only as a no-op (nothing tripped)
-                if (what == 10 && wasTripped && !trippedNow) staleReset++;
                 if (wasTripped && !trippedNow) {
                     delete ghostQueueAt;
                     delete ghostQueueAmt;
                 }
             }
-        } catch (bytes memory err) {
-            // goal audit BIA-F2: a stale reset (the path tripped again since) is accepted at proposal and refused at
-            // application by design; anything else accepted must apply
-            if (!(what == 10 && wasTripped && bytes4(err) == ImdBridge.BadPayload.selector)) acceptedNotApplied++;
+        } catch {
+            acceptedNotApplied++;
             vm.prank(safe);
-            rh.cancel();
+            Gov.cancel(address(rh));
         }
         _probe();
     }
@@ -894,7 +852,7 @@ contract BridgeAttackInvariantsTest is W4Bridge {
         // so the launch route (path open before SET_BRIDGE) is under the invariants
         GatedTok g = new GatedTok();
         rhTok = W4Tok(address(g));
-        rh = new ImdBridge(ILayerZeroEndpointV2(address(rhEp)), IMintableBurnable(address(g)), safe, makeAddr("rhTreasury"));
+        rh = new ImdBridge(ILayerZeroEndpointV2(address(rhEp)), IMintableBurnable(address(g)), Gov.tl(safe), makeAddr("rhTreasury"));
         _openBoth(LIM);
         handler = new BridgeAttackHandler(this, homeEp, rhEp, rh, rhTok, rhRecvLib, LIM);
         targetContract(address(handler));
@@ -948,25 +906,9 @@ contract BridgeAttackInvariantsTest is W4Bridge {
         assertLe(handler.forgedMinted(), LIM + LIM * t / 1 days, "forged mint over the limiter's bound");
     }
 
-    /// H1/H3: no message runs inside its hold, or with a payload the hold (or its RELEASE) did not bind.
-    function invariant_heldNeverExecutesEarly() public view {
-        assertEq(handler.heldExecuted(), 0, "a held message executed early or with another payload");
-    }
-
-    /// H4: one hold per nonce, and none longer than HOLD_TIME (a RELEASE only shortens it).
-    function invariant_holdNeverRenewed() public view {
-        assertEq(handler.holdRenewed(), 0, "a second hold accepted on a nonce");
-        uint256 n = handler.heldCount();
-        for (uint256 i; i < n; ++i) {
-            uint64 nonce = handler.heldNonceAt(i);
-            (, uint64 until) = rh.holds(HOME, _b32(address(home)), nonce);
-            assertLe(until, handler.ghostHoldAt(nonce) + 72 hours, "a hold runs past HOLD_TIME");
-        }
-    }
-
-    /// H2: an honest message whose hold ended always runs, for anyone, when nothing else stops it.
-    function invariant_heldHonestNeverLost() public view {
-        assertEq(handler.honestLost(), 0, "an honest held message could not run after HOLD_TIME");
+    /// A payload refused at its nonce never executes there (until its own timelocked UNREFUSE).
+    function invariant_refusedNeverExecutes() public view {
+        assertEq(handler.refusedExecuted(), 0, "a refused payload executed");
     }
 
     /// D2: no queued transfer mints before receipt + DELAY.
@@ -990,8 +932,8 @@ contract BridgeAttackInvariantsTest is W4Bridge {
     /// was queued (since the last reset) within its window: the current UTC day and the BREAKER_DAYS - 1 before it.
     function invariant_breakerHolds() public view {
         assertEq(handler.trippedClaimed(), 0, "a claim minted on a tripped path");
-        assertEq(handler.staleReset(), 0, "B3: a reset released a trip it does not name");
-        (,, bool tripped, uint64 breakerSD,,,) = rh.breakers(HOME);
+        assertEq(handler.staleReset(), 0, "B3: a reset queued before the incident batch landed after it");
+        (, bool tripped, uint64 breakerSD,,) = rh.breakers(HOME);
         // audit wave 5: against the path's CURRENT breaker, which the Safe may have lowered since the queue grew
         if (handler.ghostWindowQueued() > uint256(breakerSD) * 1e12) assertTrue(tripped, "over the breaker queued, not tripped");
     }
@@ -1007,7 +949,7 @@ contract BridgeAttackInvariantsTest is W4Bridge {
 
     /// The reopening class (a review before wave 5b), defined from the harness and not from the code's list: a packet whose execution
     /// reverted (any reason but the limiter's own refill) and that the harness later finds executable was unblocked then;
-    /// if it mints at once, its amount fits C x (time since) / 1 day (a payload the Safe held or voided: nothing at once).
+    /// if it mints at once, its amount fits C x (time since) / 1 day (a payload the Safe refused: nothing at once).
     function invariant_unblockedPacketWithinTheRate() public view {
         assertEq(handler.unblockedMintedAtOnce(), 0, "an unblocked packet minted at once above C x t / 1 day");
     }
@@ -1048,9 +990,7 @@ contract BridgeAttackInvariantsTest is W4Bridge {
         assertGt(handler.ok_void(), 0);
         assertGt(handler.ok_govern(), 0);
         invariant_voidedNeverExecutes();
-        invariant_heldNeverExecutesEarly();
-        invariant_holdNeverRenewed();
-        invariant_heldHonestNeverLost();
+        invariant_refusedNeverExecutes();
         invariant_acceptedApplies();
     }
 
@@ -1088,8 +1028,8 @@ contract BridgeAttackInvariantsTest is W4Bridge {
     }
 
     /// Non-hollow for the queue breaker: queueing past QUEUE_BREAKER trips the path; a due claim is then
-    /// refused (not lost: not due while tripped); RESET_BREAKER of the current trip releases it and the claim runs; the Safe
-    /// trips it again by hand; a reset naming the earlier trip is refused.
+    /// refused (not lost: not due while tripped); RESET_BREAKER releases it and the claim runs; the Safe trips it again by
+    /// hand; a reset queued before the Safe's next incident batch never lands.
     function test_breakerHandlerActionsSucceed() public {
         _launched();
         // three forged 40,000s a day apart (the harness limit is 50,000 a day): 120,000 > QUEUE_BREAKER 100,000
@@ -1100,24 +1040,24 @@ contract BridgeAttackInvariantsTest is W4Bridge {
         handler.passTime(1 days); // the limit refills; the same 4-day breaker window
         handler.forge(2, 40_000e18, 0); // packet 1: queued (claim 1), 80,000: not yet
         handler.deliver(1);
-        (,, bool early,,,,) = rh.breakers(HOME);
+        (, bool early,,,) = rh.breakers(HOME);
         assertFalse(early, "80,000 is under the breaker");
         handler.passTime(1 days);
         handler.forge(2, 40_000e18, 0); // packet 2: queued (claim 2), 120,000 > QUEUE_BREAKER: tripped
         handler.deliver(2);
-        (, uint32 trips, bool tripped,,,,) = rh.breakers(HOME);
+        (, bool tripped,,,) = rh.breakers(HOME);
         assertTrue(tripped);
-        assertEq(trips, 1);
         handler.passTime(LzPaths.CLAIM_DELAY);
         handler.claim(0, 7); // refused: tripped
         assertEq(handler.ok_claim(), 0);
-        handler.govern(9); // RESET_BREAKER(trip 1), 48h
+        handler.govern(9); // RESET_BREAKER, 48h
         assertEq(handler.ok_reset(), 1);
         handler.claim(0, 7);
         assertEq(handler.ok_claim(), 1);
         handler.tripBreaker(); // trip 2, by the Safe
-        handler.govern(10); // a reset naming trip 1: refused at proposal
+        handler.govern(10); // a reset queued, then [cancelAll, tripBreaker]: dead
         assertEq(handler.ok_reset(), 1);
+        assertEq(handler.ok_batch(), 1);
         handler.claim(1, 7); // refused: tripped
         assertEq(handler.ok_claim(), 1);
         invariant_breakerHolds();
@@ -1126,31 +1066,28 @@ contract BridgeAttackInvariantsTest is W4Bridge {
         invariant_acceptedApplies();
     }
 
-    /// Non-hollow for holds: an honest message held, refused, then run by a stranger after HOLD_TIME; a forged one held,
-    /// not renewable, then released early by the timelock (a Safe decision).
-    function test_holdHandlerActionsSucceed() public {
+    /// Non-hollow for refusals: an honest message refused, later ones run, it runs once the timelock lets it through; a
+    /// forged one stays refused.
+    function test_refuseHandlerActionsSucceed() public {
         handler.send(100e18); // packet 0, nonce 1
-        handler.hold(0);
-        handler.deliver(0); // refused: held
         handler.forge(2, 700e18, 0); // packet 1, nonce 2
-        handler.hold(1);
-        handler.hold(1); // a no-op: no renewal (a review of the wave-5 fixes)
-        handler.govern(7); // RELEASE of the last hold (nonce 2), 48h
+        handler.refuse(1);
+        handler.refuse(0);
+        handler.deliver(0); // refused
         handler.deliver(1);
-        handler.passTime(36 hours);
-        handler.runExpired(0);
-        assertEq(handler.ok_hold(), 2);
-        assertEq(handler.ok_release(), 1);
-        assertEq(handler.ok_expiredRun(), 1);
-        assertEq(handler.ok_deliver(), 2);
-        invariant_heldNeverExecutesEarly();
-        invariant_holdNeverRenewed();
-        invariant_heldHonestNeverLost();
+        assertEq(handler.ok_deliver(), 0);
+        handler.govern(7); // UNREFUSE the last one refused (packet 0), 48h
+        handler.deliver(0);
+        handler.deliver(1);
+        assertEq(handler.ok_refuse(), 2);
+        assertEq(handler.ok_unrefuse(), 1);
+        assertEq(handler.ok_deliver(), 1);
+        invariant_refusedNeverExecutes();
         invariant_acceptedApplies();
     }
 
-    /// Non-hollow for the unblock class (a review before wave 5b): packets blocked by a pause, a void, a hold and the inbound limit
-    /// at 0, then unblocked by UNPAUSE, UNVOID, RELEASE, a hold's expiry, an inbound reopen and a window change; the harness
+    /// Non-hollow for the unblock class (a review before wave 5b): packets blocked by a pause, a void, a refusal and the inbound limit
+    /// at 0, then unblocked by UNPAUSE, UNVOID, UNREFUSE, an inbound reopen and a window change; the harness
     /// finds each executable and the invariant holds.
     function test_unblockRoutesHandlerActionsSucceed() public {
         handler.forge(2, 2_000e18, 0); // packet 0
@@ -1159,14 +1096,14 @@ contract BridgeAttackInvariantsTest is W4Bridge {
         handler.forge(2, 2_000e18, 0); // packet 3
         handler.passTime(36 hours);
         handler.voidPayload(1); // packet 1 voided
-        handler.hold(2); // packet 2 held
+        handler.refuse(2); // packet 2 refused at its nonce
         handler.pause(); // all blocked
         handler.deliver(0);
         handler.govern(4); // UNPAUSE: packet 0 (and 3) unblocked
         handler.deliver(0);
         handler.govern(6); // UNVOID packet 1
         handler.deliver(1);
-        handler.govern(7); // RELEASE packet 2 (inside its hold)
+        handler.govern(7); // UNREFUSE packet 2
         handler.deliver(2);
         handler.govern(12); // pause + inbound closed: packet 3 blocked
         handler.govern(4); // UNPAUSE (still inbound 0)

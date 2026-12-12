@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
+import {ParametersCommon} from "../../src/common/ParametersCommon.sol";
 import {ForkGuard} from "../utils/ForkGuard.sol";
 
 import {Test, Vm} from "forge-std/Test.sol";
@@ -23,6 +25,7 @@ import {MessagingFee, Origin} from "layerzero-v2/protocol/interfaces/ILayerZeroE
 import {SendParam} from "layerzero-v2/oft/interfaces/IOFT.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @dev Stands in for the 4663 governance Safe, which does not exist yet: a contract (the script refuses an EOA) whose
 /// address the tests prank as.
@@ -58,6 +61,7 @@ abstract contract RobinhoodFork is Test {
         c.governor = safe;
         Deploy script = new DeployChain();
         d = script.deployAs(c, deployer);
+        Gov.register(address(d.timelock));
     }
 
     function _mockFeed(address f, uint256 v) internal {
@@ -114,18 +118,18 @@ abstract contract RobinhoodFork is Test {
     /// @dev The Safe's launch acts: SET_BRIDGE on Parameters (48h), then the path to `eid` on the bridge (48h).
     function _openBridge(uint32 eid, bytes32 peer, uint256 outLimit, uint256 inLimit) internal {
         vm.prank(safe);
-        d.params.propose(abi.encode(uint8(4), address(d.bridge)));
+        Gov.tlOf(address(d.params)).queue(address(d.params), abi.encode(uint8(4), address(d.bridge)));
         _keepAlive(48 hours);
-        d.params.applyPending();
+        Gov.exec(address(d.params));
         // one BATCH: the path, both library pins, and this OApp's own executor + DVN config on them (the
         // endpoint's default for a new OApp is a dead DVN)
         bytes memory batch = LzPaths.batchWith(LzChains.ROBINHOOD, LzChains.ETHEREUM,
             abi.encode(uint8(1), eid, peer, outLimit, uint256(1 days), inLimit, uint256(1 days), LzPaths.enforcedOptions(LzChains.ROBINHOOD))
         );
         vm.prank(safe);
-        d.bridge.propose(batch);
+        Gov.tlOf(address(d.bridge)).queue(address(d.bridge), batch);
         _keepAlive(48 hours);
-        d.bridge.applyPending();
+        Gov.exec(address(d.bridge));
     }
 
     /// @dev Warp with the keeper poking the Pulse every 10 minutes, and Chainlink kept fresh.
@@ -235,7 +239,7 @@ contract RobinhoodForkTest is RobinhoodFork {
             assertFalse(ok, "no owner()");
         }
         vm.prank(deployer);
-        vm.expectRevert(ParametersBase.Sealed.selector);
+        vm.expectRevert(ParametersCommon.Sealed.selector);
         d.params.setGenesisChainLine(1);
         // the real feeds
         (uint256 eth,) = d.feeds[RobinhoodConfig.F_ETH].latestValue();
@@ -289,7 +293,7 @@ contract RobinhoodForkTest is RobinhoodFork {
         }
         assertGe(RobinhoodConfig.CHAIN_LINE, 40_000e18, "the launch types' lines sum under the chain line");
         assertGt(RobinhoodConfig.CHAIN_LINE, used, "room left under the chain line");
-        vm.expectRevert(LedgerBase.CeilingExceeded.selector);
+        vm.expectRevert(LedgerCommon.CeilingExceeded.selector);
         _adjust(SUSDG, 50_000e6, int256(_net(20_000e18) + 1e18), true); // past SUSDG's own line: its ceiling binds first
         _adjust(SUSDG, 50_000e6, int256(_net(19_000e18)), true);
         _supplyHolds();
@@ -396,21 +400,22 @@ contract RobinhoodMainnetLzTest is RobinhoodFork {
         vm.pauseGasMetering();
         Deploy script = new Deploy();
         m = script.deployAs(_beta(), deployer);
+        Gov.register(address(m.timelock));
         m.bridge = new ImdBridge(
-            ILayerZeroEndpointV2Min(MAINNET_ENDPOINT), IMintableBurnableMin(address(m.usd)), MAINNET_SAFE, address(m.treasury)
+            ILayerZeroEndpointV2Min(MAINNET_ENDPOINT), IMintableBurnableMin(address(m.usd)), Gov.tl(MAINNET_SAFE), address(m.treasury)
         );
         vm.resumeGasMetering();
         // mainnet's Safe: SET_BRIDGE, then the path to 4663 (mirror limits)
         vm.prank(MAINNET_SAFE);
-        m.params.propose(abi.encode(uint8(4), address(m.bridge)));
+        Gov.tlOf(address(m.params)).queue(address(m.params), abi.encode(uint8(4), address(m.bridge)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        m.params.applyPending();
+        Gov.exec(address(m.params));
         bytes memory batch =
             LzPaths.launchBatch(LzChains.ETHEREUM, LzChains.ROBINHOOD, _b32(address(d.bridge)));
         vm.prank(MAINNET_SAFE);
-        m.bridge.propose(batch);
+        Gov.tlOf(address(m.bridge)).queue(address(m.bridge), batch);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        m.bridge.applyPending();
+        Gov.exec(address(m.bridge));
         // a review before wave 5b: a path's instant allowance starts EMPTY once it can first mint (SET_BRIDGE applied, path set) and
         // refills over a day; the round trip below runs on paths open a day (the launch day itself: AuditW5BridgeLaunchOrder)
         vm.warp(vm.getBlockTimestamp() + 1 days);

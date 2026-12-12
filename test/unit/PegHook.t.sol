@@ -17,6 +17,7 @@ import {IStableModule} from "../../src/peg/IStableModule.sol";
 import {IMinterHub} from "../../src/hub/IMinterHub.sol";
 import {ImdUSD} from "../../src/ImdUSD.sol";
 import {StableViews} from "../utils/StableKit.sol";
+import {Gov} from "../utils/Gov.sol";
 
 using StableViews for StableModule;
 
@@ -53,7 +54,7 @@ abstract contract PegHookTest is PegSystem {
         (c.cap, c.dailyCap, c.target) = (1_000_000e18, 1_000_000e18, 25_000e18);
         (c.feeMin, c.feeMax, c.mintFeeMax) = (0.001e18, 0.005e18, 0.001e18);
         legs[0] = c;
-        mod = new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), governor, legs);
+        mod = new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), Gov.tl(governor), legs);
         return address(mod);
     }
 

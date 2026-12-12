@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../../src/common/LedgerCommon.sol";
 import {HouseRig} from "../utils/HouseRig.sol";
 import {IMinterHub} from "../../../src/hub/IMinterHub.sol";
 import {LedgerBase} from "../../../src/house/LedgerBase.sol";
@@ -28,7 +29,7 @@ contract AuditD1HouseBrakeTest is HouseRig {
         // No new house debt on a booked, unreported loss.
         simdFeed.set(5e18);
         _fund(alice, 0);
-        vm.expectRevert(abi.encodeWithSelector(LedgerBase.Braked.selector, ledger.totalBadDebt(), 0));
+        vm.expectRevert(abi.encodeWithSelector(LedgerCommon.Braked.selector, ledger.totalBadDebt(), 0));
         _open(alice, SIMD, 2_000e18, 1_000e18, 0.05e18);
         // The report lands later (the keeper's pass): the brake now reads the hub's loss, as before.
         vm.clearMockedCalls();

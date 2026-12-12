@@ -10,6 +10,7 @@ import {LzChains} from "../../script/LzPaths.sol";
 import {ImdBridge, IMintableBurnable} from "../../src/bridge/ImdBridge.sol";
 import {ILayerZeroEndpointV2, Origin} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
 import {SetConfigParam} from "layerzero-v2/protocol/interfaces/IMessageLibManager.sol";
+import {Gov} from "../utils/Gov.sol";
 
 struct Uln {
     uint64 confirmations;
@@ -46,6 +47,10 @@ interface IEndpointFull {
         payable;
     function inboundNonce(address receiver, uint32 srcEid, bytes32 sender) external view returns (uint64);
     function nilify(address oapp, uint32 srcEid, bytes32 sender, uint64 nonce, bytes32 payloadHash) external;
+    function burn(address oapp, uint32 srcEid, bytes32 sender, uint64 nonce, bytes32 payloadHash) external;
+    function skip(address oapp, uint32 srcEid, bytes32 sender, uint64 nonce) external;
+    function clear(address oapp, Origin calldata origin, bytes32 guid, bytes calldata message) external;
+    function delegates(address oapp) external view returns (address);
 }
 
 interface IReceiveUlnLookup {
@@ -116,7 +121,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
         vm.createSelectFork(vm.envString("MAINNET_RPC_URL"), FORK_BLOCK);
         tok = new ForkTok();
         bridge = new ImdBridge(
-            ILayerZeroEndpointV2(address(EP)), IMintableBurnable(address(tok)), safe, makeAddr("treasury")
+            ILayerZeroEndpointV2(address(EP)), IMintableBurnable(address(tok)), Gov.tl(safe), makeAddr("treasury")
         );
     }
 
@@ -156,13 +161,13 @@ contract AuditW4BridgeEndpointForkTest is Test {
     /// @dev Propose; true if accepted. An accepted proposal must also apply (asserted): "accepted => applies".
     function _tryGovern(bytes memory payload) internal returns (bool accepted) {
         vm.prank(safe);
-        try bridge.propose(payload) {
+        try Gov.tlOf(address(bridge)).queue(address(bridge), payload) {
             accepted = true;
         } catch {
             return false;
         }
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        try bridge.applyPending() {}
+        Gov.asGov(address(bridge)); try Gov.tlOf(address(bridge)).execute(Gov.idOf(address(bridge))) {}
         catch (bytes memory err) {
             console2.logBytes(err);
             assertTrue(false, "an accepted proposal reverted at application");
@@ -225,7 +230,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
         } catch {}
     }
 
-    /// @dev Since a review before wave 5b: a payload the Safe held or voided runs as a claim; anyone claims it after the path's delay.
+    /// @dev A review before wave 5b: a payload the Safe refused and then let through runs as a claim; anyone claims it after the path's delay.
     function _claimLater(uint64 n) internal {
         vm.warp(vm.getBlockTimestamp() + LzPaths.CLAIM_DELAY);
         bytes32 k = keccak256(abi.encodePacked(n, RH, peer, uint32(30101), bytes32(uint256(uint160(address(bridge))))));
@@ -385,7 +390,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
         assertEq(tok.balanceOf(alice), 100e18);
     }
 
-    // ---------------------------------------------------------------- endpoint facts the hold relies on
+    // ---------------------------------------------------------------- endpoint facts the refusals rely on
 
     /// FACT 1: a reverting lzReceive leaves the packet verified at EndpointV2 (hash stored, lazy nonce unmoved), and anyone
     /// can retry it later with no DVN action.
@@ -414,20 +419,20 @@ contract AuditW4BridgeEndpointForkTest is Test {
         _verify(p1, _dvns(0xC000), 20);
         _verify(p2, _dvns(0xC000), 20);
         vm.prank(safe);
-        bridge.hold(RH, 1);
+        bridge.refuse(RH, peer, 1, p1.hash);
         assertFalse(_exec(p1));
-        assertTrue(_exec(p2), "nonce 2 blocked by a held nonce 1");
+        assertTrue(_exec(p2), "nonce 2 blocked by a refused nonce 1");
         assertEq(EP.lazyInboundNonce(address(bridge), RH, peer), 2);
         assertEq(_stored(1), p1.hash, "nonce 1 still stored below lazy");
-        vm.warp(vm.getBlockTimestamp() + uint256(72 hours));
-        assertTrue(_exec(p1), "the held nonce below lazy did not run");
-        _claimLater(1); // a review before wave 5b: a held payload queues
+        _govern(abi.encode(uint8(12), RH, peer, uint64(1), p1.hash)); // UNREFUSE
+        assertTrue(_exec(p1), "the refused nonce below lazy did not run");
+        _claimLater(1); // a payload once refused queues
         assertEq(tok.balanceOf(alice), 300e18);
     }
 
     /// FACT 3: what nilify does to the DVN proofs. ReceiveUln302 deletes every DVN's record when the packet is COMMITTED, so
-    /// after an endpoint nilify the packet can be committed again only once every required DVN signs again. (The hold never
-    /// calls nilify, so it never needs this.)
+    /// after an endpoint nilify the packet can be committed again only once every required DVN signs again. (The bridge never
+    /// calls nilify: the structure pass removed its endpoint acts.)
     function test_fork_FACT_nilifyNeedsEveryDvnAgain() public {
         _launch();
         Pkt memory p = _pkt(1, alice, 100e18);
@@ -437,7 +442,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
             (bool submitted,) = IReceiveUlnLookup(address(RECV_ULN)).hashLookup(headerHash, p.hash, _dvns(0xC000)[i]);
             assertFalse(submitted, "DVN record kept after the commit");
         }
-        vm.prank(address(bridge)); // the OApp itself (what ENDPOINT_NILIFY does after 48h)
+        vm.prank(address(bridge)); // the OApp itself (the removed ENDPOINT_NILIFY's call)
         EP.nilify(address(bridge), RH, peer, 1, p.hash);
         assertEq(_stored(1), bytes32(type(uint256).max), "NIL stored");
         assertTrue(EP.verifiable(Origin(RH, peer, 1), address(bridge)), "NIL stays verifiable");
@@ -456,73 +461,126 @@ contract AuditW4BridgeEndpointForkTest is Test {
         assertTrue(_exec(p), "runs once every required DVN signed again");
     }
 
-    // ---------------------------------------------------------------- H1 / H2 on the real endpoint
+    // ---------------------------------------------------------------- refusals on the real endpoint
 
-    /// H2: an honest message held by mistake runs after HOLD_TIME for anyone, with no DVN and no governance act.
-    function test_fork_H2_heldHonestRunsAfterHoldTimeForAnyone() public {
+    /// D: an honest message refused by mistake runs after its timelocked UNREFUSE for anyone, with no DVN, as a claim.
+    function test_fork_D_refusedHonestRunsAfterUnrefuseForAnyone() public {
         _launch();
         Pkt memory h = _pkt(1, alice, 100e18);
         _verify(h, _dvns(0xC000), 20);
         vm.prank(safe);
-        bridge.hold(RH, 1);
-        vm.warp(vm.getBlockTimestamp() + uint256(72 hours) - 1);
-        assertFalse(_exec(h), "ran inside the hold");
-        vm.warp(vm.getBlockTimestamp() + 1);
+        bridge.refuse(RH, peer, 1, h.hash);
+        vm.warp(vm.getBlockTimestamp() + 30 days);
+        assertFalse(_exec(h), "ran refused: nothing expires");
+        _govern(abi.encode(uint8(12), RH, peer, uint64(1), h.hash));
         vm.prank(makeAddr("stranger"));
         EP.lzReceive(Origin(RH, peer, 1), address(bridge), h.guid, h.message, "");
-        _claimLater(1); // a review before wave 5b: a held payload queues
+        assertEq(tok.balanceOf(alice), 0, "at once");
+        _claimLater(1);
         assertEq(tok.balanceOf(alice), 100e18);
     }
 
-    /// H1: a held forgery that the Safe voids never runs, after the hold or after the DVNs re-verify; a forged re-verify
-    /// OVER a held honest payload never runs by itself, and the honest one runs once verified back.
-    function test_fork_H1_heldForgeryVoidedNeverRuns() public {
+    /// A: a forgery refused both ways never runs, over 30 days and a re-verification by the DVNs.
+    function test_fork_A_refusedForgeryNeverRuns() public {
         _launch();
         Pkt memory f = _pkt(1, attacker, 5_000e18);
         _verify(f, _dvns(0xC000), 20);
         vm.startPrank(safe);
-        bridge.hold(RH, 1);
+        bridge.refuse(RH, peer, 1, f.hash);
         assertFalse(_exec(f));
         bridge.voidPayload(f.hash);
         vm.stopPrank();
         vm.warp(vm.getBlockTimestamp() + 30 days);
-        assertFalse(_exec(f), "voided forgery ran after the hold");
+        assertFalse(_exec(f), "refused forgery ran");
         _verify(f, _dvns(0xC000), 20);
-        assertFalse(_exec(f), "voided forgery ran after re-verification");
+        assertFalse(_exec(f), "refused forgery ran after re-verification");
         assertEq(tok.balanceOf(attacker), 0);
     }
 
-    function test_fork_H1_overwriteDuringAHoldNeverAutoReleases() public {
+    /// B: a forgery verified OVER a waiting honest payload, refused, keeps the nonce: the honest DVNs verify the honest one
+    /// back and it runs, at once; the forgery can then never be verified there again.
+    function test_fork_B_honestArrivesAtTheNonceARefusedForgeryOccupied() public {
         _launch();
         Pkt memory h = _pkt(1, alice, 100e18);
         _verify(h, _dvns(0xC000), 20);
-        vm.prank(safe);
-        bridge.hold(RH, 1);
         Pkt memory f = _pkt(1, attacker, 5_000e18);
         _verify(f, _dvns(0xC000), 20); // compromised DVNs overwrite the waiting honest payload
         assertEq(_stored(1), f.hash);
-        vm.warp(vm.getBlockTimestamp() + 30 days);
-        assertFalse(_exec(f), "overwriting forgery ran after the hold");
-        _verify(h, _dvns(0xC000), 20); // honest DVNs restore it
+        vm.prank(safe);
+        bridge.refuse(RH, peer, 1, f.hash);
+        assertFalse(_exec(f), "refused forgery ran");
+        Pkt memory later = _pkt(2, alice, 50e18);
+        _verify(later, _dvns(0xC000), 20);
+        assertTrue(_exec(later), "a refused nonce blocked a later one");
+        _verify(h, _dvns(0xC000), 20); // honest DVNs restore it, below lazy
         assertTrue(_exec(h));
-        _claimLater(1); // a review before wave 5b: a held payload queues
-        assertEq(tok.balanceOf(alice), 100e18);
+        assertEq(tok.balanceOf(alice), 150e18, "at once");
+        assertFalse(EP.verifiable(Origin(RH, peer, 1), address(bridge)), "the nonce is spent");
         assertEq(tok.balanceOf(attacker), 0);
     }
 
-    /// Gas with a hold record read (stub token): lzReceive still under the enforced option after an expired hold.
-    function test_fork_lzReceiveGasAfterAnExpiredHold() public {
+    /// C: a packet nobody verifies (a dead DVN) blocks the nonces after it; the path recovers by a 48 h SET_CONFIG naming a
+    /// DVN set that verifies it (or by the late DVN), never by a channel act.
+    function test_fork_C_deadDvnRecoversByAConfigChange() public {
+        _launch();
+        Pkt memory p1 = _pkt(1, alice, 100e18);
+        Pkt memory p2 = _pkt(2, alice, 200e18);
+        address[] memory two = new address[](2);
+        (two[0], two[1]) = (_dvns(0xC000)[0], _dvns(0xC000)[1]);
+        for (uint256 i; i < 2; ++i) {
+            vm.prank(two[i]);
+            RECV_ULN.verify(_header(1), p1.hash, 20); // the third required DVN never signs
+        }
+        vm.expectRevert();
+        RECV_ULN.commitVerification(_header(1), p1.hash);
+        _verify(p2, _dvns(0xC000), 20);
+        assertFalse(_exec(p2), "EndpointV2 runs nothing past an unverified nonce");
+        _govern(_recvCfg(address(RECV_ULN), 0xE000, uint8(vm.envOr("W4_OPT", uint256(255))))); // a new DVN set, 48 h
+        _verify(p1, _dvns(0xE000), 20);
+        assertTrue(_exec(p2));
+        assertTrue(_exec(p1));
+        assertEq(tok.balanceOf(alice), 300e18);
+    }
+
+    /// C: the endpoint's channel acts (skip, nilify, burn, clear) are the OApp's and its delegate's alone; the bridge sets no
+    /// delegate and calls none of them, so nobody can.
+    function test_fork_C_channelActsAreNobodys() public {
+        _launch();
+        Pkt memory p = _pkt(1, attacker, 100e18);
+        _verify(p, _dvns(0xC000), 20);
+        assertEq(EP.delegates(address(bridge)), address(0), "no delegate");
+        address[3] memory who = [safe, makeAddr("stranger"), address(Gov.tlOf(address(bridge)))];
+        for (uint256 i; i < 3; ++i) {
+            vm.startPrank(who[i]);
+            vm.expectRevert();
+            EP.skip(address(bridge), RH, peer, 2);
+            vm.expectRevert();
+            EP.nilify(address(bridge), RH, peer, 1, p.hash);
+            vm.expectRevert();
+            EP.burn(address(bridge), RH, peer, 1, p.hash);
+            vm.expectRevert();
+            EP.clear(address(bridge), Origin(RH, peer, 1), p.guid, p.message);
+            vm.stopPrank();
+        }
+        assertEq(_stored(1), p.hash, "untouched");
+        vm.prank(address(bridge)); // control: the OApp itself could
+        EP.skip(address(bridge), RH, peer, 2);
+    }
+
+    /// Gas with a lifted refusal read (stub token): lzReceive still under the enforced option, the message queued.
+    function test_fork_lzReceiveGasAfterALiftedRefusal() public {
         _launch();
         Pkt memory h = _pkt(1, alice, 100e18);
         _verify(h, _dvns(0xC000), 20);
         vm.prank(safe);
-        bridge.hold(RH, 1);
-        vm.warp(vm.getBlockTimestamp() + uint256(72 hours));
+        bridge.refuse(RH, peer, 1, h.hash);
+        _govern(abi.encode(uint8(12), RH, peer, uint64(1), h.hash));
         uint256 g = gasleft();
         assertTrue(_exec(h));
         g -= gasleft();
-        console2.log("endpoint.lzReceive gas after an expired hold:", g);
+        console2.log("endpoint.lzReceive gas after a lifted refusal:", g);
         assertLt(g, LzChains.RECEIVE_GAS);
+        assertEq(bridge.queued(), 100e18);
     }
 
     // ---------------------------------------------------------------- fixed before audit wave 5: the REAL ImdUSD
@@ -534,7 +592,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
         ForkSetter fs = new ForkSetter(safe, tr);
         u = new ImdUSD(address(this), 0, address(EP));
         u.wire(address(fs), address(fs), address(fs));
-        bridge = new ImdBridge(ILayerZeroEndpointV2(address(EP)), IMintableBurnable(address(u)), safe, tr);
+        bridge = new ImdBridge(ILayerZeroEndpointV2(address(EP)), IMintableBurnable(address(u)), Gov.tl(safe), tr);
         fs.setBridge(u, address(bridge));
         if (preSupply != 0) fs.mint(u, makeAddr("holder"), preSupply); // an existing supply and fee-base bucket
     }
@@ -579,7 +637,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
         ForkSetter fs = new ForkSetter(safe, tr);
         ImdUSD u = new ImdUSD(address(this), 0, address(EP));
         u.wire(address(fs), address(fs), address(fs));
-        bridge = new ImdBridge(ILayerZeroEndpointV2(address(EP)), IMintableBurnable(address(u)), safe, tr);
+        bridge = new ImdBridge(ILayerZeroEndpointV2(address(EP)), IMintableBurnable(address(u)), Gov.tl(safe), tr);
         _launch(); // the path first, then SET_BRIDGE a day later (the reviewer's order)
         fs.setBridge(u, address(bridge));
         Pkt memory p = _pkt(1, alice, 100e18);
@@ -612,8 +670,8 @@ contract AuditW4BridgeEndpointForkTest is Test {
         _verify(h, _dvns(0xC000), 20);
         if (hold) {
             vm.prank(safe);
-            bridge.hold(RH, n);
-            vm.warp(vm.getBlockTimestamp() + uint256(72 hours));
+            bridge.refuse(RH, peer, n, h.hash);
+            _govern(abi.encode(uint8(12), RH, peer, n, h.hash)); // lifted: it queues
         }
         vm.warp(vm.getBlockTimestamp() + sinceBucket); // past the fee base's bucket: the low-water slot rolls
         vm.startStateDiffRecording();
@@ -621,7 +679,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
         assertTrue(_exec(h), "lzReceive with the real ImdUSD");
         g -= gasleft();
         Diff memory d = _count(vm.stopAndReturnStateDiff());
-        // a review before wave 5b: after a hold the message queues (never mints at once): the worst of those paths is measured
+        // after a lifted refusal the message queues (never mints at once): the worst of those paths is measured
         if (hold) assertEq(bridge.queued(), 100e18);
         else assertEq(u.balanceOf(makeAddr(what)), 100e18);
         glam = _glamsterdam(g, d);
@@ -631,7 +689,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
     }
 
     /// FIXED BEFORE AUDIT WAVE 5 (C4): lzReceive on the REAL EndpointV2 with the REAL ImdUSD (fee-base low-water slot,
-    /// transient supply mark), the worst paths: the token's first mint ever; a new holder after an expired hold with the
+    /// transient supply mark), the worst paths: the token's first mint ever; a new holder after a lifted refusal with the
     /// fee-base bucket rolled. Property: the enforced lzReceive gas (LzChains.RECEIVE_GAS, 250,000) covers each,
     /// today AND at Glamsterdam's storage prices (a shortfall only delays: anyone retries with more gas, the message stays).
     function test_fork_lzReceiveGasRealImdUsd() public {
@@ -639,11 +697,11 @@ contract AuditW4BridgeEndpointForkTest is Test {
         uint256[2][4] memory r;
         (r[0][0], r[0][1]) = _measure("first message of the path, token's first mint ever", 0, false, 0, false);
         vm.revertToState(snap);
-        (r[1][0], r[1][1]) = _measure("first message, new holder, expired hold, new bucket", 1_000_000e18, true, 2 hours, false);
+        (r[1][0], r[1][1]) = _measure("first message, new holder, lifted refusal, new bucket", 1_000_000e18, true, 2 hours, false);
         vm.revertToState(snap);
         (r[2][0], r[2][1]) = _measure("steady path, new holder, same bucket", 1_000_000e18, false, 0, true);
         vm.revertToState(snap);
-        (r[3][0], r[3][1]) = _measure("steady path, new holder, expired hold, new bucket", 1_000_000e18, true, 2 hours, true);
+        (r[3][0], r[3][1]) = _measure("steady path, new holder, lifted refusal, new bucket", 1_000_000e18, true, 2 hours, true);
         uint256 g;
         uint256 x;
         for (uint256 i; i < 4; ++i) {
@@ -656,43 +714,7 @@ contract AuditW4BridgeEndpointForkTest is Test {
         assertLt(g, LzChains.RECEIVE_GAS, "today");
     }
 
-    // ---------------------------------------------------------------- endpoint acts (burn / skip), same pin
-
-    /// LOW: BURN / SKIP of the head nonce of a paused path cannot apply on EndpointV2; the bridge must not accept them.
-    /// Goal audit BIA-F1 (was "refused at proposal", wave 4 L1): on the REAL EndpointV2 an act it refuses is accepted at
-    /// proposal and a no-op at apply (the proposal applies, the slot frees, nothing at the endpoint moves; BURN still voids the
-    /// named hash here), so a stranger's lzReceive or the DVNs' re-verify can never revert the Safe's [pause, propose].
-    function test_fork_P3_infeasibleEndpointActsAreNoOps() public {
-        _launch();
-        Pkt memory f = _pkt(1, attacker, 20_000e18); // over the limit: waits at the head
-        _verify(f, _dvns(0xC000), 20);
-        vm.prank(safe);
-        bridge.pause(RH);
-        assertTrue(_tryGovern(abi.encode(uint8(10), RH, peer, uint64(1), f.hash)), "head-nonce burn: accepted, applies");
-        assertEq(_stored(1), f.hash, "head-nonce burn moved nothing at the endpoint");
-        assertTrue(bridge.voided(f.hash), "voided here all the same");
-        assertTrue(_tryGovern(abi.encode(uint8(8), RH, peer, uint64(1))), "skip of a verified nonce: accepted, applies");
-        assertEq(EP.lazyInboundNonce(address(bridge), RH, peer), 0, "not skipped");
-        assertEq(bridge.pendingEta(), 0);
-    }
-
-    /// The durable endpoint clean-up: a nilified nonce (timelocked ENDPOINT_NILIFY) passed by a later one is burned, path open.
-    function test_fork_P2_burnANilifiedNonceBelowLazy() public {
-        _launch();
-        Pkt memory f1 = _pkt(1, attacker, 20_000e18);
-        _verify(f1, _dvns(0xC000), 20);
-        vm.prank(safe);
-        bridge.pause(RH);
-        _govern(abi.encode(uint8(9), RH, peer, uint64(1), f1.hash));
-        _govern(abi.encode(uint8(5), RH));
-        Pkt memory f2 = _pkt(2, attacker, 100e18);
-        _verify(f2, _dvns(0xC000), 20);
-        assertTrue(_exec(f2));
-        assertEq(EP.lazyInboundNonce(address(bridge), RH, peer), 2);
-        _govern(abi.encode(uint8(10), RH, peer, uint64(1), bytes32(type(uint256).max)));
-        assertEq(_stored(1), bytes32(0));
-        assertFalse(EP.verifiable(Origin(RH, peer, 1), address(bridge)), "burned nonce verifiable");
-    }
+    // ---------------------------------------------------------------- same pin
 
     /// LOW: re-pinning the current library: EndpointV2 reverts LZ_SameValue; since the goal audit (BIA class) the bridge accepts
     /// it and its apply is a no-op (it never reaches the endpoint).

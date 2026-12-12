@@ -3,6 +3,7 @@ pragma solidity 0.8.38;
 
 import {W4Bridge} from "../utils/W4Bridge.sol";
 import {MockMessageLib} from "../utils/MockLzEndpoint.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Wave 4 HIGH (audit 34e546c2): SET_PATH / SET_SEND_LIBRARY / SET_RECEIVE_LIBRARY without a floor-checked SET_CONFIG
 /// leave the path on LayerZero's default ULN config (mainnet default for 30416: 1 DVN, 5 confirmations; fork proof in
@@ -23,16 +24,16 @@ contract AuditW4BridgeUnconfiguredPathTest is W4Bridge {
     function test_barePathRefused() public {
         vm.prank(safe);
         vm.expectRevert();
-        home.propose(_path(RH, _b32(address(rh)), 10_000e18, 10_000e18));
+        Gov.tlOf(address(home)).queue(address(home), _path(RH, _b32(address(rh)), 10_000e18, 10_000e18));
     }
 
     function test_barePinsRefused() public {
         vm.prank(safe);
         vm.expectRevert();
-        home.propose(_pinSend(RH, homeSendLib));
+        Gov.tlOf(address(home)).queue(address(home), _pinSend(RH, homeSendLib));
         vm.prank(safe);
         vm.expectRevert();
-        home.propose(_pinRecv(RH, homeRecvLib, 0));
+        Gov.tlOf(address(home)).queue(address(home), _pinRecv(RH, homeRecvLib, 0));
     }
 
     function test_pathAndPinsWithoutConfigRefused() public {
@@ -42,7 +43,7 @@ contract AuditW4BridgeUnconfiguredPathTest is W4Bridge {
         items[2] = _pinRecv(RH, homeRecvLib, 0);
         vm.prank(safe);
         vm.expectRevert();
-        home.propose(_batch(items));
+        Gov.tlOf(address(home)).queue(address(home), _batch(items));
     }
 
     /// A LayerZero library migration that forgets the new library's config: refused.
@@ -51,10 +52,10 @@ contract AuditW4BridgeUnconfiguredPathTest is W4Bridge {
         address next = address(new MockMessageLib());
         vm.prank(safe);
         vm.expectRevert();
-        home.propose(_pinRecv(RH, next, 0));
+        Gov.tlOf(address(home)).queue(address(home), _pinRecv(RH, next, 0));
         vm.prank(safe);
         vm.expectRevert();
-        home.propose(_pinSend(RH, next));
+        Gov.tlOf(address(home)).queue(address(home), _pinSend(RH, next));
         // with its config in the same BATCH: accepted
         _govern(home, _b(_pinRecv(RH, next, 0), _recvCfg(next, RH, 0x1000)));
         assertEq(home.receiveLibrary(RH), next);

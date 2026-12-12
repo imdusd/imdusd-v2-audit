@@ -4,6 +4,7 @@ pragma solidity 0.8.38;
 // same-rate setRate by a SET_RATE operator restarted the cooldown and kept the premium), passes after. (Its C4 floor test is
 // the goal-audit fixes' GLP-7, covered there.)
 
+import {LedgerCommon} from "src/common/LedgerCommon.sol";
 import {Modules} from "test/utils/Modules.sol";
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -21,6 +22,7 @@ import {Liquidator} from "src/Liquidator.sol";
 import {Join} from "src/Join.sol";
 import {IFeed} from "src/interfaces/IFeed.sol";
 import {Adjust} from "src/interfaces/IPositions.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract CTok is ERC20 {
     constructor() ERC20("WETH", "WETH") {}
@@ -65,7 +67,7 @@ contract CoreLedgerPositionsTest is Test {
         usd = new ImdUSD(address(this), 10_000_000e18, address(0));
         params = Modules.newParameters(governor, address(this));
         pricer = new Pricer(params);
-        treasury = new Treasury(governor, IERC20(address(usd)), address(this));
+        treasury = new Treasury(Gov.tl(governor), IERC20(address(usd)), address(this));
         nft = new PositionNFT(address(this));
         ledger = Modules.newLedger(usd, params, pricer, address(treasury), address(this), IPulse(address(0)), nft);
         nft.bind(address(ledger));
@@ -120,7 +122,7 @@ contract CoreLedgerPositionsTest is Test {
         (uint128 sDebt, uint128 sColl, uint256 weighted,,) = ledger.ilkState(ETH);
         uint256 sumDebt; uint256 sumColl; uint256 sumW;
         for (uint256 k; k < ids.length; ++k) {
-            LedgerBase.Position memory p = ledger.position(ids[k]);
+            LedgerCommon.Position memory p = ledger.position(ids[k]);
             sumDebt += ledger.debtOf(ids[k]);
             sumColl += p.collateral;
             sumW += uint256(p.debt) * p.rate;
@@ -181,9 +183,9 @@ contract CoreLedgerPositionsTest is Test {
         vm.prank(alice);
         nft.approveOperator(id, op, 4); // SET_RATE only
         vm.prank(op);
-        vm.expectRevert(LedgerBase.NotOwner.selector);
+        vm.expectRevert(LedgerCommon.NotOwner.selector);
         ledger.setRate(id, r1, 0, 0);
-        vm.expectRevert(LedgerBase.RateOutOfRange.selector);
+        vm.expectRevert(LedgerCommon.RateOutOfRange.selector);
         vm.prank(alice);
         ledger.setRate(id, 0.009e18, 0, 0);
         uint256 before = ledger.debtOf(id);
@@ -234,7 +236,7 @@ contract CoreLedgerPositionsTest is Test {
         vm.prank(governor);
         params.lowerCap(ETH, 100e18);
         vm.prank(alice);
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         ledger.adjust(id, _a(-1e18, 0, 0));
         vm.prank(alice);
         ledger.adjust(id, _a(-4e18, -2_500e18, 0)); // de-risking: measured at low, not the cap

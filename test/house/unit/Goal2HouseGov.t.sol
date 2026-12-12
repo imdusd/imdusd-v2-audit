@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {ParametersCommon} from "../../../src/common/ParametersCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {HouseRig} from "../utils/HouseRig.sol";
 import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {ParametersBase} from "../../../src/house/ParametersBase.sol";
-import {PositionNFT} from "../../../src/house/PositionNFT.sol";
+import {PositionNFT} from "../../../src/PositionNFT.sol";
 import {Governed} from "../../../src/Governed.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";
+import {Gov} from "../../utils/Gov.sol";
+import {Timelock} from "../../../src/gov/Timelock.sol";
 
 /// Goal audit 2 fixes, house half: XRR-1, LRH-1 (+ its siblings), M1, TGE-1 on the real house.
 /// Every regression here was run on the code before the fix and FAILS there.
@@ -39,10 +42,9 @@ contract Goal2HouseGovTest is HouseRig {
         ParametersBase.Risk memory nr = params.storedRisk(ETH);
         nr.rateFloor = floor;
         vm.prank(governor);
-        params.propose(abi.encode(uint8(1), ETH, nr));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(1), ETH, nr));
         _skip(48 hours);
-        vm.prank(stranger);
-        params.applyPending(1);
+        Gov.execNotBy(stranger, address(params), 1);
     }
 
     function _borrowSig(uint256 id, uint256 amount, address to, uint256 deadline) internal view returns (bytes memory) {
@@ -98,14 +100,12 @@ contract Goal2HouseGovTest is HouseRig {
             ledger.accrue(SIMD);
         }
         if (route == 0) {
-            vm.prank(stranger);
-            params.applyPending(26); // ADD_SLEEVE_ILK(ETH, edge)
+            Gov.execNotBy(stranger, address(params), 26); // ADD_SLEEVE_ILK(ETH, edge)
         } else if (route == 1) {
             vm.prank(governor);
             params.lowerEdgePremium(0.05e18);
         } else {
-            vm.prank(stranger);
-            params.applyPending(23); // SET_EDGE_PREMIUM 0.4
+            Gov.execNotBy(stranger, address(params), 23); // SET_EDGE_PREMIUM 0.4
         }
         ledger.accrue(ETH);
         ledger.accrue(SIMD);
@@ -121,12 +121,12 @@ contract Goal2HouseGovTest is HouseRig {
         ledger.accrue(SIMD);
         if (route == 0) {
             vm.prank(governor);
-            params.propose(abi.encode(uint8(26), ETH, true, uint128(50_000_000e18), type(uint128).max, uint128(0)));
+            Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(26), ETH, true, uint128(50_000_000e18), type(uint128).max, uint128(0)));
         } else if (route == 2) {
             vm.prank(governor);
-            params.propose(abi.encode(uint8(23), uint64(0.4e18)));
+            Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(23), uint64(0.4e18)));
         }
-        _skip(48 hours + bound(idle, 0, 13 days)); // nobody touched the types: their interest is not booked yet
+        _skip(48 hours + bound(idle, 0, 7 days)); // nobody touched the types: their interest is not booked yet
         uint256 snap = vm.snapshotState();
         uint256 accrueFirst = _edgeBookedFor(true, route);
         vm.revertToState(snap);
@@ -139,23 +139,25 @@ contract Goal2HouseGovTest is HouseRig {
     // vs SET_EDGE_PREMIUM, lowerDepthLine / lowerDepthK / postLowerDepth vs SET_RISK / SET_DEPTH_K / SET_DEPTH (no relative
     // guard: a figure at or above the standing one is a no-op), disableSleeveIlk vs ADD_SLEEVE_ILK (cancels).
 
-    function test_M1_house_strangerFirst_haltHolds() public {
+    /// Converted (the structure pass): a stranger cannot land the matured raise, so the Safe's repeated halt meets the
+    /// cap it read and lands (the pre-raise record that made it land AFTER a stranger's apply is removed).
+    function test_M1_house_strangerCannotRaiseInFront_haltHolds() public {
         vm.prank(governor);
         params.lowerCap(ETH, 1e18);
         vm.prank(governor);
-        params.propose(abi.encode(uint8(21), ETH, uint256(2000e18)));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(21), ETH, uint256(2000e18)));
         _skip(48 hours);
-        vm.prank(stranger);
-        params.applyPending(21);
+        Gov.strangerCannotExec(address(params), 21);
+        Gov.clear(address(params));
         vm.prank(governor);
         params.lowerCap(ETH, 1e18);
-        assertEq(params.cap(ETH), 1e18, "P1: the halt holds in both orders");
+        assertEq(params.cap(ETH), 1e18, "P1: the halt holds");
         vm.prank(alice);
         vm.expectRevert();
         ledger.open(ETH, 1, Adjust(int256(1e18), int256(1_000e18), 0.08e18, 0, 0, false, type(uint256).max, address(0)));
     }
 
-    function testFuzz_M1_house_lowersLandInEveryOrder(uint256 low, uint256 raise, uint256 figure, uint64 prem, bool strangerFirst)
+    function testFuzz_M1_house_lowersLandWhateverAStrangerTried(uint256 low, uint256 raise, uint256 figure, uint64 prem, bool strangerTries)
         public
     {
         low = bound(low, 1e12, 1000e18);
@@ -165,112 +167,91 @@ contract Goal2HouseGovTest is HouseRig {
         vm.prank(governor);
         params.lowerCap(ETH, low);
         vm.prank(governor);
-        params.propose(abi.encode(uint8(21), ETH, raise));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(21), ETH, raise));
         vm.prank(governor);
-        params.propose(abi.encode(uint8(23), uint64(0.5e18)));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(23), uint64(0.5e18)));
         _skip(48 hours);
-        if (strangerFirst) {
-            vm.startPrank(stranger);
-            params.applyPending(21);
-            params.applyPending(23);
-            vm.stopPrank();
+        uint256 premBefore = params.edgePremium();
+        if (strangerTries) {
+            Gov.strangerCannotExec(address(params), 21);
+            Gov.strangerCannotExec(address(params), 23);
         }
+        Gov.clear(address(params)); // the Safe's batch: [timelock.cancelAll(params), lowerCap, lowerEdgePremium]
         vm.startPrank(governor);
         params.lowerCap(ETH, figure);
         params.lowerEdgePremium(prem);
         vm.stopPrank();
-        assertLe(params.cap(ETH), figure, "cap at most the Safe's figure");
-        assertLe(params.edgePremium(), strangerFirst ? prem : (prem < 0.2e18 ? prem : 0.2e18));
-        (, uint256 e21) = params.pendingOf(21);
-        (, uint256 e23) = params.pendingOf(23);
-        assertEq(e21 + e23, 0, "nothing left pending");
+        assertEq(params.cap(ETH), figure < low ? figure : low, "cap = min(the Safe's figure, the cap standing)");
+        assertEq(params.edgePremium(), prem < premBefore ? prem : premBefore);
+        (, uint256 e21) = Gov.pendingOf(address(params), 21);
+        (, uint256 e23) = Gov.pendingOf(address(params), 23);
+        assertEq(e21 + e23, 0, "nothing left queued");
     }
 
-    // ================================================================== FR2-1 (house; a review of the goal-2 fixes)
-    // Same PROPERTY as the core (Goal2CoreGov FR2-1): lowerCap's unit guard measures against the cap before the last applied
-    // SET_CAP raise or the cap standing, never an older one (cleared by a new SET_CAP proposal and by lowerCap).
+    // ================================================================== lowerCap's unit guard (house; the structure pass)
+    // Same PROPERTY as the core (Goal2CoreGov): lowerCap lands iff its figure is non-zero and at least 1/100 of the cap
+    // STANDING. REPLACES the house FR2-1 tests (the pre-raise record is removed): DELETED
+    // test_FR21_house_guardReadsTheCapBeforeTheLastRaise, test_FR21_house_newRaiseProposedClearsTheRecord,
+    // testFuzz_FR21_house_guardReadsTheCapTheSafeCouldSee.
 
     function _houseRaiseApplied(uint256 to) internal {
         vm.prank(governor);
-        params.propose(abi.encode(uint8(21), ETH, to));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(21), ETH, to));
         _skip(48 hours);
-        vm.prank(stranger);
-        params.applyPending(21);
+        Gov.execNotBy(stranger, address(params), 21);
     }
 
-    /// FR2-1 regression (the review's proof, inverted, on the house).
-    function test_FR21_house_guardReadsTheCapBeforeTheLastRaise() public {
+    function test_G2_house_guardReadsTheCapStanding() public {
         vm.prank(governor);
         params.lowerCap(ETH, 1e18);
         _houseRaiseApplied(2e18);
         _skip(30 days);
         _houseRaiseApplied(4e18);
-        assertEq(params.capBeforeRaise(ETH), 2e18, "the cap just before the last raise");
-        vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.lowerCap(ETH, 0.015e18); // >= 1/100 of the oldest (1e18), < 1/100 of 2e18
-        vm.prank(governor);
-        params.lowerCap(ETH, 0.02e18);
-        assertEq(params.cap(ETH), 0.02e18);
+        vm.startPrank(governor);
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        params.lowerCap(ETH, 0.03e18); // under 1/100 of the 4e18 standing (it landed under the removed pre-raise record: 2e18)
+        params.lowerCap(ETH, 0.04e18);
+        assertEq(params.cap(ETH), 0.04e18);
+        vm.stopPrank();
     }
 
-    /// FR2-1: a new SET_CAP proposed clears the record.
-    function test_FR21_house_newRaiseProposedClearsTheRecord() public {
+    function testFuzz_G2_house_guardReadsOnlyTheCapStanding(uint256 seed) public {
         vm.prank(governor);
         params.lowerCap(ETH, 1e18);
-        _houseRaiseApplied(2e18);
-        assertEq(params.capBeforeRaise(ETH), 1e18);
-        vm.prank(governor);
-        params.propose(abi.encode(uint8(21), ETH, uint256(4e18)));
-        assertEq(params.capBeforeRaise(ETH), 0, "cleared at propose");
-        vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.lowerCap(ETH, 0.015e18);
-    }
-
-    /// FR2-1 over sequences (as the core fuzz): the record is the cap before the last applied raise, and lowerCap lands iff
-    /// its figure is non-zero and at least 1/100 of min(that cap, the cap standing).
-    function testFuzz_FR21_house_guardReadsTheCapTheSafeCouldSee(uint256 seed) public {
-        vm.prank(governor);
-        params.lowerCap(ETH, 1e18);
-        uint256 seen;
         for (uint256 i; i < 24; ++i) {
             uint256 r = uint256(keccak256(abi.encode(seed, i)));
             uint256 act = r % 6;
             r >>= 8;
             uint256 cur = params.cap(ETH);
-            (, uint256 eta) = params.pendingOf(21);
+            (, uint256 eta) = Gov.pendingOf(address(params), 21);
             uint256 t = vm.getBlockTimestamp();
             if (act == 0) {
                 if (eta != 0) continue;
                 vm.prank(governor);
-                params.propose(abi.encode(uint8(21), ETH, cur + 1 + r % cur));
-                seen = 0;
+                Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(21), ETH, cur + 1 + r % cur));
             } else if (act == 1) {
                 _skip(r % 20 days);
             } else if (act == 2) {
-                if (eta == 0 || t < eta || t > eta + 14 days) continue;
-                vm.prank(stranger);
-                params.applyPending(21);
-                seen = cur;
+                if (eta == 0 || t < eta || t > eta + 7 days) continue;
+                Gov.execNotBy(stranger, address(params), 21);
             } else if (act == 3 || act == 4) {
-                uint256 ref = seen == 0 || cur < seen ? cur : seen;
                 uint256 k = r % 4;
-                uint256 f = k == 0 ? ref / 100 : k == 1 ? (ref / 100 == 0 ? 0 : ref / 100 - 1) : 1 + (r >> 8) % (2 * cur);
-                bool expect = f != 0 && f >= ref / 100;
+                uint256 f = k == 0 ? cur / 100 : k == 1 ? (cur / 100 == 0 ? 0 : cur / 100 - 1) : 1 + (r >> 8) % (2 * cur);
+                bool expect = f != 0 && f >= cur / 100;
                 vm.prank(governor);
                 try params.lowerCap(ETH, f) {
-                    assertTrue(expect, "landed under 1/100 of the cap the Safe could see");
-                    seen = 0;
+                    assertTrue(expect, "landed under 1/100 of the cap standing");
+                    assertEq(params.cap(ETH), f < cur ? f : cur);
+                    if (params.cap(ETH) == 0) return;
                 } catch (bytes memory e) {
-                    assertFalse(expect, "refused a lower the Safe built against the cap it could see");
-                    assertEq(bytes4(e), ParametersBase.OutOfBounds.selector);
+                    assertFalse(expect, "refused a lower at or over 1/100 of the cap standing");
+                    assertEq(bytes4(e), ParametersCommon.OutOfBounds.selector);
+                    assertEq(params.cap(ETH), cur);
                 }
             } else {
                 vm.prank(governor);
-                params.cancel(21);
+                Gov.cancel(address(params), 21);
             }
-            assertEq(params.capBeforeRaise(ETH), seen, "record = cap before the last applied raise");
         }
     }
 
@@ -283,12 +264,12 @@ contract Goal2HouseGovTest is HouseRig {
         c.yieldRate = address(weth);
         bytes memory noHigh = abi.encode(params.ADD_ILK(), bytes32("ETH-Y"), c, r);
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.BadConfig.selector);
-        params.propose(noHigh);
+        vm.expectRevert(ParametersCommon.BadConfig.selector);
+        Gov.tlOf(address(params)).queue(address(params), noHigh);
         c.yieldRate = address(new D2HouseHighRate());
         bytes memory ok = abi.encode(params.ADD_ILK(), bytes32("ETH-Y"), c, r);
         vm.prank(governor);
-        params.propose(ok);
+        Gov.tlOf(address(params)).queue(address(params), ok);
     }
 
     // ================================================================== TGE-1 (house Treasury)
@@ -297,22 +278,21 @@ contract Goal2HouseGovTest is HouseRig {
         amount = uint96(bound(amount, 1, 1_000e18));
         deal(address(usd), address(treasury), 1_000e18);
         vm.prank(governor);
-        treasury.propose(abi.encode(address(usd), governor, uint256(amount)));
+        Gov.tlOf(address(treasury)).queue(address(treasury), abi.encode(address(usd), governor, uint256(amount)));
         _skip(48 hours);
         address actor = actorSeed % 2 == 0 ? governor : stranger;
         vm.prank(actor);
-        (bool ok,) = address(treasury).call(abi.encodeCall(Governed.applyPending, ()));
+        (bool ok,) = address(Gov.tlOf(address(treasury))).call(abi.encodeCall(Timelock.execute, (Gov.idOf(address(treasury)))));
         assertEq(ok, actor == governor, "imdUSD leaves only as the governor applies it");
         assertEq(usd.balanceOf(address(treasury)), ok ? 1_000e18 - uint256(amount) : 1_000e18);
     }
 
-    function test_TGE1_house_otherAssetsStayAnyonesToApply() public {
+    function test_TGE1_house_otherAssetsAlsoNeedTheSafe() public {
         weth.mint(address(treasury), 10e18);
         vm.prank(governor);
-        treasury.propose(abi.encode(address(weth), governor, uint256(10e18)));
+        Gov.tlOf(address(treasury)).queue(address(treasury), abi.encode(address(weth), governor, uint256(10e18)));
         _skip(48 hours);
-        vm.prank(stranger);
-        treasury.applyPending();
+        Gov.execNotBy(stranger, address(treasury));
         assertEq(weth.balanceOf(governor), 10e18);
     }
 }
@@ -349,7 +329,7 @@ contract Goal2HousePreSealTest is System {
         uint256 id;
         if (open) id = _open(100_000e18);
         if (open) {
-            vm.expectRevert(ParametersBase.BadConfig.selector);
+            vm.expectRevert(ParametersCommon.BadConfig.selector);
             params.setGenesisTarget(ETH, b);
             assertEq(params.boundRisk(ETH, ledger.position(id).version).buffer, 0.2e18, "bound record unchanged");
         } else {

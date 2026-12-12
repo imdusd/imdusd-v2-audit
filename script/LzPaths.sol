@@ -20,8 +20,9 @@ library LzChains {
     /// options set the delivery gas, and an under-funded message waits at the endpoint (retryable, but stuck until someone
     /// pays). MEASURED on the real mainnet EndpointV2 WITH THE REAL ImdUSD (test/fork/AuditW4BridgeEndpoint.t.sol
     /// test_fork_lzReceiveGasRealImdUsd): a path's first message on a token's first mint 192,299 (198,721 once the first
-    /// message after SET_BRIDGE also starts the meter and queues); first message to a new holder after an expired hold
-    /// 166,812; a steady path to a new holder 124,083, 132,827 after an expired hold with the fee-base bucket rolled. On Base's
+    /// message after SET_BRIDGE also starts the meter and queues); re-measured after the structure pass (the hold
+    /// is gone): first message 192,538; first message to a new holder after a lifted refusal (it queues) 145,822; a steady path
+    /// to a new holder 124,926, 129,454 after a lifted refusal with the fee-base bucket rolled. On Base's
     /// real EndpointV2: test/fork/BasePaths.fork.t.sol (the same EVM execution gas; wave-6 swarm J6: the file was misnamed here). 250,000 covers all today.
     /// GLAMSTERDAM (EIP-8037/8038 as published, not final: a new slot 22,100 -> 110,020, an update 5,000 -> 12,100) would
     /// make them ~653,175 / 466,072 / 261,703 / 270,447 (estimate from the slots written): 250,000 would NOT cover a path's
@@ -269,11 +270,11 @@ library LzPaths {
 
     /// @notice ImdBridge.SET_DELAY for the path from `remoteChainId`, at the launch values (the bridge also writes its DEFAULT_*
     /// at a path's first SET_PATH; a rule test pins them equal). Governable afterwards: loosening through the
-    /// 48h timelock, tightening instantly. No cutoff; version 0: a fresh path.
+    /// 48h timelock, tightening instantly. No cutoff.
     function delaySettings(uint256 localChainId, uint256 remoteChainId) internal pure returns (bytes memory) {
         Link memory l = link(localChainId, remoteChainId);
         return abi.encode(
-            uint8(15), LzChains.byId(remoteChainId).eid, l.instantCap, l.claimDelay, l.queueBreaker, uint256(0), uint256(0)
+            uint8(15), LzChains.byId(remoteChainId).eid, l.instantCap, l.claimDelay, l.queueBreaker, uint256(0)
         );
     }
 

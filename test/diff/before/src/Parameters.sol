@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {ParametersRulesCommon} from "../../../../src/common/ParametersRulesCommon.sol";
 import "./ParametersBase.sol";
 import {ParametersRules} from "./ParametersRules.sol";
 
@@ -417,8 +418,8 @@ contract Parameters is ParametersBase {
         for (uint256 i; i < items.length; ++i) {
             if (skip & (uint256(1) << i) != 0) continue;
             if (
-                !_try(abi.encodeCall(ParametersRules.validateKind, (items[i])))
-                    || !_try(abi.encodeCall(ParametersRules.applyKind, (items[i])))
+                !_try(abi.encodeCall(ParametersRulesCommon.validateKind, (items[i])))
+                    || !_try(abi.encodeCall(ParametersRulesCommon.applyKind, (items[i])))
             ) failed |= uint256(1) << i;
         }
         revert DryRunDone(failed);
@@ -450,11 +451,11 @@ contract Parameters is ParametersBase {
     }
 
     function _validate(bytes memory payload) internal override {
-        _delegate(abi.encodeCall(ParametersRules.validateKind, (payload)));
+        _delegate(abi.encodeCall(ParametersRulesCommon.validateKind, (payload)));
     }
 
     function _apply(bytes memory payload) internal override {
-        _delegate(abi.encodeCall(ParametersRules.applyKind, (payload)));
+        _delegate(abi.encodeCall(ParametersRulesCommon.applyKind, (payload)));
     }
 
     /// @dev Run `data` in ParametersRules on this contract's storage; bubble any revert unchanged.

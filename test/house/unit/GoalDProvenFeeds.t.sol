@@ -7,7 +7,7 @@ pragma solidity 0.8.38;
 // src/house/Parameters.sol REPLACED by a 4-getter stub). Here: the REAL src at ff1c192 compiled with the repo build;
 // the Pricer reads a ParamStub (config/storedRisk/cap/maxLull, the same ABI the Pricer calls) cast to Parameters.
 import {Test} from "forge-std/Test.sol";
-import {IFeed} from "src/house/interfaces/IFeed.sol";
+import {IFeed} from "src/interfaces/IFeed.sol";
 import {SwarmFeed} from "src/house/feeds/SwarmFeed.sol";
 import {SwarmPricePolicy} from "src/house/feeds/SwarmFeeds.sol";
 import {ProductFeed} from "src/house/feeds/ProductFeed.sol";

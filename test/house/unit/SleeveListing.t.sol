@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {BackstopCommon} from "../../../src/common/BackstopCommon.sol";
+import {ParametersCommon} from "../../../src/common/ParametersCommon.sol";
+import {PricerOracleCommon} from "../../../src/common/PricerOracleCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {ParametersBase} from "../../../src/house/ParametersBase.sol";
-import {GovernedByKind} from "../../../src/GovernedByKind.sol";
+import {Governed} from "../../../src/Governed.sol";
 import {Backstop} from "../../../src/house/backstop/Backstop.sol";
 import {ILedgerCover, IBackstopOracle} from "../../../src/house/backstop/IBackstop.sol";
 import {PricerOracle} from "../../../src/house/backstop/PricerOracle.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {LedgerBase} from "../../../src/house/LedgerBase.sol";
-import {Join} from "../../../src/house/Join.sol";
+import {Join} from "../../../src/Join.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";
+import {Gov} from "../../utils/Gov.sol";
+import {Timelock} from "../../../src/gov/Timelock.sol";
 
 /// @notice A type listed after launch can still get a standing bid. PricerOracle maps NEW tokens only, and after
 /// its seal only through Parameters' timelocked ADD_SLEEVE_ILK; uncovering is instant by the governor.
@@ -65,22 +70,22 @@ contract SleeveListingTest is System {
     function _list(bytes32 ilk, bool isEdge, uint128 genesisLine) internal {
         bytes memory p = abi.encode(params.ADD_SLEEVE_ILK(), ilk, isEdge, genesisLine, uint128(2e8), uint128(uint256(2e8) / 1 days));
         vm.prank(governor);
-        params.propose(p);
+        Gov.tlOf(address(params)).queue(address(params), p);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        params.applyPending(params.ADD_SLEEVE_ILK());
+        Gov.exec(address(params), params.ADD_SLEEVE_ILK());
     }
 
     function test_oracleMapsNewTokensOnlyAndOnlyThroughParametersAfterSeal() public {
-        vm.expectRevert(PricerOracle.Unauthorized.selector);
+        vm.expectRevert(PricerOracleCommon.Unauthorized.selector);
         oracle.setIlk(address(wbtc), WBTC); // the deployer has no power after the seal
         vm.prank(address(params));
         oracle.setIlk(address(wbtc), WBTC);
         assertEq(oracle.ilkOf(address(wbtc)), WBTC);
         vm.prank(address(params));
-        vm.expectRevert(PricerOracle.Exists.selector);
+        vm.expectRevert(PricerOracleCommon.Exists.selector);
         oracle.setIlk(address(wbtc), LATE); // never repointed
         vm.prank(address(params));
-        vm.expectRevert(PricerOracle.Exists.selector);
+        vm.expectRevert(PricerOracleCommon.Exists.selector);
         oracle.setIlk(address(weth), WBTC);
     }
 
@@ -108,12 +113,12 @@ contract SleeveListingTest is System {
     function test_addSleeveIlkValidation() public {
         uint8 k = params.ADD_SLEEVE_ILK(); // read first: an expectRevert must hit propose itself
         vm.startPrank(governor);
-        vm.expectRevert(ParametersBase.UnknownIlk.selector);
-        params.propose(abi.encode(k, bytes32("NOPE"), false, uint128(0), uint128(1), uint128(0)));
-        vm.expectRevert(ParametersBase.BadConfig.selector); // ETH is already in blue
-        params.propose(abi.encode(k, ETH, false, uint128(0), uint128(1), uint128(0)));
-        vm.expectRevert(ParametersBase.BadConfig.selector); // SIMD sits in edge: never in two sleeves
-        params.propose(abi.encode(k, SIMD, false, uint128(0), uint128(1), uint128(0)));
+        vm.expectRevert(ParametersCommon.UnknownIlk.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, bytes32("NOPE"), false, uint128(0), uint128(1), uint128(0)));
+        vm.expectRevert(ParametersCommon.BadConfig.selector); // ETH is already in blue
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, ETH, false, uint128(0), uint128(1), uint128(0)));
+        vm.expectRevert(ParametersCommon.BadConfig.selector); // SIMD sits in edge: never in two sleeves
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, SIMD, false, uint128(0), uint128(1), uint128(0)));
         vm.stopPrank();
     }
 
@@ -125,14 +130,14 @@ contract SleeveListingTest is System {
         assertEq(blue.MAX_ILKS(), 12, "ParametersRules.SLEEVE_MAX_ILKS");
         uint8 k = params.ADD_SLEEVE_ILK();
         assertEq(blue.ilkCount(), 1);
-        vm.mockCall(address(blue), abi.encodeWithSelector(Backstop.ilkCount.selector), abi.encode(blue.MAX_ILKS()));
+        vm.mockCall(address(blue), abi.encodeWithSelector(BackstopCommon.ilkCount.selector), abi.encode(blue.MAX_ILKS()));
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, WBTC, false, uint128(0), uint128(2e8), uint128(0)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, WBTC, false, uint128(0), uint128(2e8), uint128(0)));
     }
 
     function test_disableSleeveIlkIsInstantAndGovernorOnly() public {
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
+        vm.expectRevert(Governed.NotGovernor.selector);
         params.disableSleeveIlk(ETH, false);
         vm.prank(governor);
         params.disableSleeveIlk(ETH, false);
@@ -158,8 +163,8 @@ contract SleeveListingTest is System {
         edge.ilkList(1); // not listed twice
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.BadConfig.selector); // live again: not re-listable
-        params.propose(abi.encode(k, SIMD, true, uint128(0), uint128(1), uint128(0)));
+        vm.expectRevert(ParametersCommon.BadConfig.selector); // live again: not re-listable
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, SIMD, true, uint128(0), uint128(1), uint128(0)));
     }
 
     // ---------------------------------------------------------------- listing checked at propose
@@ -176,8 +181,8 @@ contract SleeveListingTest is System {
         assertEq(blue.tokenCount(), blue.MAX_TOKENS(), "blue is full");
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, WBTC, false, uint128(0), uint128(1), uint128(0)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, WBTC, false, uint128(0), uint128(1), uint128(0)));
     }
 
     /// (b) An edge listing of a type that already carries debt adds it to every edge type's SUM bound. Above the
@@ -191,8 +196,8 @@ contract SleeveListingTest is System {
         vm.stopPrank();
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, LATE, true, uint128(1_000e18), uint128(2e8), uint128(0))); // capacity 1,000 < 5,000 debt
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, LATE, true, uint128(1_000e18), uint128(2e8), uint128(0))); // capacity 1,000 < 5,000 debt
         _list(LATE, true, 10_000e18); // within the 10,000 bootstrap and SIMD's ~20,000: lists
         assertTrue(params.edgeIlk(LATE));
     }
@@ -217,8 +222,8 @@ contract SleeveListingTest is System {
         params.disableSleeveIlk(SIMD, true);
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector); // 5,000 debt over a 4,000 line: still bounded
-        params.propose(abi.encode(k, SIMD, true, uint128(4_000e18), uint128(2e8), uint128(0)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector); // 5,000 debt over a 4,000 line: still bounded
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, SIMD, true, uint128(4_000e18), uint128(2e8), uint128(0)));
         _list(SIMD, true, 6_000e18); // fits only if its debt is counted once (5,000; twice would be 10,000)
         (,,, bool on) = edge.ilks(SIMD);
         assertTrue(on, "re-listed");
@@ -246,8 +251,8 @@ contract SleeveListingTest is System {
         params.disableSleeveIlk(SIMD, true);
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, LATE, true, uint128(2_000e18), uint128(2e8), uint128(0))); // 6,000 sum over a 2,000 line
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, LATE, true, uint128(2_000e18), uint128(2e8), uint128(0))); // 6,000 sum over a 2,000 line
     }
 
     // ---------------------------------------------------------------- re-check: a reverting feed and the instant cap
@@ -283,7 +288,7 @@ contract SleeveListingTest is System {
         params.lowerCap(two, m / 100 - 1);
         assertEq(params.cap(two), m / 100 - 1);
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
         params.lowerCap(two, (m / 100 - 1) / 100 - 1);
     }
 
@@ -296,9 +301,9 @@ contract SleeveListingTest is System {
             _risk(1.5e18, 1_000_000e18)
         );
         vm.prank(governor);
-        params.propose(add);
+        Gov.tlOf(address(params)).queue(address(params), add);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        params.applyPending(params.ADD_ILK());
+        Gov.exec(address(params), params.ADD_ILK());
         spot.set(2000e18);
         MockFeed(address(params.config(ilk).median)).set(2000e18);
     }
@@ -328,35 +333,36 @@ contract SleeveListingTest is System {
         vm.mockCallRevert(address(c.median), abi.encodeWithSelector(IFeed.latestValue.selector), "feed down");
         uint8 k = params.SET_CAP();
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, ETH, uint256(2_001e18)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, ETH, uint256(2_001e18)));
         vm.prank(governor);
-        params.propose(abi.encode(k, ETH, uint256(2_000e18)));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, ETH, uint256(2_000e18)));
     }
 
     /// Second re-check: the instant disable cancels a pending re-list of that type, or anyone's applyPending turns the bid on.
     function test_R2_disableCancelsPendingRelist() public {
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.startPrank(governor);
+        Gov.clear(address(params));
         params.disableSleeveIlk(SIMD, true);
-        params.propose(abi.encode(k, SIMD, true, uint128(0), uint128(1e27), uint128(1e22)));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, SIMD, true, uint128(0), uint128(1e27), uint128(1e22)));
+        Gov.clear(address(params));
         params.disableSleeveIlk(SIMD, true); // the incident
         vm.stopPrank();
-        (, uint256 eta) = params.pendingOf(k);
+        (, uint256 eta) = Gov.pendingOf(address(params), k);
         assertEq(eta, 0, "cancelled");
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.prank(makeAddr("anyone"));
-        vm.expectRevert(GovernedByKind.NothingPending.selector);
-        params.applyPending(k);
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Gov.exec(address(params), k);
     }
 
     function test_R2_disableLeavesAnotherTypesListing() public {
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.startPrank(governor);
-        params.propose(abi.encode(k, WBTC, false, uint128(0), uint128(1e27), uint128(1e22)));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, WBTC, false, uint128(0), uint128(1e27), uint128(1e22)));
         params.disableSleeveIlk(ETH, false);
         vm.stopPrank();
-        (, uint256 eta) = params.pendingOf(k);
+        (, uint256 eta) = Gov.pendingOf(address(params), k);
         assertGt(eta, 0, "another type's listing stays");
     }
 
@@ -380,7 +386,7 @@ contract SleeveListingTest is System {
         );
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector); // vested 3,000 would give 9,000 of room; net of the loss ~300
-        params.propose(abi.encode(k, LATE, true, uint128(500e18), uint128(2e8), uint128(0)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector); // vested 3,000 would give 9,000 of room; net of the loss ~300
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, LATE, true, uint128(500e18), uint128(2e8), uint128(0)));
     }
 }

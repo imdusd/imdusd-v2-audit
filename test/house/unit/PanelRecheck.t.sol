@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {BackstopCommon} from "../../../src/common/BackstopCommon.sol";
+import {ParametersCommon} from "../../../src/common/ParametersCommon.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {LiqBase} from "./panel/LiqBase.sol";
 import {Backstop} from "../../../src/house/backstop/Backstop.sol";
 import {ParametersBase} from "../../../src/house/ParametersBase.sol";
-import {GovernedByKind} from "../../../src/GovernedByKind.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {Governed} from "../../../src/Governed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {Pricer} from "../../../src/house/Pricer.sol";
 import {MockFeed} from "../utils/Mocks.sol";
 import {console2} from "forge-std/console2.sol";
-import {PositionNFT} from "../../../src/house/PositionNFT.sol";
+import {PositionNFT} from "../../../src/PositionNFT.sol";
+import {Gov} from "../../utils/Gov.sol";
+import {Timelock} from "../../../src/gov/Timelock.sol";
 
 /// @notice Re-check regressions that need the real Ledger, Liquidator, Treasury, Pricer and sleeves together.
 contract RecheckWipeTest is LiqBase {
@@ -55,12 +59,11 @@ contract RecheckWipeTest is LiqBase {
     function _retire(bool isEdge, address token, bool on) private {
         uint8 k = params.RETIRE_SLEEVE_TOKEN();
         vm.prank(governor);
-        params.propose(abi.encode(k, isEdge, token, on));
-        vm.expectPartialRevert(GovernedByKind.TooEarly.selector);
-        params.applyPending(k);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, isEdge, token, on));
+        vm.expectPartialRevert(Timelock.TooEarly.selector);
+        Gov.exec(address(params), k);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.prank(makeAddr("anyone"));
-        params.applyPending(k);
+        Gov.execNotBy(makeAddr("anyone"), address(params), k);
     }
 
     /// The reviewer's F4 on the deployed wiring: the sleeve holds WETH from a bid and the type's feed dies. Conversions wait
@@ -80,10 +83,10 @@ contract RecheckWipeTest is LiqBase {
         blue.realize(carol);
         assertEq(blue.balanceOf(carol), 0, "fails closed while not retired");
 
-        vm.expectRevert(Backstop.Unauthorized.selector);
+        vm.expectRevert(BackstopCommon.Unauthorized.selector);
         blue.retire(address(weth), true); // nobody calls it directly
         vm.prank(governor);
-        vm.expectRevert(Backstop.Unauthorized.selector);
+        vm.expectRevert(BackstopCommon.Unauthorized.selector);
         blue.retire(address(weth), true);
 
         _retire(false, address(weth), true);
@@ -119,13 +122,13 @@ contract RecheckWipeTest is LiqBase {
     function test_retireValidation() public {
         uint8 k = params.RETIRE_SLEEVE_TOKEN();
         vm.startPrank(governor);
-        vm.expectRevert(ParametersBase.BadConfig.selector);
-        params.propose(abi.encode(k, false, address(simd), true)); // held by the edge sleeve, not blue
-        vm.expectRevert(ParametersBase.BadConfig.selector);
-        params.propose(abi.encode(k, true, address(weth), true));
+        vm.expectRevert(ParametersCommon.BadConfig.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, false, address(simd), true)); // held by the edge sleeve, not blue
+        vm.expectRevert(ParametersCommon.BadConfig.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, true, address(weth), true));
         vm.stopPrank();
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
-        params.propose(abi.encode(k, false, address(weth), true));
+        vm.expectRevert(Governed.NotGovernor.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, false, address(weth), true));
         _retire(true, address(simd), true);
         assertTrue(edge.retired(address(simd)));
         assertFalse(blue.retired(address(simd)));
@@ -135,11 +138,11 @@ contract RecheckWipeTest is LiqBase {
     function test_R2_retireRefusedWhilePriced() public {
         uint8 k = params.RETIRE_SLEEVE_TOKEN();
         vm.prank(governor);
-        params.propose(abi.encode(k, false, address(weth), true));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, false, address(weth), true));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         _refresh(); // the feed came back
-        vm.expectRevert(Backstop.StillPriced.selector);
-        params.applyPending(k);
+        vm.expectRevert(BackstopCommon.StillPriced.selector);
+        Gov.exec(address(params), k);
         assertFalse(blue.retired(address(weth)));
     }
 
@@ -206,12 +209,10 @@ contract RecheckWipeTest is LiqBase {
         items[0] = abi.encode(k, false, address(weth), true);
         uint8 b = params.BATCH();
         vm.startPrank(governor);
-        params.propose(abi.encode(b, items));
-        vm.expectRevert(GovernedByKind.ProposalPending.selector);
-        params.propose(items[0]);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(b, items));
         vm.stopPrank();
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        params.applyPending(b);
+        Gov.exec(address(params), b);
         assertTrue(blue.retired(address(weth)));
     }
 }

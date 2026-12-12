@@ -10,7 +10,9 @@ import os, sys
 HB = "src/house/backstop/Backstop.sol"
 SF = "src/house/feeds/SeatFeed.sol"
 SJ = "src/house/seats/SeatJoin.sol"
-HN = "src/house/PositionNFT.sol"
+# shared with the core (the structure pass: one Ledger)
+BC = "src/common/BackstopCommon.sol"
+PN = "src/PositionNFT.sol"
 ROWS = [
     # ---- first loss: the wait, the window, FR1
     # Goal-2 M05-1/2/3: ONE writer of the wait, `noteOwed`, called after every change to owedBadDebt.
@@ -21,9 +23,9 @@ ROWS = [
     ("G2 M05 the chain gap is half a window", HB, "        if (since >= uint256(owedEndedAt) + CLAIM_WINDOW) owedStartedAt", "        if (since >= uint256(owedEndedAt) + CLAIM_WINDOW / 2) owedStartedAt", 'test_modelSeeds'),
     ("G2 M05-2 the wait start moves while a wait is open", HB, "            if (since == 0) owedSince = uint64(block.timestamp);\n", "            owedSince = uint64(block.timestamp);\n", 'test_M05_2_twoTypeChainKeepsItsStart|test_modelSeeds'),
     ("HEFL-1 a request lapsed before the wait is revived", HB, " && owedStartedAt < end && ended + CLAIM_WINDOW > end)", " && ended + CLAIM_WINDOW > end)", 'test_HEFL1_onlyRequestsTheWaitHeldGetTheWindow|test_modelSeeds'),
-    ("G2 M05 a re-listing opens no wait", HB, "            noteOwed(); // a re-listed type's booked bad debt counts again (goal-2 M05)\n", "", 'test_waitOpenedByAStrangersRelisting|test_modelSeeds'),
-    ("G2 M05 a disable ends no wait", HB, "        noteOwed(); // goal-2 M05: a disabled type's bad debt is the Treasury's: it no longer holds withdrawals", "", 'test_waitEndedByTheSafesDisable|test_modelSeeds'),
-    ("W7 L6 no claim window over the wait", HB, "        if (ended >= uint256(r.at) + QUEUE && owedStartedAt < end && ended + CLAIM_WINDOW > end) end = ended + CLAIM_WINDOW;\n", "", 'test_L6_aMaturedRequestDoesNotLapseDuringTheWait|testFuzz_FR_L6_realWaitStillKeepsTheRequest|test_HEFL1_onlyRequestsTheWaitHeldGetTheWindow'),
+    ("G2 M05 a re-listing opens no wait", HB, '        noteOwed(); // goal-2 M05: a (re-)listed type with booked bad debt opens a wait\n', '', 'test_waitOpenedByAStrangersRelisting|test_modelSeeds'),
+    ("G2 M05 a disable ends no wait", HB, '    function _listingChanged() internal override {\n        noteOwed();', '    function _listingChanged() internal override {', 'test_waitEndedByTheSafesDisable|test_modelSeeds'),
+    ("W7 L6 no claim window over the wait", HB, '        if (ended >= matured && owedStartedAt < end && ended + CLAIM_WINDOW > end) end = ended + CLAIM_WINDOW;\n', '', 'test_L6_aMaturedRequestDoesNotLapseDuringTheWait|testFuzz_FR_L6_realWaitStillKeepsTheRequest|test_HEFL1_onlyRequestsTheWaitHeldGetTheWindow'),
     # EQUIVALENT, not a row: dropping `ended >= r.at + QUEUE &&` (ended + CLAIM_WINDOW > r.at + QUEUE + CLAIM_WINDOW already
     # implies it). Mutated instead: the window over the wait is a full CLAIM_WINDOW.
     ("W7 L6 the window over the wait is half a window", HB, ") end = ended + CLAIM_WINDOW;", ") end = ended + CLAIM_WINDOW / 2;", "testFuzz_FR_L6_realWaitStillKeepsTheRequest"),
@@ -37,7 +39,7 @@ ROWS = [
     ("HEFL-2 an unpriced held token is skipped", HB, "                revert FirstLossOwed();\n            }", "                continue;\n            }", 'test_HEFL2_unpricedWaitsUntilRetired|testFuzz_HEFL2_waitSurvivesAStaleLeg|test_deadFeedWaitsUnlessRetired'),
     ("HEFL-2 a retired token still waits", HB, "                if (_stillRetired(t) || Math.mulDiv(c, lastHigh[t], 1e18) < DUST_VALUE) continue;", "                if (Math.mulDiv(c, lastHigh[t], 1e18) < DUST_VALUE) continue;", 'test_HEFL2_unpricedWaitsUntilRetired'),
     ("HEFL-2 dust waits too", HB, "                if (_stillRetired(t) || Math.mulDiv(c, lastHigh[t], 1e18) < DUST_VALUE) continue;", "                if (_stillRetired(t)) continue;", 'test_HEFL2_dustIsSkipped'),
-    ("CBS-2 house dust reference refreshed only when a bucket converts", HB, "            if (good && high != 0) lastHigh[tokens[i]] = high;\n        }\n        uint256 h = openHead;", "            if (good && high != 0 && openHead != openDays.length && openDays[openHead] + 2 <= today) lastHigh[tokens[i]] = high;\n        }\n        uint256 h = openHead;", 'test_CBS2_depositRefreshesLastHigh'),
+    ("CBS-2 house dust reference refreshed only when a bucket converts", BC, "            if (good && high != 0) lastHigh[tokens[i]] = high;\n        }\n        uint256 h = openHead;", "            if (good && high != 0 && openHead != openDays.length && openDays[openHead] + 2 <= today) lastHigh[tokens[i]] = high;\n        }\n        uint256 h = openHead;", 'test_CBS2_depositRefreshesLastHigh'),
     ("in kind rounds the give down", HB, "uint256 give = Math.mulDiv(rest, 1e18, low, Math.Rounding.Ceil);", "uint256 give = Math.mulDiv(rest, 1e18, low);", 'test_inKindCoversTheRestAtTheLowAndStopsOncePaid'),
     ("in kind keeps the books' collateral", HB, "            coll[t] = c - give;\n", "", 'invariant_claimsEqualAssets'),
     ("in kind pays every token in full", HB, "            rest = value < rest ? rest - value : 0;", "            value;", 'test_inKindCoversTheRestAtTheLowAndStopsOncePaid'),
@@ -45,15 +47,15 @@ ROWS = [
     ("the cover reaches under the floor", HB, "        uint256 amount = Math.min(bad, room);", "        uint256 amount = Math.min(bad, a); room;", 'test_coverStopsAtTheFloor'),
     ("M2 netVested does not net the owed loss", HB, "        a -= Math.min(owed, a - f);", "        owed;", 'test_M2_conversionNetsBookedBadDebt'),
     ("owedBadDebt counts a disabled type", HB, "            if (!ilks[ilk].on) continue; // a disabled type's losses", "            // a disabled type's losses", 'test_M2_disabledTypeNotNetted'),
-    ("convert prices new money over an owed loss", HB, "        if (!ok || _lossOverRoom()) return;", "        if (!ok) return;", 'test_RD_recapEatenByResidualBadDebt|test_V3_recapIntoAnOpenHole'),
+    ("convert prices new money over an owed loss", BC, '        if (!ok || _lossBlocks()) return;', '        if (!ok) return;', 'test_RD_recapEatenByResidualBadDebt|test_V3_recapIntoAnOpenHole'),
     # ---- standing bid, exits, sale
-    ("bid past the room", HB, "        if (spent > room) revert OverRoom();", "", 'test_bidOverRoomReverts'),
-    ("bid at any price", HB, "if (!ok || Math.mulDiv(received, low, 1e18, Math.Rounding.Ceil) < spent) revert BadPrice();", "if (!ok) revert BadPrice();", 'test_bidAtALossReverts'),
-    ("bid misses an imdUSD outflow", HB, "if (collAfter < collBefore || usdAfter + repaid < usdBefore) revert OverRoom();", "if (collAfter < collBefore) revert OverRoom();", 'test_closeRejectsUnderReportedBurn'),
+    ("bid past the room", BC, "        if (spent > room) revert OverRoom();", "", 'test_bidOverRoomReverts'),
+    ("bid at any price", BC, "if (!ok || Math.mulDiv(received, low, 1e18, Math.Rounding.Ceil) < spent) revert BadPrice();", "if (!ok) revert BadPrice();", 'test_bidAtALossReverts'),
+    ("bid misses an imdUSD outflow", BC, "if (collAfter < collBefore || usdAfter + repaid < usdBefore) revert OverRoom();", "if (collAfter < collBefore) revert OverRoom();", 'test_closeRejectsUnderReportedBurn'),
     # EQUIVALENT, not a row: withdraw paying `vested()` instead of `netVested()`: D2 refuses a withdrawal while any first
     # loss is owed (owedBadDebt() != 0), and with nothing owed the two are equal (the D2 row is the binding line).
-    ("withdraw without the queue", HB, "if (r.shares == 0 || block.timestamp < uint256(r.at) + QUEUE) revert NotReady();", "if (r.shares == 0) revert NotReady();", 'test_withdrawBeforeQueueReverts'),
-    ("an unsent exit is lost", HB, "            unsent[msg.sender][tokens[i]] += collOut[i]; // a paused", "            // a paused", 'test_M3_blockedTokenNeverBlocksTheRest|test_M3_pausedTokenAndBlockedReceiver'),
+    ("withdraw without the queue", BC, "if (r.shares == 0 || block.timestamp < uint256(r.at) + QUEUE) revert NotReady();", "if (r.shares == 0) revert NotReady();", 'test_withdrawBeforeQueueReverts'),
+    ("an unsent exit is lost", BC, "            unsent[msg.sender][tokens[i]] += collOut[i]; // a paused", "            // a paused", 'test_M3_blockedTokenNeverBlocksTheRest|test_M3_pausedTokenAndBlockedReceiver'),
     ("edge capacity ignores the owed loss", HB, "Math.max(EDGE_MULTIPLE * netVested(), bootstrap(ilk))", "Math.max(EDGE_MULTIPLE * vested(), bootstrap(ilk))", 'test_M2_exitBeforeCoverTakesItsShare'),
     ("sale past the limit", HB, "        if (amount > level) revert SaleLimit();\n", "", 'test_sellRateLimited'),
     ("sale at any price (no slippage floor)", HB, "if (got < minOut || got < floorOut) revert SaleShort();", "if (got < minOut) revert SaleShort();", 'test_sellRespectsLimitAndPrice'),
@@ -90,11 +92,11 @@ ROWS = [
     ("G2 SFJ-2 the fall bound rounds down", SF, "        return Math.mulDiv(base, 10_000 - MAX_FALL_PER_UPDATE_BPS, 10_000, Math.Rounding.Ceil);",
      "        return Math.mulDiv(base, 10_000 - MAX_FALL_PER_UPDATE_BPS, 10_000);",
      "test_SFJ2_smallFigureFallsAtMost20Percent|test_SFJ2_figureOneDoesNotFallToZero|testFuzz_SFJ2_eachNewAttestationFallsAtMost20Percent"),
-    ("GoalE TA-1 house permit binds no epoch", HN, "keccak256(abi.encode(PERMIT_TYPEHASH, owner, id, operator, mask, _useNonce(owner), deadline, epochOf[id]));",
+    ("GoalE TA-1 house permit binds no epoch", PN, "keccak256(abi.encode(PERMIT_TYPEHASH, owner, id, operator, mask, _useNonce(owner), deadline, epochOf[id]));",
      "keccak256(abi.encode(PERMIT_TYPEHASH, owner, id, operator, mask, _useNonce(owner), deadline, 0));", "test_TA1_preSalePermitDoesNotRevive"),
-    ("GoalE TA-1 house BorrowFor binds no epoch", HN, "_useNonce(owner), deadline, epochOf[id])\n", "_useNonce(owner), deadline, 0)\n",
+    ("GoalE TA-1 house BorrowFor binds no epoch", PN, "_useNonce(owner), deadline, epochOf[id])\n", "_useNonce(owner), deadline, 0)\n",
      "test_TA1_preSaleBorrowForDoesNotRevive"),
-    ("GoalE TA-1 house OpenFor binds no epoch", HN, "                epochOf[IPositionLedger(ledger).positionId(owner, ilk, salt)]\n", "                0\n",
+    ("GoalE TA-1 house OpenFor binds no epoch", PN, "                epochOf[IPositionLedger(ledger).positionId(owner, ilk, salt)]\n", "                0\n",
      "test_TA1_preSaleOpenForDoesNotRevive"),
 ]
 

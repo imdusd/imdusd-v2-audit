@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
 import "forge-std/Test.sol";
 import {ImdUSD} from "../../src/ImdUSD.sol";
 import {MinterHub} from "../../src/hub/MinterHub.sol";
 import {LedgerBase} from "../../src/LedgerBase.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {HubBase} from "../utils/HubBase.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract W6Stub {}
 
@@ -41,7 +43,7 @@ contract W6Spoke {
             hub.mint(address(this), a);
             usd.transfer(address(hub), a);
         }
-        hub.applyPending(kind);
+        Gov.exec(address(hub), kind);
         hub.reportLoss(a);
     }
 }
@@ -65,7 +67,7 @@ contract AuditW6JudgeHubTest is Test {
     function setUp() public {
         vm.warp(1_800_000_000);
         usd = new ImdUSD(address(this), 1_000_000e18, address(0));
-        hub = new MinterHub(usd, gov, treasury, 1_000_000e18, FLOOR, FLOOR, MULT);
+        hub = new MinterHub(usd, Gov.tl(gov), treasury, 1_000_000e18, FLOOR, FLOOR, MULT);
         usd.wire(address(new W6Stub()), address(hub), address(new W6Stub()));
         stable = new W6Spoke(hub);
         exotic = new W6Spoke(hub);
@@ -73,9 +75,9 @@ contract AuditW6JudgeHubTest is Test {
         rows[0] = MinterHub.NewSpoke(address(stable), 300_000e18, false, 0);
         rows[1] = MinterHub.NewSpoke(address(exotic), 100_000e18, true, 0);
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x10), rows));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), rows));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        hub.applyPending(0x10);
+        Gov.exec(address(hub), 0x10);
     }
 
     function _ceiling() internal view returns (uint256) {
@@ -87,12 +89,12 @@ contract AuditW6JudgeHubTest is Test {
         stable.mint(address(stable), 100_000e18);
         stable.pay(50_000e18); // reserve 50k: ceiling 100k + 3 x 50k = 250k
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x01), uint128(250_000e18)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x01), uint128(250_000e18)));
         stable.report(50_000e18); // in the 48 h a loss takes the reserve: ceiling back to 100k
         assertEq(hub.reserve(), 0);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.applyPending(0x01);
+        Gov.exec(address(hub), 0x01);
         uint256 held = usd.balanceOf(address(exotic));
         try exotic.roundTrip(50_000e18, 0x01) {} catch {}
         assertEq(usd.balanceOf(address(exotic)), held, "the spoke paid nothing");
@@ -105,7 +107,7 @@ contract AuditW6JudgeHubTest is Test {
         stable.mint(address(stable), 100_000e18);
         stable.pay(50_000e18);
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x03), uint256(40_000e18)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x03), uint256(40_000e18)));
         stable.report(50_000e18); // the reserve paid a loss: reserve 0
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         try exotic.roundTrip(40_000e18, 0x03) {} catch {}
@@ -118,20 +120,19 @@ contract AuditW6JudgeHubTest is Test {
         stable.mint(address(stable), 200_000e18);
         stable.pay(50_000e18);
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x01), uint128(250_000e18)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x01), uint128(250_000e18)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.prank(address(0xCAFE));
-        hub.applyPending(0x01);
+        Gov.execNotBy(address(0xCAFE), address(hub), 0x01);
         assertEq(hub.exoticCap(), 250_000e18);
         // A second raise proposed with reserve 50k; the reserve dips to 20k and is topped back up before apply.
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x01), uint128(250_000e18)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x01), uint128(250_000e18)));
         stable.report(30_000e18); // reserve 20k
         stable.pay(30_000e18); // back to 50k
         assertEq(hub.reserve(), 50_000e18);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.applyPending(0x01); // judged against 20k: ceiling 160k < 250k
+        Gov.exec(address(hub), 0x01); // judged against 20k: ceiling 160k < 250k
     }
 
     /// J0: a RELEASE_RESERVE applied inside a pending raise's 48 h lowers the mark too; refilling the reserve before the
@@ -140,14 +141,14 @@ contract AuditW6JudgeHubTest is Test {
         stable.mint(address(stable), 200_000e18);
         stable.pay(50_000e18);
         vm.startPrank(gov);
-        hub.propose(abi.encode(uint8(0x01), uint128(250_000e18)));
-        hub.propose(abi.encode(uint8(0x03), uint256(50_000e18)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x01), uint128(250_000e18)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x03), uint256(50_000e18)));
         vm.stopPrank();
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        hub.applyPending(0x03); // the reserve goes to the Treasury
+        Gov.exec(address(hub), 0x03); // the reserve goes to the Treasury
         stable.pay(50_000e18); // and comes back before the raise applies
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.applyPending(0x01);
+        Gov.exec(address(hub), 0x01);
     }
 
     /// J1, the judge's proof (P9): a spoke cannot mint into the hub.
@@ -166,12 +167,11 @@ contract AuditW6JudgeHubTest is Test {
         vm.prank(gov);
         hub.freeze(0);
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x30)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x30)));
         stable.report(100e18);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.prank(address(0xCAFE));
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.applyPending(0x30);
+        Gov.exec(address(hub), 0x30);
     }
 
     /// J2, the judge's proof: a loss the reserve paid (covered_s) keeps the row frozen; once it is paid back UNFREEZE applies.
@@ -182,20 +182,19 @@ contract AuditW6JudgeHubTest is Test {
         vm.prank(gov);
         hub.freeze(0);
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x30)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x30)));
         stable.report(100e18); // the reserve burns 100: bad_0 -> covered_0
         (uint256 owed,) = hub.lossOf(address(stable));
         assertEq(owed, 100e18, "the row still owes its reported loss");
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.prank(address(0xCAFE));
-        try hub.applyPending(0x30) {} catch {}
+        Gov.asGov(address(hub)); try Gov.tlOf(address(hub)).execute(Gov.idOf(address(hub), 0x30)) {} catch {}
         (,, bool frozen,,,,,,) = hub.rows(0);
         assertTrue(frozen, "a row with an unpaid reported loss (covered_s) was unfrozen by a stranger");
         // Paid back into the reserve: the same matured UNFREEZE applies.
         deal(address(usd), address(this), 100e18, true);
         usd.approve(address(hub), 100e18);
         hub.repayReserve(0, 100e18);
-        hub.applyPending(0x30); // the refused apply kept its slot: applies now
+        Gov.exec(address(hub), 0x30); // the refused apply kept its slot: applies now
 
         (,, frozen,,,,,,) = hub.rows(0);
         assertFalse(frozen);
@@ -213,9 +212,9 @@ contract AuditW6JudgeHubBrakeTest is HubBase {
         _borrow(alice, 100e18, 100_000e18);
         uint8 k = params.SET_EXOTIC_MARGIN();
         vm.prank(governor);
-        params.propose(abi.encode(k, MARGIN));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, MARGIN));
         _pass(48 hours);
-        params.applyPending(k);
+        Gov.exec(address(params), k);
         house.mint(address(house), 50_000e18);
         mod.mint(address(mod), 50_000e18);
         _pass(3 hours); // the supply has stood for more than a whole bucket
@@ -231,7 +230,7 @@ contract AuditW6JudgeHubBrakeTest is HubBase {
         try ledger.open(ETH, uint256(keccak256(abi.encode(vm.getBlockTimestamp(), gasleft()))), Adjust(int256(10e18), int256(1_000e18), 0.05e18, p, n, false, type(uint256).max, address(0))) {
             ok = true;
         } catch (bytes memory err) {
-            assertEq(bytes4(err), LedgerBase.Braked.selector, "only the brake refuses");
+            assertEq(bytes4(err), LedgerCommon.Braked.selector, "only the brake refuses");
         }
     }
 

@@ -14,7 +14,8 @@ interface IBackstop {
 
     /// @notice Liquidator only: book the bid. `repaid` is what `Ledger.liquidatePosition` returned as repaid (the imdUSD
     /// it burned from this sleeve). Reverts unless repaid <= the room at open, the sleeve's imdUSD fell by no more than
-    /// `repaid` (anything that arrived meanwhile is an arrival and streams), and the collateral received is worth at least `repaid` at the type's low price.
+    /// `repaid` (anything that arrived meanwhile, e.g. the house edge premium paid inside the Ledger's accrual, is an arrival and
+    /// streams), and the collateral received is worth at least `repaid` at the type's low price.
     function closeBid(bytes32 ilk, uint256 repaid) external returns (uint256 spent, uint256 received);
 }
 

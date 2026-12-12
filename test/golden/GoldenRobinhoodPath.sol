@@ -108,7 +108,7 @@ library GoldenRobinhoodPath {
 
     /// @notice ImdBridge.SET_DELAY for the path from `srcEid`, at the launch values.
     function delaySettings(uint32 srcEid) internal pure returns (bytes memory) {
-        return abi.encode(uint8(15), srcEid, INSTANT_CAP, CLAIM_DELAY, QUEUE_BREAKER, uint256(0), uint256(0)); // no cutoff; version 0: a fresh path
+        return abi.encode(uint8(15), srcEid, INSTANT_CAP, CLAIM_DELAY, QUEUE_BREAKER, uint256(0)); // no cutoff
     }
 
     /// @notice 4663's whole launch BATCH for the mainnet path: SET_PATH, the delay settings, both library pins, then the

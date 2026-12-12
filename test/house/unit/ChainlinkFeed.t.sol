@@ -2,7 +2,7 @@
 pragma solidity 0.8.38;
 
 import {Test} from "forge-std/Test.sol";
-import {ChainlinkFeed} from "../../../src/house/feeds/ChainlinkFeed.sol";
+import {ChainlinkFeed} from "../../../src/feeds/ChainlinkFeed.sol";
 import {MockLiveAggregator} from "../utils/Mocks.sol";
 
 /// @dev The shape of Chainlink's EACAggregatorProxy -> OCR aggregator pair: the proxy answers `latestRoundData` and names

@@ -7,6 +7,7 @@ import {StockOracle} from "../../src/stocks/StockOracle.sol";
 import {RobinhoodConfig} from "../../script/DeployConfig.sol";
 import {MockStockRegistry, MockStockToken} from "./StockMocks.sol";
 import {MockPhasedFeed, MockDecimals} from "./StockOracleMocks.sol";
+import {Gov} from "./Gov.sol";
 
 /// @notice One mock stock token, feed and calendar with two design-S oracles on them, `o` (SESSION_ROUNDS off) and `oS`
 /// (SESSION_ROUNDS on), JUMP 5%, and the week of Fri 2026-10-16 to Wed 2026-10-21 (EDT, no holiday) as named instants.
@@ -44,7 +45,7 @@ abstract contract StockOracleBase is Test {
 
     function _deploy() internal {
         (uint32[] memory closed, uint32[] memory early) = RobinhoodConfig.nyse2026to2028();
-        cal = new MarketCalendar2(governor, closed, early);
+        cal = new MarketCalendar2(Gov.tl(governor), closed, early);
         FRI = cal.daysFromCivil(2026, 10, 16);
         friOpen = FRI * 1 days + 13 hours + 30 minutes;
         friClose = FRI * 1 days + 20 hours;

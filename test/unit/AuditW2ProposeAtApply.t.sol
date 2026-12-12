@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {ParametersCommon} from "src/common/ParametersCommon.sol";
 import {Modules} from "test/utils/Modules.sol";
 import "forge-std/Test.sol";
 import {Parameters} from "src/Parameters.sol";
 import {ParametersBase} from "src/ParametersBase.sol";
 import {IFeed} from "src/interfaces/IFeed.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract PaStub {}
 
@@ -62,12 +64,12 @@ contract AuditW2ProposeAtApplyTest is Test {
         (items[0], items[1]) = (add, add);
         uint8 b = params.BATCH();
         vm.prank(gov);
-        vm.expectRevert(ParametersBase.BadConfig.selector);
-        params.propose(abi.encode(b, items));
+        vm.expectRevert(ParametersCommon.BadConfig.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(b, items));
         // One of them alone is fine.
         bytes[] memory one = new bytes[](1);
         one[0] = add;
         vm.prank(gov);
-        params.propose(abi.encode(b, one));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(b, one));
     }
 }

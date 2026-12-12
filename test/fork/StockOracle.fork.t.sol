@@ -10,6 +10,7 @@ import {MarketCalendar2} from "../../src/stocks/MarketCalendar2.sol";
 import {StockOracle} from "../../src/stocks/StockOracle.sol";
 import {RobinhoodConfig, StocksConfig} from "../../script/DeployConfig.sol";
 import {MockERC20} from "../utils/Mocks.sol";
+import {Gov} from "../utils/Gov.sol";
 
 interface IIssuerToken {
     function pause() external;
@@ -75,7 +76,7 @@ contract StockOracleForkTest is Test {
         forked = true;
         realNow = vm.getBlockTimestamp();
         (uint32[] memory closed, uint32[] memory early) = RobinhoodConfig.nyse2026to2028();
-        cal = new MarketCalendar2(governor, closed, early);
+        cal = new MarketCalendar2(Gov.tl(governor), closed, early);
         imdUSD = new MockERC20("imdUSD", 18);
         oracle = _oracle(NVDA, CL_NVDA, false, 500);
         mp = MarketParams(address(imdUSD), NVDA, address(oracle), IRM, LLTV);

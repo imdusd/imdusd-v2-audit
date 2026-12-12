@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {ParametersCommon} from "src/common/ParametersCommon.sol";
 import {Modules} from "test/house/utils/Modules.sol";
 import "forge-std/Test.sol";
 import {Parameters} from "src/house/Parameters.sol";
 import {ParametersBase} from "src/house/ParametersBase.sol";
-import {IFeed} from "src/house/interfaces/IFeed.sol";
+import {IFeed} from "src/interfaces/IFeed.sol";
+import {Gov} from "../../utils/Gov.sol";
+import {Timelock} from "../../../src/gov/Timelock.sol";
 
 contract PbStub {}
 
@@ -81,15 +84,15 @@ contract ProofBatchAfterWaitingItemTest is Test {
         bytes memory batch = abi.encode(b, items);
 
         vm.prank(gov);
-        (bool accepted,) = address(params).call(abi.encodeCall(params.propose, (batch)));
+        (bool accepted,) = address(Gov.tlOf(address(params))).call(abi.encodeCall(Timelock.queue, (address(params), batch)));
         if (accepted) {
             // The depth arrives, the delay runs: the batch still cannot apply, ever. The SAME dry run, re-run at apply with
             // the depth present, now reaches item 3, finds it passes alone, and refuses the batch (BadConfig).
             depth.set(10_000e18);
-            vm.warp(block.timestamp + params.TIMELOCK());
-            vm.expectRevert(ParametersBase.BadConfig.selector);
-            params.applyPending(b);
-            assertTrue(params.locked() & (1 << params.ADD_ILK()) != 0, "ADD_ILK stays locked until the Safe cancels");
+            vm.warp(block.timestamp + (48 hours));
+            vm.expectRevert(ParametersCommon.BadConfig.selector);
+            Gov.exec(address(params), b);
+            assertTrue(Gov.kinds(address(params)) & (1 << b) != 0, "the batch stays queued until the Safe cancels it (or it expires)");
         }
         assertFalse(accepted, "a batch whose third item fails only because of its first was accepted at propose");
     }
@@ -125,14 +128,14 @@ contract AuditW3BatchPropertyTest is ProofBatchAfterWaitingItemTest {
         bytes memory batch = abi.encode(b, items);
         vm.prank(gov);
         uint256 g = gasleft();
-        (bool accepted,) = address(params).call{gas: EIP_7825_TX_GAS_CAP}(abi.encodeCall(params.propose, (batch)));
+        (bool accepted,) = address(Gov.tlOf(address(params))).call{gas: EIP_7825_TX_GAS_CAP}(abi.encodeCall(Timelock.queue, (address(params), batch)));
         uint256 used = g - gasleft();
         assertEq(accepted, !dup, "accepted iff no item is broken by an earlier one");
         if (accepted) {
             assertLe(used, EIP_7825_TX_GAS_CAP, "propose fits one transaction");
             depth.set(10_000e18);
-            vm.warp(block.timestamp + params.TIMELOCK());
-            params.applyPending(b); // applies once the waiting state has arrived
+            vm.warp(block.timestamp + (48 hours));
+            Gov.exec(address(params), b); // applies once the waiting state has arrived
         }
     }
 
@@ -150,7 +153,7 @@ contract AuditW3BatchPropertyTest is ProofBatchAfterWaitingItemTest {
             bytes memory batch = abi.encode(params.BATCH(), items);
             vm.prank(gov);
             uint256 g = gasleft();
-            params.propose(batch);
+            Gov.tlOf(address(params)).queue(address(params), batch);
             uint256 used = g - gasleft();
             emit log_named_uint("propose gas, waiting item at", w);
             emit log_named_uint("  gas", used);

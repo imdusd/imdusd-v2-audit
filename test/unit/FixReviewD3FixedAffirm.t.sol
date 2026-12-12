@@ -3,6 +3,8 @@ pragma solidity 0.8.38;
 
 import {FixedBase} from "../utils/FixedBase.sol";
 import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 /// REGRESSION, a review before wave 7 (the review's proof passed before the fix). PROPERTIES:
 ///  (a) no stranger's `applyPending` can revert the Safe's affirm: the Safe affirms the numbers AFTER the apply
@@ -24,15 +26,15 @@ contract FixReviewD3FixedAffirmTest is FixedBase {
     /// borrower in her window extends.
     function test_D3_strangerApplyCannotRevertTheSafesAffirm() public {
         uint256 id = _open(alice, 100e18);
-        _gov(abi.encode(uint8(3), _limitsUp()));
         FixedLoans.Loan memory l = fl.loan(id);
+        vm.warp(l.expiry - fl.extendWindow() - 48 hours); // queued 48 h before her window (the Timelock's 7-day window)
+        _gov(abi.encode(uint8(3), _limitsUp()));
         vm.warp(l.expiry - fl.extendWindow());
         _affirm();
         // the Safe signs ONE call: affirm for the numbers after the apply it means to see
         bytes32 h = _hashOf(fl.lendPrice(), fl.terms(), _limitsUp());
         // a stranger applies first (or a signer does: the order does not matter)
-        vm.prank(stranger);
-        fl.applyPending(3);
+        Gov.execNotBy(stranger, address(fl), 3);
         vm.prank(governor);
         fl.affirm(h);
         vm.prank(alice);
@@ -48,8 +50,7 @@ contract FixReviewD3FixedAffirmTest is FixedBase {
         vm.prank(governor);
         vm.expectRevert(FixedLoans.ConfigChanged.selector);
         fl.affirm(h);
-        vm.prank(stranger);
-        fl.applyPending(3);
+        Gov.execNotBy(stranger, address(fl), 3);
         vm.prank(governor);
         fl.affirm(h);
         assertGt(fl.openRoom(), 0);
@@ -60,8 +61,7 @@ contract FixReviewD3FixedAffirmTest is FixedBase {
         bytes32 seen = fl.configHash(); // the Safe signs while the price is 0.7
         _gov(abi.encode(uint8(1), uint128(0.875e18)));
         _pass(48 hours);
-        vm.prank(stranger);
-        fl.applyPending(1);
+        Gov.execNotBy(stranger, address(fl), 1);
         vm.prank(governor);
         vm.expectRevert(FixedLoans.ConfigChanged.selector);
         fl.affirm(seen);
@@ -102,21 +102,20 @@ contract FixReviewD3FixedAffirmTest is FixedBase {
                 uint128 p = fl.lendPrice();
                 if (p != 0) {
                     vm.prank(governor);
-                    try fl.propose(abi.encode(uint8(1), uint128(uint256(p) * (10_001 + (r >> 8) % 2_499) / 10_000))) {} catch {}
+                    try Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(1), uint128(uint256(p) * (10_001 + (r >> 8) % 2_499) / 10_000))) {} catch {}
                 }
             } else if (act == 1) {
                 FixedLoans.Terms memory t = fl.terms();
                 t.feeBps = uint16(1 + (r >> 8) % 200);
                 vm.prank(governor);
-                try fl.propose(abi.encode(uint8(2), t)) {} catch {}
+                try Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(2), t)) {} catch {}
             } else if (act == 2) {
                 FixedLoans.Limits memory x = fl.limits();
                 x.dailyLimit += uint128((r >> 8) % 1_000e18);
                 vm.prank(governor);
-                try fl.propose(abi.encode(uint8(3), x)) {} catch {}
+                try Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(3), x)) {} catch {}
             } else if (act == 3) {
-                vm.prank(stranger);
-                try fl.applyPending(uint8(1 + (r >> 8) % 3)) {} catch {}
+                Gov.asGov(address(fl)); try Gov.tlOf(address(fl)).execute(Gov.idOf(address(fl), uint8(1 + (r >> 8) % 3))) {} catch {}
             } else if (act == 4) {
                 uint128 p = fl.lendPrice();
                 p -= uint128((r >> 8) % (p / 10 + 1));

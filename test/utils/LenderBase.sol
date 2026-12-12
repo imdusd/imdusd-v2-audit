@@ -13,6 +13,7 @@ import {IMorpho, MarketParams, Market, Position, Id} from "../../src/vendor/morp
 import {MockERC20} from "./Mocks.sol";
 import {TestSpoke} from "./HubKit.sol";
 import {MockMorpho, MockIrm, MockStockOracle} from "./MockMorpho.sol";
+import {Gov} from "./Gov.sol";
 
 contract HasCode {}
 
@@ -65,21 +66,21 @@ abstract contract LenderBase is Test {
     function setUp() public virtual {
         vm.warp(1_800_000_000);
         usd = new ImdUSD(address(this), 0, address(0));
-        hub = new MinterHub(usd, governor, treasury, TOTAL, EXOTIC, EXOTIC, 3);
+        hub = new MinterHub(usd, Gov.tl(governor), treasury, TOTAL, EXOTIC, EXOTIC, 3);
         usd.wire(address(new HasCode()), address(hub), address(new HasCode()));
         irm = new MockIrm();
         irm.set(uint256(0.1e18) / 365 days); // 10% a year
         mm = new MockMorpho(address(irm), feeTo);
         morpho = IMorpho(address(mm));
-        lender = new MorphoLender(morpho, IMinterHub(address(hub)), treasury, governor, address(irm), allocator, calendar, pulse);
+        lender = new MorphoLender(morpho, IMinterHub(address(hub)), treasury, Gov.tl(governor), address(irm), allocator, calendar, pulse);
         faucet = new TestSpoke(hub);
         MinterHub.NewSpoke[] memory list = new MinterHub.NewSpoke[](2);
         list[0] = MinterHub.NewSpoke(address(faucet), 1_000_000e18, false, 0);
         list[1] = MinterHub.NewSpoke(address(lender), LENDER_HUB_CAP, true, 2_000);
         vm.prank(governor);
-        hub.propose(abi.encode(uint8(0x10), list));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), list));
         _pass(48 hours);
-        hub.applyPending(0x10);
+        Gov.exec(address(hub), 0x10);
 
         seeder = new StockMarketSeeder(morpho);
         liq = new StockLiquidator(morpho, IMorphoLender(address(lender)), usd, operator, governor, treasury);
@@ -120,10 +121,9 @@ abstract contract LenderBase is Test {
 
     function _approve(MarketParams memory p, uint128 cap) internal {
         vm.prank(governor);
-        lender.propose(abi.encode(APPROVE, p, cap));
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(APPROVE, p, cap));
         _pass(48 hours);
-        vm.prank(stranger);
-        lender.applyPending(APPROVE);
+        Gov.execNotBy(stranger, address(lender), APPROVE);
     }
 
     function _pass(uint256 dt) internal {

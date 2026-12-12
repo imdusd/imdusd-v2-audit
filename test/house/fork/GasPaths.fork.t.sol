@@ -12,7 +12,7 @@ import {DepthSampler} from "../../../src/house/feeds/DepthSampler.sol";
 import {ImdDepth} from "../../../src/house/feeds/ImdDepth.sol";
 import {ProductFeed} from "../../../src/house/feeds/ProductFeed.sol";
 import {ProvenPoolPrice} from "../../../src/house/feeds/ProvenPoolPrice.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {DeployTypes, MainnetConfig} from "../../../script/house/DeployConfig.sol";
 import {ProvenPoolFixture as F} from "../fixtures/ProvenPoolFixture.sol";
 

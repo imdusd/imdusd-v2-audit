@@ -11,8 +11,8 @@ import {LzChains} from "./LzPaths.sol";
 /// governed by the mainnet Safe, its per-destination fee minted to the v2 Treasury. Not yet a minter: the Safe then proposes
 /// SET_BRIDGE on Parameters (48h) and opens the path with LzPaths.launchBatch(ETHEREUM, <remote>, <peer>) in
 /// one BATCH (48h: path, both library pins, executor + DVN config). The deployer holds no power over it.
-/// NO GUARDIAN: only the Safe pauses a path, holds one inbound message (72h, once per nonce) or voids a
-/// payload, all instant; unpause, release and unvoid are timelocked. The ops watcher holds no key: it alerts the signers when a
+/// NO GUARDIAN: only the Safe pauses a path or refuses an inbound payload (voidPayload, refuse), all
+/// instant; unpause, unvoid and unrefuse are timelocked. The ops watcher holds no key: it alerts the signers when a
 /// `Received` nonce has no `Sent` at the peer (cross-chain; netMinted() cannot show a forgery, audit wave 4).
 /// Paging the Safe signers from the watcher is an off-chain duty (not in this repository).
 ///

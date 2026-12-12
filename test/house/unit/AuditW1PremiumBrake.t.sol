@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../../src/common/LedgerCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {ParametersBase} from "../../../src/house/ParametersBase.sol";
 import {Ledger} from "../../../src/house/Ledger.sol";
 import {LedgerBase} from "../../../src/house/LedgerBase.sol";
-import {Join} from "../../../src/house/Join.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {Join} from "../../../src/Join.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";
 
 /// @dev Permissions panel proofs: each test encodes the property the code's own NatSpec claims and fails on this commit.
@@ -56,11 +57,11 @@ contract W1PbProofPermissionsTest is System {
         (uint256 hubBad,) = hub.lossOf(address(ledger));
         assertGt(hubBad, 0, "braked: the hub holds the house's loss (HOUSE brake, B8)");
         vm.prank(bob);
-        vm.expectPartialRevert(LedgerBase.Braked.selector);
+        vm.expectPartialRevert(LedgerCommon.Braked.selector);
         ledger.adjust(b, Adjust(0, 1, 0, 0, 0, false, type(uint256).max, address(0)));
         uint256 before = ledger.debtOf(b);
         vm.prank(bob);
-        vm.expectPartialRevert(LedgerBase.Braked.selector); // expected: Braked, as for any other new debt
+        vm.expectPartialRevert(LedgerCommon.Braked.selector); // expected: Braked, as for any other new debt
         ledger.setRate(b, 0.06e18, 0, 0);
         assertEq(ledger.debtOf(b), before, "no new debt while braked");
     }

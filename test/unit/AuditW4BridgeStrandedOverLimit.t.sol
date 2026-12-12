@@ -2,6 +2,7 @@
 pragma solidity 0.8.38;
 
 import {W4Bridge} from "../utils/W4Bridge.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Wave 4 LOW (audit 34e546c2): an honest message larger than a LOWERED inbound limit can never pass (amount >
 /// limit in every block) until a 48h raise: not "retry later".
@@ -19,7 +20,7 @@ contract AuditW4BridgeStrandedOverLimitTest is W4Bridge {
     function test_loweringAnOpenInboundLimitRefused() public {
         vm.prank(safe);
         vm.expectRevert();
-        rh.propose(_path(HOME, _b32(address(home)), L, L / 2));
+        Gov.tlOf(address(rh)).queue(address(rh), _path(HOME, _b32(address(home)), L, L / 2));
     }
 
     function test_loweringAPausedInboundLimitAccepted() public {

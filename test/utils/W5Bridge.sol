@@ -3,6 +3,7 @@ pragma solidity 0.8.38;
 
 import {W4Bridge} from "./W4Bridge.sol";
 import {Origin} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
+import {Gov} from "./Gov.sol";
 
 /// @notice Wave-5 bridge harness (audit 74838ad4): W4Bridge with both paths open (a harness limit of 200,000/day each way =
 /// 2B, as 50,000 was to the old 25,000) and the launch delay values written by the first SET_PATH (C 10,000/day, D 12 h,
@@ -19,7 +20,7 @@ abstract contract W5Bridge is W4Bridge {
         _openBoth(LIM);
     }
 
-    /// @dev rh's settings for the path from HOME: cap, delay, breaker (18 decimals), cutoff, version, tripped, trips.
+    /// @dev rh's settings for the path from HOME: cap, delay, breaker (18 decimals), cutoff, tripped.
     function _cap() internal view returns (uint256 capSD) {
         (,, uint64 c) = rh.instantIn(HOME);
         capSD = uint256(c) * 1e12;
@@ -28,30 +29,26 @@ abstract contract W5Bridge is W4Bridge {
     function _brk()
         internal
         view
-        returns (uint256 breaker, uint256 delay, uint40 cut, uint32 version, bool tripped, uint32 trips)
+        returns (uint256 breaker, uint256 delay, uint40 cut, bool tripped)
     {
         uint64 bSD;
         uint32 d;
-        (, trips, tripped, bSD, d, cut, version) = rh.breakers(HOME);
+        (, tripped, bSD, d, cut) = rh.breakers(HOME);
         (breaker, delay) = (uint256(bSD) * 1e12, d);
     }
 
-    function _version() internal view returns (uint32 v) {
-        (,,, v,,) = _brk();
-    }
-
     function _tripped() internal view returns (bool t) {
-        (,,,, t,) = _brk();
+        (,,, t) = _brk();
     }
 
-    /// @dev SET_DELAY (kind 15) for rh's path from HOME, naming the current version.
+    /// @dev SET_DELAY (kind 15) for rh's path from HOME.
     function _setDelayP(uint256 cap, uint256 delay, uint256 breaker, uint40 cutoff) internal view returns (bytes memory) {
-        return abi.encode(uint8(15), HOME, cap, delay, breaker, cutoff, uint256(_version()));
+        return abi.encode(uint8(15), HOME, cap, delay, breaker, cutoff);
     }
 
     function _proposeRh(bytes memory p) internal {
         vm.prank(safe);
-        rh.propose(p);
+        Gov.tlOf(address(rh)).queue(address(rh), p);
     }
 
     function _governRh(bytes memory p) internal {

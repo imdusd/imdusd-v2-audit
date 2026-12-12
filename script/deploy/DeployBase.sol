@@ -34,6 +34,7 @@ import {MorphoLender} from "../../src/morpho/MorphoLender.sol";
 import {StockMarketSeeder} from "../../src/morpho/StockMarketSeeder.sol";
 import {StockLiquidator} from "../../src/morpho/StockLiquidator.sol";
 import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 import {DeployTypes} from "../DeployConfig.sol";
 
 /// @notice What every deploy stage shares: the `Deployed` record, the per-transaction gas log and the CREATE2 mining.
@@ -94,6 +95,8 @@ abstract contract DeployBase is Script {
         MorphoLender lender;
         StockMarketSeeder seeder;
         StockLiquidator stockLiquidator;
+        // the structure pass: the chain's one Timelock, deployed first (every governed contract is built with it)
+        Timelock timelock;
     }
 
     /// @notice One broadcast transaction's gas, estimated from inside the simulation: the gas the call or create used
@@ -171,7 +174,7 @@ abstract contract DeployBase is Script {
     function _stageBridge(DeployTypes.Config memory cfg, Deployed memory d) internal {
         if (!cfg.bridge.enabled) return;
         uint256 g = gasleft();
-        d.bridge = _newBridge(cfg.bridge.endpoint, address(d.usd), cfg.governor, address(d.treasury));
+        d.bridge = _newBridge(cfg.bridge.endpoint, address(d.usd), address(d.timelock), address(d.treasury));
         _rec("ImdBridge", g, type(ImdBridge).creationCode.length + 160);
     }
 

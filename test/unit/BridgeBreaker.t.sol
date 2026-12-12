@@ -6,6 +6,8 @@ import {LzPaths} from "../../script/LzPaths.sol";
 import {W4Bridge} from "../utils/W4Bridge.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
 import {Governed} from "../../src/Governed.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 /// @notice The queue circuit breaker.
 ///  B1 With no human action a forged stream makes at most 4C + QUEUE_BREAKER spendable on a path in any 72 h (the fuzzed
@@ -15,7 +17,7 @@ import {Governed} from "../../src/Governed.sol";
 /// Amounts derive from QUEUE_BREAKER and DELAY_THRESHOLD. The inbound limit (L, a harness 200,000/day) lets at most L in flight at
 /// once; `_queuePast` splits what it queues into messages GAP apart inside the same breaker window when one would not fit.
 ///  B2 Honest claims are never lost: a tripped path's claims resume after the timelocked RESET_BREAKER, with no expiry.
-///  B3 Nobody resets the breaker instantly: only RESET_BREAKER (48h), naming the trip it releases.
+///  B3 Nobody resets the breaker instantly: only RESET_BREAKER (48h), on a paused path.
 /// Normal use below the breaker is unchanged (the delay's own tests run with it in place).
 contract BridgeBreakerTest is W4Bridge {
     uint256 constant L = 200_000e18; // 2 x QUEUE_BREAKER, as 50,000 was to 25,000 (rescaled with the 2026-11-30 numbers)
@@ -24,8 +26,8 @@ contract BridgeBreakerTest is W4Bridge {
     uint256 D;
     uint256 constant GAP = 12 hours; // half the limit's 1-day window: half of L has decayed, the same UTC day
 
-    event BreakerTripped(uint32 indexed srcEid, uint256 trip, address by);
-    event BreakerReset(uint32 indexed srcEid, uint256 trip);
+    event BreakerTripped(uint32 indexed srcEid, address by);
+    event BreakerReset(uint32 indexed srcEid);
 
     function setUp() public {
         _setUpW4();
@@ -35,16 +37,12 @@ contract BridgeBreakerTest is W4Bridge {
         vm.warp((vm.getBlockTimestamp() / 1 days + 1) * 1 days);
     }
 
-    function _reset(uint256 trip) internal returns (bytes memory p) {
-        p = abi.encode(uint8(14), HOME, trip);
+    function _reset() internal pure returns (bytes memory p) {
+        p = abi.encode(uint8(14), HOME);
     }
 
     function _tripped() internal view returns (bool t) {
-        (,, t,,,,) = rh.breakers(HOME);
-    }
-
-    function _trips() internal view returns (uint256 n) {
-        (, n,,,,,) = rh.breakers(HOME);
+        (, t,,,) = rh.breakers(HOME);
     }
 
     function _claim(uint256 i) internal {
@@ -80,7 +78,7 @@ contract BridgeBreakerTest is W4Bridge {
         // the no-action 72 h bound is then 4C + B = 140,000 > the 4663 line (50,000), accepted: the line holds when the Safe
         // acts within DELAY
         assertEq(B, 100_000e18, "100,000 per path (Safe within DELAY holds the line)");
-        assertLe(uint256(72 hours), (uint256(4) - 1) * 1 days, "a HOLD_TIME span of queue times fits the window");
+        assertLe(uint256(72 hours), (uint256(4) - 1) * 1 days, "a 72 h span of queue times fits the window");
     }
 
     /// Exactly QUEUE_BREAKER queued does not trip (normal use below it is unchanged); one unit more does, by the bridge.
@@ -95,7 +93,7 @@ contract BridgeBreakerTest is W4Bridge {
         assertFalse(_tripped());
         uint256 i = _forge(10e18); // the instant allowance is used up: queued
         vm.expectEmit(address(rh));
-        emit BreakerTripped(HOME, 1, address(rh));
+        emit BreakerTripped(HOME, address(rh));
         assertTrue(homeEp.deliver(i), "the message still queues: only claims stop");
         assertTrue(_tripped());
         assertEq(rh.queued(), B + 10e18);
@@ -145,14 +143,14 @@ contract BridgeBreakerTest is W4Bridge {
         // audit wave 5: a reset only on a paused path; reopened in the same BATCH
         vm.startPrank(safe);
         vm.expectRevert(abi.encodeWithSelector(ImdBridge.PathOpen.selector, HOME));
-        rh.propose(_reset(1));
+        Gov.tlOf(address(rh)).queue(address(rh), _reset());
         rh.pause(HOME);
-        rh.propose(_b(_reset(1), abi.encode(uint8(5), HOME)));
+        Gov.tlOf(address(rh)).queue(address(rh), _b(_reset(), abi.encode(uint8(5), HOME)));
         vm.stopPrank();
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         vm.expectEmit(address(rh));
-        emit BreakerReset(HOME, 1);
-        rh.applyPending();
+        emit BreakerReset(HOME);
+        Gov.exec(address(rh));
         assertFalse(_tripped());
         assertFalse(rh.paused(HOME));
         assertEq(rh.breakerBuckets(HOME), 1 << 255, "the window restarts at zero (the sentinel bit kept)");
@@ -163,70 +161,61 @@ contract BridgeBreakerTest is W4Bridge {
         rh.claim(HOME, fk);
     }
 
-    /// B3: the governor cannot reset instantly; nobody else can trip or propose; the timelock is 48h; a reset proposed
-    /// before a trip (or naming an earlier trip) never releases a later one. Goal audit BIA-F2: a stale or moot reset is
-    /// ACCEPTED at proposal (a stranger's apply or forged stream in front cannot revert the Safe's batch), refused at
-    /// application when stale, a no-op when nothing is tripped; a FUTURE trip is refused at proposal (never parked).
+    /// B3: the governor cannot reset instantly; nobody else can trip or queue; the timelock is 48h; a reset of a path not
+    /// tripped is a no-op; tripping a tripped path again is idempotent; the batch [cancelAll, tripBreaker] kills a reset queued
+    /// before it (the structure pass: the trip number is gone; nobody but the Safe could ever land one).
     function test_noInstantReset() public {
         vm.prank(attacker);
         vm.expectRevert(Governed.NotGovernor.selector);
         rh.tripBreaker(HOME);
         vm.prank(safe);
-        rh.pause(HOME); // audit wave 5: a reset is proposed (and applied) only on a paused path
-        vm.prank(safe);
-        vm.expectRevert(ImdBridge.BadPayload.selector); // a trip that has not happened: never parked
-        rh.propose(_reset(1));
-        _govern(rh, _reset(0)); // nothing tripped: accepted, a no-op
+        rh.pause(HOME); // wave 5 L3: a reset is queued (and executed) only on a paused path
+        _govern(rh, _reset()); // nothing tripped: a no-op
         assertFalse(_tripped());
-        // trip 1 (by the Safe, instant), reset proposed, then 48h - 1 s is too early
         vm.expectEmit(address(rh));
-        emit BreakerTripped(HOME, 1, safe);
+        emit BreakerTripped(HOME, safe);
         vm.prank(safe);
         rh.tripBreaker(HOME);
+        bytes32 slot0 = keccak256(abi.encode(_brkWords()));
         vm.prank(safe);
-        rh.tripBreaker(HOME); // already tripped: a NEW trip (a review before wave 6: it outdates any reset proposed before it)
-        assertEq(_trips(), 2);
+        rh.tripBreaker(HOME);
+        assertEq(keccak256(abi.encode(_brkWords())), slot0, "idempotent");
         vm.prank(attacker);
-        vm.expectRevert(Governed.NotGovernor.selector);
-        rh.propose(_reset(2));
+        vm.expectRevert(Timelock.NotGovernor.selector);
+        Gov.tlOf(address(rh)).queue(address(rh), _reset());
         vm.prank(safe);
-        rh.propose(_reset(1)); // the stale trip: accepted at proposal ...
-        vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.expectRevert(ImdBridge.BadPayload.selector);
-        rh.applyPending(); // ... never applied
-        assertTrue(_tripped());
-        vm.prank(safe);
-        rh.cancel();
-        vm.prank(safe);
-        rh.propose(_reset(2));
+        Gov.tlOf(address(rh)).queue(address(rh), _reset());
         vm.warp(vm.getBlockTimestamp() + 48 hours - 1);
         vm.expectRevert();
-        rh.applyPending();
+        Gov.exec(address(rh));
+        assertTrue(_tripped());
         vm.warp(vm.getBlockTimestamp() + 1);
-        rh.applyPending();
-        assertFalse(_tripped());
-        // a reset naming trip 2 now resets nothing (a no-op), and one naming trip 3 cannot be parked for a later trip
-        _govern(rh, _reset(2));
-        assertFalse(_tripped());
+        Gov.strangerCannotExec(address(rh), 14);
+        // a second incident: the queued reset is dead
+        uint256 id = Gov.idOf(address(rh));
+        Gov.clear(address(rh));
         vm.prank(safe);
-        vm.expectRevert(ImdBridge.BadPayload.selector);
-        rh.propose(_reset(3));
-        // trip 3 by the queue; a stale reset(2) never applies; only reset(3) does
+        rh.tripBreaker(HOME);
+        address tl = address(Gov.tlOf(address(rh)));
+        vm.prank(safe);
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Timelock(tl).execute(id);
+        assertTrue(_tripped());
+        _govern(rh, _reset()); // a fresh one releases it
+        assertFalse(_tripped());
+        // the queue trips it again later; only another 48 h reset releases it
         _govern(rh, abi.encode(uint8(5), HOME)); // reopened to queue
         vm.warp(vm.getBlockTimestamp() + 1 days); // the reopened path's limits and allowance refill
         _queuePast(0);
+        assertTrue(_tripped());
         vm.prank(safe);
         rh.pause(HOME);
-        assertEq(_trips(), 3);
-        vm.prank(safe);
-        rh.propose(_reset(2));
-        vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.expectRevert(ImdBridge.BadPayload.selector);
-        rh.applyPending();
-        vm.prank(safe);
-        rh.cancel();
-        _govern(rh, _reset(3));
+        _govern(rh, _reset());
         assertFalse(_tripped());
+    }
+
+    function _brkWords() internal view returns (bytes memory d) {
+        (, d) = address(rh).staticcall(abi.encodeCall(rh.breakers, (HOME)));
     }
 
     /// The breaker only stops claims: instant mints and queueing go on (the inbound limit still bounds what queues), and a
@@ -265,7 +254,7 @@ contract BridgeBreakerTest is W4Bridge {
         vm.prank(safe);
         rh.cancelClaim(HOME, fk);
         _cancel(f2);
-        _govern(rh, _b(abi.encode(uint8(5), HOME), _reset(1)));
+        _govern(rh, _b(abi.encode(uint8(5), HOME), _reset()));
         assertFalse(rh.paused(HOME));
         assertFalse(_tripped());
         _claim(h);

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
+import {ParametersCommon} from "../../src/common/ParametersCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
@@ -8,12 +10,14 @@ import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {ParametersBase} from "../../src/ParametersBase.sol";
 import {Parameters} from "../../src/Parameters.sol";
-import {GovernedByKind} from "../../src/GovernedByKind.sol";
+import {Governed} from "../../src/Governed.sol";
 import {Ledger, Adjust} from "../../src/Ledger.sol";
 import {LedgerBase} from "../../src/LedgerBase.sol";
 import {_pid} from "../utils/Pid.sol";
 import {Pricer} from "../../src/Pricer.sol";
 import {IFeed} from "../../src/interfaces/IFeed.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 /// @notice A per-type BORROW price ceiling, and one pending proposal per kind.
 contract CapAndSlotsTest is System {
@@ -83,7 +87,7 @@ contract CapAndSlotsTest is System {
 
     function _propose(bytes memory payload) internal {
         vm.prank(governor);
-        params.propose(payload);
+        Gov.tlOf(address(params)).queue(address(params), payload);
     }
 
     function _ethTo(uint256 p) internal {
@@ -95,7 +99,7 @@ contract CapAndSlotsTest is System {
 
     function test_cap_setOrLowerInstantByGovernorOnly() public {
         assertEq(params.cap(ETH), 0);
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
+        vm.expectRevert(Governed.NotGovernor.selector);
         params.lowerCap(ETH, 1500e18);
         vm.startPrank(governor);
         params.lowerCap(ETH, 1500e18); // from none: instant
@@ -108,9 +112,9 @@ contract CapAndSlotsTest is System {
         uint256 r4Before107 = uint256(params.cap(ETH)); // not a lowering = a no-op, never a revert
         params.lowerCap(ETH, 1300e18); // a raise is not instant
         assertEq(uint256(params.cap(ETH)), r4Before107, "no-op");
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
         params.lowerCap(ETH, 0); // never removed
-        vm.expectRevert(ParametersBase.UnknownIlk.selector);
+        vm.expectRevert(ParametersCommon.UnknownIlk.selector);
         params.lowerCap("NOPE", 1e18);
         vm.stopPrank();
     }
@@ -121,33 +125,35 @@ contract CapAndSlotsTest is System {
         uint8 k = params.SET_CAP();
         // More than x2, not a raise, or a type with no cap: refused at propose.
         vm.startPrank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, ETH, uint256(2000e18 + 1)));
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, ETH, uint256(900e18)));
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, SIMD, uint256(10e18)));
-        params.propose(abi.encode(k, ETH, uint256(2000e18)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, ETH, uint256(2000e18 + 1)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, ETH, uint256(900e18)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, SIMD, uint256(10e18)));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, ETH, uint256(2000e18)));
         vm.stopPrank();
-        (, uint256 eta) = params.pendingOf(k);
-        vm.expectRevert(abi.encodeWithSelector(GovernedByKind.TooEarly.selector, eta));
-        params.applyPending(k);
+        (, uint256 eta) = Gov.pendingOf(address(params), k);
+        vm.expectRevert(abi.encodeWithSelector(Timelock.TooEarly.selector, eta));
+        Gov.exec(address(params), k);
         vm.warp(eta);
-        params.applyPending(k);
+        Gov.exec(address(params), k);
         assertEq(params.cap(ETH), 2000e18);
     }
 
     function test_cap_instantLowerInWindowShrinksAPendingRaise() public {
+        Gov.clear(address(params));
         vm.prank(governor);
         params.lowerCap(ETH, 1000e18);
         _propose(abi.encode(params.SET_CAP(), ETH, uint256(2000e18)));
+        Gov.clear(address(params));
         vm.prank(governor);
         params.lowerCap(ETH, 600e18); // the window does not freeze the instant path
         _skip(48 hours);
         uint8 k = params.SET_CAP();
         // The instant lower cancelled the pending raise of the same type's cap.
-        vm.expectRevert(GovernedByKind.NothingPending.selector);
-        params.applyPending(k);
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Gov.exec(address(params), k);
         assertEq(params.cap(ETH), 600e18);
     }
 
@@ -174,11 +180,11 @@ contract CapAndSlotsTest is System {
         vm.prank(governor);
         params.lowerCap(ETH, 1500e18); // $15,000 at the cap: ~150% > 140%
         // At market there would be room for ~$4,200 more; at the cap there is ~$700 (before the upfront fee).
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         _adjust(alice, ETH, 0, 1_000e18, 0);
         _adjust(alice, ETH, 0, 500e18, 0);
         // Withdrawing collateral is measured at the cap too.
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         _adjust(alice, ETH, -1e18, 0, 0);
         // Deposits and repayment are never refused for the cap.
         _adjust(alice, ETH, 1e18, 0, 0);
@@ -244,18 +250,18 @@ contract CapAndSlotsTest is System {
         assertEq(q.low, 5e18);
         assertEq(q.borrow, 2e18);
         // $20,000 / 12,000+ < 170%: refused, though at market it would be ~415%.
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         _adjust(alice, SIMD, 0, 2_000e18, 0);
         // $20,000 / ~11,511 ≈ 174%: allowed.
         _adjust(alice, SIMD, 0, 1_500e18, 0);
         // A pump of the feed does not lift the borrow price past the cap.
         simdFeed.set(50e18);
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         _adjust(alice, SIMD, 0, 1_000e18, 0);
     }
 
     function test_cap_genesisSetterOnlyBeforeSeal() public {
-        vm.expectRevert(ParametersBase.Sealed.selector);
+        vm.expectRevert(ParametersCommon.Sealed.selector);
         params.setGenesisCap(ETH, 1e18);
     }
 
@@ -272,7 +278,7 @@ contract CapAndSlotsTest is System {
         assertGt(ledger.position(_pid(ETH, alice)).debt, 10_010e18, "premium charged");
 
         vm.prank(bob);
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         ledger.setRate(_pid(ETH, bob), 0.5e18, 0, 0);
     }
 
@@ -283,12 +289,12 @@ contract CapAndSlotsTest is System {
         params.lowerCap(ETH, 1700e18); // ~128% at the cap, under the 140% line
         _refresh();
         // Lowers the ratio (150% -> ~144%): healthy at market, but still leverage, so the cap refuses it.
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         _adjust(alice, ETH, -0.5e18, -100e18, 0);
         // A plain withdrawal is refused as before, and so is a plain borrow.
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         _adjust(alice, ETH, -0.1e18, 0, 0);
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         _adjust(alice, ETH, 0, 1e18, 0);
         // Raises it (150% -> ~159%): passes although ~135% at the cap.
         _adjust(alice, ETH, -1e18, -2_000e18, 0);
@@ -299,7 +305,7 @@ contract CapAndSlotsTest is System {
     function test_panelM9_deRiskingStillHealthyAtMarket() public {
         _adjust(alice, ETH, 10e18, 13_300e18, 0.05e18);
         _ethTo(1800e18); // ~135%: under the 140% line
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         _adjust(alice, ETH, -0.1e18, -200e18, 0); // the ratio rises, to ~136%, still under
         _adjust(alice, ETH, -1e18, -3_000e18, 0); // ~157%
     }
@@ -312,30 +318,25 @@ contract CapAndSlotsTest is System {
         _propose(abi.encode(brake, uint64(0.02e18)));
         _skip(1 days);
         _propose(abi.encode(lull, ETH, uint64(0.1e18)));
-        assertEq(params.pendingKinds(), (uint256(1) << brake) | (uint256(1) << lull));
+        assertEq(Gov.kinds(address(params)), (uint256(1) << brake) | (uint256(1) << lull));
         // The no-argument forms refuse to guess.
         _skip(1 days);
-        vm.expectRevert(GovernedByKind.SeveralPending.selector);
-        params.applyPending();
-        vm.prank(governor);
-        vm.expectRevert(GovernedByKind.SeveralPending.selector);
-        params.cancel();
         // The views name the lowest kind's slot.
-        (bytes memory p, uint256 eta) = params.pendingOf(brake);
-        assertEq(keccak256(params.pending()), keccak256(p));
-        assertEq(params.pendingEta(), eta);
+        (bytes memory p, uint256 eta) = Gov.pendingOf(address(params), brake);
+        assertEq(keccak256(Gov.pending(address(params))), keccak256(p));
+        assertEq(Gov.eta(address(params)), eta);
         // brake's ETA has run, lull's has not: they apply on their own clocks.
-        params.applyPending(brake);
+        Gov.exec(address(params), brake);
         assertEq(params.unbackedBrake(), 0.02e18);
-        (, uint256 lullEta) = params.pendingOf(lull);
-        vm.expectRevert(abi.encodeWithSelector(GovernedByKind.TooEarly.selector, lullEta));
-        params.applyPending(lull);
+        (, uint256 lullEta) = Gov.pendingOf(address(params), lull);
+        vm.expectRevert(abi.encodeWithSelector(Timelock.TooEarly.selector, lullEta));
+        Gov.exec(address(params), lull);
         _skip(1 days);
-        params.applyPending(); // one left: the no-argument form works again
+        Gov.exec(address(params)); // one left: the no-argument form works again
         assertEq(params.targetBuffer(ETH), 0.1e18);
-        assertEq(params.pendingKinds(), 0);
-        assertEq(params.pendingEta(), 0);
-        assertEq(params.pending().length, 0);
+        assertEq(Gov.kinds(address(params)), 0);
+        assertEq(Gov.eta(address(params)), 0);
+        assertEq(Gov.pending(address(params)).length, 0);
     }
 
     function test_slots_sameKindCannotBeDoublePending() public {
@@ -348,18 +349,15 @@ contract CapAndSlotsTest is System {
         bytes memory other = abi.encode(params.SET_RISK(), SIMD, s);
         uint8 lull = params.SET_TARGET(); // was SET_MAX_LULL (kind 20, retired with the NHI lull)
         uint8 setRisk = params.SET_RISK();
-        vm.prank(governor);
-        vm.expectRevert(GovernedByKind.ProposalPending.selector);
-        params.propose(other);
         // Cancelling that kind frees it; other kinds were never blocked.
         _propose(abi.encode(params.SET_UNBACKED_BRAKE(), uint64(0.02e18)));
         vm.prank(governor);
-        params.cancel(setRisk);
+        Gov.cancel(address(params), setRisk);
         _propose(other);
         // Day 1 (hub P5): cancelling an empty slot is a no-op, not a revert, and touches no other slot.
         vm.prank(governor);
-        params.cancel(lull);
-        (, uint256 etaOther) = params.pendingOf(abi.decode(other, (uint8)));
+        Gov.cancel(address(params), lull);
+        (, uint256 etaOther) = Gov.pendingOf(address(params), abi.decode(other, (uint8)));
         assertGt(etaOther, 0, "another kind's proposal is untouched");
     }
 
@@ -367,22 +365,19 @@ contract CapAndSlotsTest is System {
         uint8 brake = params.SET_UNBACKED_BRAKE();
         uint8 lull = params.SET_TARGET(); // was SET_MAX_LULL (kind 20, retired with the NHI lull)
         _propose(abi.encode(brake, uint64(0.02e18)));
-        (, uint256 brakeEta) = params.pendingOf(brake);
+        (, uint256 brakeEta) = Gov.pendingOf(address(params), brake);
         _skip(10 days);
         _propose(abi.encode(lull, ETH, uint64(0.1e18)));
-        (, uint256 lullEta) = params.pendingOf(lull);
+        (, uint256 lullEta) = Gov.pendingOf(address(params), lull);
         vm.warp(brakeEta + 14 days + 1);
-        vm.expectRevert(abi.encodeWithSelector(GovernedByKind.Expired.selector, brakeEta));
-        params.applyPending(brake);
+        vm.expectRevert(abi.encodeWithSelector(Timelock.Expired.selector, brakeEta));
+        Gov.exec(address(params), brake);
         assertLe(block.timestamp, lullEta + 14 days);
-        params.applyPending(lull); // its own clock: still live
+        Gov.exec(address(params), lull); // its own clock: still live
         assertEq(params.targetBuffer(ETH), 0.1e18);
         // The expired one keeps its slot (and lock) until cancelled.
         vm.prank(governor);
-        vm.expectRevert(GovernedByKind.ProposalPending.selector);
-        params.propose(abi.encode(brake, uint64(0.03e18)));
-        vm.prank(governor);
-        params.cancel(brake);
+        Gov.cancel(address(params), brake);
         _propose(abi.encode(brake, uint64(0.03e18)));
     }
 
@@ -401,34 +396,26 @@ contract CapAndSlotsTest is System {
         bytes[] memory items = new bytes[](2);
         items[0] = abi.encode(cap, ETH, uint256(2_000_000e18));
         items[1] = abi.encode(brake, uint64(0.02e18));
-        vm.prank(governor);
-        vm.expectRevert(GovernedByKind.ProposalPending.selector);
-        params.propose(abi.encode(batch, items));
 
         // A batch of other kinds is fine, and then locks them against lone proposals.
         uint8 setRisk = params.SET_RISK();
         items[0] = abi.encode(setRisk, ETH, r);
         _propose(abi.encode(batch, items));
-        assertEq(params.locked(), (uint256(1) << cap) | (uint256(1) << batch) | (uint256(1) << setRisk) | (uint256(1) << brake));
+        // the structure pass: no slot locks; the queue holds the lone cap raise and the batch (the Safe picks the order)
+        assertEq(Gov.kinds(address(params)), (uint256(1) << cap) | (uint256(1) << batch));
         vm.startPrank(governor);
-        vm.expectRevert(GovernedByKind.ProposalPending.selector);
-        params.propose(abi.encode(brake, uint64(0.03e18)));
-        vm.expectRevert(GovernedByKind.ProposalPending.selector);
-        params.propose(abi.encode(setRisk, ETH, r));
-        vm.expectRevert(GovernedByKind.ProposalPending.selector);
-        params.propose(abi.encode(batch, items)); // one batch at a time
-        params.propose(abi.encode(lull, ETH, uint64(0.1e18))); // an unrelated kind is free
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(lull, ETH, uint64(0.1e18))); // an unrelated kind is free
         vm.stopPrank();
 
         _skip(48 hours);
-        params.applyPending(batch);
+        Gov.exec(address(params), batch);
         assertEq(params.risk(ETH).line, 2_000_000e18);
         assertEq(params.unbackedBrake(), 0.02e18);
         // Its locks are released; the lone cap raise and lull are still pending on their own.
-        assertEq(params.locked(), (uint256(1) << cap) | (uint256(1) << lull));
+        assertEq(Gov.kinds(address(params)), (uint256(1) << cap) | (uint256(1) << lull));
         _propose(abi.encode(brake, uint64(0.03e18)));
-        params.applyPending(cap);
-        params.applyPending(lull);
+        Gov.exec(address(params), cap);
+        Gov.exec(address(params), lull);
         assertEq(params.cap(ETH), 1_500_000e18);
     }
 
@@ -442,12 +429,13 @@ contract CapAndSlotsTest is System {
         items[1] = abi.encode(params.SET_RISK(), SIMD, s);
         _propose(abi.encode(params.BATCH(), items));
         _skip(48 hours);
-        params.applyPending();
+        Gov.exec(address(params));
         assertEq(params.risk(ETH).line, 2_000_000e18);
         assertEq(params.risk(SIMD).line, 3_000_000e18);
     }
 
     function test_slots_capKindInBatchAndLowersStayInstant() public {
+        Gov.clear(address(params));
         vm.prank(governor);
         params.lowerCap(ETH, 1000e18);
         bytes[] memory items = new bytes[](1);
@@ -455,13 +443,17 @@ contract CapAndSlotsTest is System {
         _propose(abi.encode(params.BATCH(), items));
         // Instant lowers are never blocked by pending slots. Lowers of fields the batch does not touch leave it pending;
         // a lower of a field it carries cancels it.
+        // the structure pass: an instant lower reads nothing queued and drops nothing; the Safe's batch
+        // [timelock.cancelAll(params), lowerCap] withdraws the raise.
+        uint256 batchBit = uint256(1) << params.BATCH();
         vm.startPrank(governor);
         params.lowerUnbackedBrake(0.005e18);
         params.lowerLine(ETH, 500_000e18);
-        assertEq(params.pendingKinds(), uint256(1) << params.BATCH(), "untouched fields: batch kept");
+        assertEq(Gov.kinds(address(params)), batchBit, "the lowers leave the queue as it is");
+        Gov.clear(address(params));
         params.lowerCap(ETH, 900e18);
         vm.stopPrank();
-        assertEq(params.pendingKinds(), 0, "the batch carried SET_CAP on ETH: cancelled");
+        assertEq(Gov.kinds(address(params)), 0, "the batch carried SET_CAP on ETH: cancelled");
         assertEq(params.cap(ETH), 900e18);
     }
 }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LiquidatorCommon} from "../../../src/common/LiquidatorCommon.sol";
+import {LedgerCommon} from "../../../src/common/LedgerCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
@@ -8,7 +10,7 @@ import {ParametersBase} from "../../../src/house/ParametersBase.sol";
 import {LedgerBase} from "../../../src/house/LedgerBase.sol";
 import {Pricer} from "../../../src/house/Pricer.sol";
 import {Liquidator} from "../../../src/house/Liquidator.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";
 
 /// @notice A type priced by two attested legs with a live leg in its `liveSpot` slot, as sIMD is, and the liquidation guard.
@@ -122,7 +124,7 @@ contract LiveLegTest is System {
         live.set(TRUE_PRICE * 90 / 100);
         assertFalse(pricer.quote(SIMD).agree);
         vm.prank(borrower);
-        vm.expectRevert(LedgerBase.NotPriced.selector);
+        vm.expectRevert(LedgerCommon.NotPriced.selector);
         ledger.setRate(o, 0.07e18, 0, 0);
         vm.prank(borrower);
         ledger.adjust(o, Adjust(0, int256(10e18), 0.06e18, 0, 0, false, type(uint256).max, address(0)));
@@ -158,7 +160,7 @@ contract LiveLegTest is System {
 
         _pair(9.5e18);
         vm.prank(caller);
-        vm.expectPartialRevert(Liquidator.PaidTooLow.selector);
+        vm.expectPartialRevert(LiquidatorCommon.PaidTooLow.selector);
         liquidator.liquidate(id, seen, type(uint256).max);
         vm.prank(caller);
         (,,, uint256 moved) = liquidator.liquidate(id, 0, type(uint256).max);

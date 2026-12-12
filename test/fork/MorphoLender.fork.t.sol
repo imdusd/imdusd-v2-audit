@@ -18,6 +18,7 @@ import {StockLiquidator} from "../../src/morpho/StockLiquidator.sol";
 import {RobinhoodConfig} from "../../script/DeployConfig.sol";
 import {TestSpoke} from "../utils/HubKit.sol";
 import {HasCode, QuietPulse} from "../utils/LenderBase.sol";
+import {Gov} from "../utils/Gov.sol";
 
 interface IFeedF {
     function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);
@@ -66,20 +67,20 @@ contract MorphoLenderForkTest is Test {
         emit log_named_uint("fork block", block.number);
         emit log_named_uint("fork time", vm.getBlockTimestamp());
         (uint32[] memory closed, uint32[] memory early) = RobinhoodConfig.nyse2026to2028();
-        cal = new MarketCalendar2(safe, closed, early);
+        cal = new MarketCalendar2(Gov.tl(safe), closed, early);
         usd = new ImdUSD(address(this), 0, address(0));
-        hub = new MinterHub(usd, safe, treasury, 1_000_000e18, 100_000e18, 100_000e18, 3);
+        hub = new MinterHub(usd, Gov.tl(safe), treasury, 1_000_000e18, 100_000e18, 100_000e18, 3);
         usd.wire(address(new HasCode()), address(hub), address(new HasCode()));
         faucet = new TestSpoke(hub);
         address quiet = address(new QuietPulse());
-        lender = new MorphoLender(MORPHO, IMinterHub(address(hub)), treasury, safe, IRM, allocator, address(cal), quiet);
+        lender = new MorphoLender(MORPHO, IMinterHub(address(hub)), treasury, Gov.tl(safe), IRM, allocator, address(cal), quiet);
         MinterHub.NewSpoke[] memory list = new MinterHub.NewSpoke[](2);
         list[0] = MinterHub.NewSpoke(address(faucet), 500_000e18, false, 0);
         list[1] = MinterHub.NewSpoke(address(lender), 50_000e18, true, 2_000);
         vm.prank(safe);
-        hub.propose(abi.encode(uint8(0x10), list));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), list));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        hub.applyPending(0x10);
+        Gov.exec(address(hub), 0x10);
         seeder = new StockMarketSeeder(MORPHO);
         liq = new StockLiquidator(MORPHO, IMorphoLender(address(lender)), usd, operator, safe, treasury);
         faucet.mint(address(liq), 20_000e18);
@@ -199,10 +200,9 @@ contract MorphoLenderForkTest is Test {
         assertEq(MORPHO.position(_id(), dead).collateral, 2e18);
         assertGe(m.totalBorrowAssets, 1e18, "dead borrow above Morpho's 1e4 floor");
         vm.prank(safe);
-        lender.propose(abi.encode(uint8(0x01), mp, uint128(30_000e18)));
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(uint8(0x01), mp, uint128(30_000e18)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.prank(stranger);
-        lender.applyPending(0x01);
+        Gov.execNotBy(stranger, address(lender), 0x01);
         assertEq(lender.indexOf(_id()), 1);
 
         // 2. supply through the hub; borrowers at 95% of the limit

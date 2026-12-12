@@ -12,7 +12,7 @@ import {TickMath} from "v4-core/src/libraries/TickMath.sol";
 import {SqrtPriceMath} from "v4-core/src/libraries/SqrtPriceMath.sol";
 import {LiquidityMath} from "v4-core/src/libraries/LiquidityMath.sol";
 import {BitMath} from "v4-core/src/libraries/BitMath.sol";
-import {IFeed} from "../interfaces/IFeed.sol";
+import {IFeed} from "../../interfaces/IFeed.sol";
 
 /// @title DepthSampler
 /// @notice The market depth of one Uniswap v4 pool, measured ON CHAIN from the pool's own liquidity, kept as hourly

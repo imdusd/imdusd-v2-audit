@@ -5,7 +5,7 @@ import {Modules} from "test/house/utils/Modules.sol";
 import "forge-std/Test.sol";
 import {Parameters} from "src/house/Parameters.sol";
 import {ParametersBase} from "src/house/ParametersBase.sol";
-import {IFeed} from "src/house/interfaces/IFeed.sol";
+import {IFeed} from "src/interfaces/IFeed.sol";
 
 contract W1PlCode {}
 

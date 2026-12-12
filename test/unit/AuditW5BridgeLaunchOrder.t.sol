@@ -4,6 +4,7 @@ pragma solidity 0.8.38;
 import {W5Bridge, GatedTok} from "../utils/W5Bridge.sol";
 import {ImdBridge, IMintableBurnable} from "../../src/bridge/ImdBridge.sol";
 import {ILayerZeroEndpointV2} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice A review before wave 5b: the unblock class missed SET_BRIDGE. Until Parameters' SET_BRIDGE
 /// applies, ImdUSD.mint reverts for the bridge, and the launch files opened the path (file B2) before SET_BRIDGE (B1). The
@@ -16,7 +17,7 @@ contract AuditW5BridgeLaunchOrderTest is W5Bridge {
     function setUp() public {
         _setUpW4();
         gtok = new GatedTok();
-        rh = new ImdBridge(ILayerZeroEndpointV2(address(rhEp)), IMintableBurnable(address(gtok)), safe, makeAddr("rhTreasury"));
+        rh = new ImdBridge(ILayerZeroEndpointV2(address(rhEp)), IMintableBurnable(address(gtok)), Gov.tl(safe), makeAddr("rhTreasury"));
         _govern(home, _launchBatch(home, RH, _b32(address(rh)), LIM, LIM));
     }
 

@@ -6,10 +6,10 @@ import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {SeatSystem} from "../utils/SeatSystem.sol";
 import {MockERC20, MockFeed, MockSeatFeed} from "../utils/Mocks.sol";
 import {MockSeatNFT, MockAgentAdapter} from "../utils/SeatMocks.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {SeatJoin} from "../../../src/house/seats/SeatJoin.sol";
 import {IImdAgentAdapter} from "../../../src/house/seats/SeatAccount.sol";
-import {PositionNFT} from "../../../src/house/PositionNFT.sol";
+import {PositionNFT} from "../../../src/PositionNFT.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";
 
 /// Regression from the 2026-11 internal review: a seat position changes hands while the type's seat cap is full, because a

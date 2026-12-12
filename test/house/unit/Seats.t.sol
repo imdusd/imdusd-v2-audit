@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LiquidatorCommon} from "../../../src/common/LiquidatorCommon.sol";
+import {LedgerCommon} from "../../../src/common/LedgerCommon.sol";
+import {ParametersCommon} from "../../../src/common/ParametersCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {SeatSystem} from "../utils/SeatSystem.sol";
@@ -14,14 +17,15 @@ import {Ledger} from "../../../src/house/Ledger.sol";
 import {LedgerBase} from "../../../src/house/LedgerBase.sol";
 import {Liquidator} from "../../../src/house/Liquidator.sol";
 import {Pricer} from "../../../src/house/Pricer.sol";
-import {Join} from "../../../src/house/Join.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {Join} from "../../../src/Join.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {SeatJoin} from "../../../src/house/seats/SeatJoin.sol";
 import {SeatFeed} from "../../../src/house/feeds/SeatFeed.sol";
 import {SeatAccount, IImdAgentAdapter} from "../../../src/house/seats/SeatAccount.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
-import {PositionNFT} from "../../../src/house/PositionNFT.sol";
+import {PositionNFT} from "../../../src/PositionNFT.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 contract SeatsTest is SeatSystem {
     bytes32 constant ETH = "ETH";
@@ -143,10 +147,9 @@ contract SeatsTest is SeatSystem {
 
     function _governTreasury(address asset, address to, uint256 amount) internal {
         vm.prank(governor);
-        treasury.propose(abi.encode(asset, to, amount));
+        Gov.tlOf(address(treasury)).queue(address(treasury), abi.encode(asset, to, amount));
         _skip(48 hours);
-        vm.prank(governor); // goal-2 TGE-1: an imdUSD payout is governor-applied
-        treasury.applyPending();
+        Gov.execNotBy(governor, address(treasury));
         _refresh();
     }
 
@@ -163,7 +166,7 @@ contract SeatsTest is SeatSystem {
         vm.startPrank(alice);
         ledger.open(SEAT, 0, Adjust(1e18, int256(_net(1_600e18)), 0.08e18, 0, 0, false, type(uint256).max, address(0))); // 40% of $4,000 incl. the fee
         assertEq(usd.balanceOf(alice), _net(1_600e18));
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         ledger.open(SEAT, 0, Adjust(0, 1e18, 0, 0, 0, false, type(uint256).max, address(0)));
         vm.stopPrank();
         _assertSupply();
@@ -190,7 +193,7 @@ contract SeatsTest is SeatSystem {
     function test_rateFloorIs8Percent() public {
         vm.startPrank(alice);
         seatJoin.deposit(1);
-        vm.expectRevert(LedgerBase.RateOutOfRange.selector);
+        vm.expectRevert(LedgerCommon.RateOutOfRange.selector);
         ledger.open(SEAT, 0, Adjust(1e18, 500e18, 0.0799e18, 0, 0, false, type(uint256).max, address(0)));
         vm.stopPrank();
     }
@@ -263,18 +266,18 @@ contract SeatsTest is SeatSystem {
         seatJoin.setLimits(100, 10);
         bytes memory p = abi.encode(params.SET_SEAT_LIMITS(), address(seatJoin), uint256(50), uint256(5));
         vm.prank(governor);
-        params.propose(p);
+        Gov.tlOf(address(params)).queue(address(params), p);
         vm.expectRevert();
-        params.applyPending();
+        Gov.exec(address(params));
         _skip(48 hours);
-        params.applyPending();
+        Gov.exec(address(params));
         assertEq(seatJoin.maxSeats(), 50);
         assertEq(seatJoin.perBorrower(), 5);
         // Out of bounds is refused at proposal.
         p = abi.encode(params.SET_SEAT_LIMITS(), address(seatJoin), uint256(2001), uint256(5));
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(p);
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), p);
     }
 
     // ------------------------------------------------------------------ pairing (ERC-1271)
@@ -420,9 +423,9 @@ contract SeatsTest is SeatSystem {
     function _allow(address target, bytes4 sel, uint8 rule) internal {
         bytes memory p = abi.encode(params.SET_SEAT_CLAIM(), address(seatJoin), target, sel, rule);
         vm.prank(governor);
-        params.propose(p);
+        Gov.tlOf(address(params)).queue(address(params), p);
         _skip(48 hours);
-        params.applyPending();
+        Gov.exec(address(params));
         _refresh();
     }
 
@@ -643,7 +646,7 @@ contract SeatsTest is SeatSystem {
         assertEq(v, 2_000e18, "$4,000 x 0.5");
         vm.startPrank(alice);
         seatJoin.deposit(1);
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         ledger.open(SEAT, 0, Adjust(1e18, int256(_net(800e18) + 1e18), 0.08e18, 0, 0, false, type(uint256).max, address(0)));
         ledger.open(SEAT, 0, Adjust(1e18, int256(_net(800e18)), 0.08e18, 0, 0, false, type(uint256).max, address(0)));
         vm.stopPrank();
@@ -704,7 +707,7 @@ contract SeatsTest is SeatSystem {
         assertEq(s, 3_200e18, "the spot leg carries the same factor");
         vm.startPrank(alice);
         seatJoin.deposit(1);
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         ledger.open(SEAT, 0, Adjust(1e18, int256(_net(1_280e18) + 1e18), 0.08e18, 0, 0, false, type(uint256).max, address(0)));
         ledger.open(SEAT, 0, Adjust(1e18, int256(_net(1_280e18)), 0.08e18, 0, 0, false, type(uint256).max, address(0)));
         vm.stopPrank();
@@ -747,7 +750,7 @@ contract SeatsTest is SeatSystem {
         assertFalse(q.borrowable, "frozen");
         assertEq(q.low, 4_000e18, "marks on the median");
         vm.prank(alice);
-        vm.expectRevert(LedgerBase.NotPriced.selector);
+        vm.expectRevert(LedgerCommon.NotPriced.selector);
         ledger.open(SEAT, 0, Adjust(0, 1e18, 0, 0, 0, false, type(uint256).max, address(0)));
         vm.prank(alice);
         ledger.open(SEAT, 0, Adjust(0, -100e18, 0, 0, 0, false, type(uint256).max, address(0))); // repaying still works
@@ -1082,7 +1085,7 @@ contract SeatsTest is SeatSystem {
         _cash(bob, 5_000e18);
         vm.startPrank(bob);
         usd.approve(address(seatJoin), type(uint256).max);
-        vm.expectRevert(Liquidator.Healthy.selector);
+        vm.expectRevert(LiquidatorCommon.Healthy.selector);
         seatJoin.take(_pid(SEAT, alice), type(uint256).max);
         vm.stopPrank();
         seatJoin.cancel(_pid(SEAT, alice));
@@ -1309,7 +1312,7 @@ contract SeatsTest is SeatSystem {
         _cash(bob, 5_000e18);
         vm.startPrank(bob);
         usd.approve(address(seatJoin), type(uint256).max);
-        vm.expectRevert(Liquidator.NotPriced.selector);
+        vm.expectRevert(LiquidatorCommon.NotPriced.selector);
         seatJoin.take(_pid(SEAT, alice), type(uint256).max);
         vm.stopPrank();
         // A tick during the gap records exactly the priced hour.
@@ -1493,8 +1496,8 @@ contract SeatsTest is SeatSystem {
         for (uint256 i; i < all.length; ++i) {
             bytes memory p = abi.encode(params.SET_SEAT_CLAIM(), address(seatJoin), address(reward), all[i], uint8(1));
             vm.prank(governor);
-            vm.expectRevert(ParametersBase.BadConfig.selector);
-            params.propose(p);
+            vm.expectRevert(ParametersCommon.BadConfig.selector);
+            Gov.tlOf(address(params)).queue(address(params), p);
         }
     }
 
@@ -1509,8 +1512,8 @@ contract SeatsTest is SeatSystem {
             for (uint8 rule = 1; rule <= 2; ++rule) {
                 bytes memory p = abi.encode(k, address(seatJoin), address(reward), missed[i], rule);
                 vm.prank(governor);
-                vm.expectRevert(ParametersBase.BadConfig.selector);
-                params.propose(p);
+                vm.expectRevert(ParametersCommon.BadConfig.selector);
+                Gov.tlOf(address(params)).queue(address(params), p);
             }
         }
     }
@@ -1534,8 +1537,8 @@ contract SeatsTest is SeatSystem {
         uint8 k = params.SET_SEAT_CLAIM();
         bytes memory p = abi.encode(k, address(seatJoin), address(reward), sel, factoryRule ? uint8(2) : uint8(1));
         vm.prank(governor);
-        if (listed) vm.expectRevert(ParametersBase.BadConfig.selector);
-        params.propose(p);
+        if (listed) vm.expectRevert(ParametersCommon.BadConfig.selector);
+        Gov.tlOf(address(params)).queue(address(params), p);
     }
 
     function test_panelG4_claimRuleRefusesTokenMovingSelectors() public {
@@ -1557,19 +1560,19 @@ contract SeatsTest is SeatSystem {
             for (uint8 rule = 1; rule <= 2; ++rule) {
                 bytes memory p = abi.encode(params.SET_SEAT_CLAIM(), address(seatJoin), address(reward), bad[i], rule);
                 vm.prank(governor);
-                vm.expectRevert(ParametersBase.BadConfig.selector);
-                params.propose(p);
+                vm.expectRevert(ParametersCommon.BadConfig.selector);
+                Gov.tlOf(address(params)).queue(address(params), p);
             }
         }
         // Removing such a rule is always allowed.
         uint8 k = params.SET_SEAT_CLAIM();
         vm.prank(governor);
-        params.propose(abi.encode(k, address(seatJoin), address(reward), bad[0], uint8(0)));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, address(seatJoin), address(reward), bad[0], uint8(0)));
         vm.prank(governor);
-        params.cancel();
+        Gov.cancel(address(params));
         // An ordinary claim selector still passes.
         vm.prank(governor);
-        params.propose(abi.encode(k, address(seatJoin), address(dist), MockDistributor.claim.selector, uint8(1)));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, address(seatJoin), address(dist), MockDistributor.claim.selector, uint8(1)));
     }
 
     /// Re-check: token standards whose calls move or approve tokens with a callback, and batching entry points that
@@ -1591,8 +1594,8 @@ contract SeatsTest is SeatSystem {
         uint8 k = params.SET_SEAT_CLAIM();
         for (uint256 i; i < sigs.length; ++i) {
             vm.prank(governor);
-            vm.expectRevert(ParametersBase.BadConfig.selector);
-            params.propose(abi.encode(k, address(seatJoin), address(reward), bytes4(keccak256(bytes(sigs[i]))), uint8(1)));
+            vm.expectRevert(ParametersCommon.BadConfig.selector);
+            Gov.tlOf(address(params)).queue(address(params), abi.encode(k, address(seatJoin), address(reward), bytes4(keccak256(bytes(sigs[i]))), uint8(1)));
         }
     }
 
@@ -1606,10 +1609,10 @@ contract SeatsTest is SeatSystem {
         r.chop = 0.2e18;
         bytes memory payload = abi.encode(params.SET_RISK(), SEAT, r);
         vm.prank(governor);
-        params.propose(payload);
+        Gov.tlOf(address(params)).queue(address(params), payload);
         _skip(48 hours);
         _refresh();
-        params.applyPending();
+        Gov.exec(address(params));
         (, uint256 bound) = params.liqRisk(SEAT, ledger.position(_pid(SEAT, alice)).version);
         assertEq(bound, 0.1e18, "bound to the old chop");
         assertEq(params.risk(SEAT).chop, 0.2e18, "newest is harsher");

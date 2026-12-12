@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
-import {IFeed} from "../interfaces/IFeed.sol";
+import {IFeed} from "../../interfaces/IFeed.sol";
 
 interface IDepthReading {
     function depth() external view returns (uint256);

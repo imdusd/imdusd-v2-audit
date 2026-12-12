@@ -2,8 +2,8 @@
 pragma solidity 0.8.38;
 
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
-import {IFeed} from "../interfaces/IFeed.sol";
-import {FeedTraits} from "./FeedTraits.sol";
+import {IFeed} from "../../interfaces/IFeed.sol";
+import {FeedTraits} from "../../feeds/FeedTraits.sol";
 
 /// @notice The median leaf's second signed number: the distinct seats sold in its window (SwarmSeatMedianFeed).
 interface ISeatFigure {

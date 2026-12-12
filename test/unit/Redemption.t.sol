@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {ParametersCommon} from "../../src/common/ParametersCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {System} from "../utils/System.sol";
@@ -13,6 +14,7 @@ import {Governed} from "../../src/Governed.sol";
 import {IFeed} from "../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Redemption: per-type fees and base rates. (The live payout leg and the window cap left the core.)
 contract RedemptionTest is System {
@@ -133,18 +135,18 @@ contract RedemptionTest is System {
         ParametersBase.Risk memory r = params.risk(SIMD);
         vm.startPrank(governor);
         r.redeemFloor = 0.0009e18;
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(uint8(1), SIMD, r));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(1), SIMD, r));
         r.redeemFloor = 0.051e18;
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(uint8(1), SIMD, r));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(1), SIMD, r));
         r.redeemFloor = 0.005e18;
         r.redeemDivisor = 0;
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(uint8(1), SIMD, r));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(1), SIMD, r));
         r.redeemDivisor = 17;
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(uint8(1), SIMD, r));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(1), SIMD, r));
         vm.stopPrank();
     }
 
@@ -197,9 +199,9 @@ contract RedemptionTest is System {
         bytes32 NEW = "ETH-2";
         bytes memory add = abi.encode(params.ADD_ILK(), NEW, c, params.risk(ETH));
         vm.prank(governor);
-        params.propose(add);
+        Gov.tlOf(address(params)).queue(address(params), add);
         _keepFresh(vm.getBlockTimestamp() + 48 hours);
-        params.applyPending();
+        Gov.exec(address(params));
         assertEq(params.listedAt(NEW), block.timestamp, "a later type goes live when added");
         assertEq(redeemer.decayedBaseRate(NEW), redeemer.LISTING_BASE());
         assertLt(redeemer.decayedBaseRate(ETH), 1e12, "the genesis type has long decayed (12 days: ~3e-9)");

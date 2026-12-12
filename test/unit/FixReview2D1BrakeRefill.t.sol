@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
 import {LedgerBase} from "../../src/LedgerBase.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {HubBase} from "../utils/HubBase.sol";
 import {TestSpoke} from "../utils/HubKit.sol";
 import {ImdUSD} from "../../src/ImdUSD.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract FR2DTrip {
     function run(TestSpoke spoke, ImdUSD usd, int256 a) external {
@@ -30,9 +32,9 @@ contract FixReview2D1BrakeRefillTest is HubBase {
         _borrow(alice, 100e18, 100_000e18);
         uint8 k = params.SET_EXOTIC_MARGIN();
         vm.prank(governor);
-        params.propose(abi.encode(k, MARGIN));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, MARGIN));
         _pass(48 hours);
-        params.applyPending(k);
+        Gov.exec(address(params), k);
         house.mint(address(house), 50_000e18);
         mod.mint(address(mod), 50_000e18);
         _pass(3 hours);
@@ -47,7 +49,7 @@ contract FixReview2D1BrakeRefillTest is HubBase {
         try ledger.open(ETH, uint256(keccak256(abi.encode(vm.getBlockTimestamp(), gasleft()))), Adjust(int256(10e18), int256(1_000e18), 0.05e18, p, n, false, type(uint256).max, address(0))) {
             ok = true;
         } catch (bytes memory err) {
-            assertEq(bytes4(err), LedgerBase.Braked.selector, "only the brake refuses");
+            assertEq(bytes4(err), LedgerCommon.Braked.selector, "only the brake refuses");
         }
     }
 

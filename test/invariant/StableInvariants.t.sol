@@ -123,7 +123,9 @@ contract StableInvariantsTest is StableBase {
         h.pass(1 days);
         h.harvest();
         h.vaultLoss(2_000);
-        h.poke(1);
+        h.poke(1); // reports nothing from the vault's read (the structure pass)
+        assertEq(h.reports(), 0, "poke reported a vault loss");
+        h.safeTighten(4, 1, 0); // the Safe reports it
         h.feed(0, 5); // USDC at $0.88
         h.mint(0, 0, 1_000e6);
         h.poke(0);

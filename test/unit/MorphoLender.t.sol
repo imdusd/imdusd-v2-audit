@@ -6,10 +6,12 @@ import {LenderBase} from "../utils/LenderBase.sol";
 import {MorphoLender} from "../../src/morpho/MorphoLender.sol";
 import {StockLiquidator} from "../../src/morpho/StockLiquidator.sol";
 import {MinterHub} from "../../src/hub/MinterHub.sol";
-import {GovernedByKind} from "../../src/GovernedByKind.sol";
+import {Governed} from "../../src/Governed.sol";
 import {MarketParams, Market, Position, Id} from "../../src/vendor/morpho/IMorpho.sol";
 import {MockERC20} from "../utils/Mocks.sol";
 import {MockStockOracle} from "../utils/MockMorpho.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 /// @notice The lender spoke's properties L1-L6, one named test per property, plus governance, the seeder
 /// and our liquidator. Morpho is MockMorpho (Morpho Blue's accounting); the fork file runs the same against live Morpho.
@@ -439,9 +441,9 @@ contract MorphoLenderTest is LenderBase {
         vm.stopPrank();
         assertEq(lender.reserveShareNow(), 2_000, "reserve >= the largest cap: 20%");
         vm.prank(governor);
-        hub.propose(abi.encode(uint8(0x41), uint16(3_000))); // SET_RESERVE_SHARE row 1
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x41), uint16(3_000))); // SET_RESERVE_SHARE row 1
         _pass(48 hours);
-        hub.applyPending(0x41);
+        Gov.exec(address(hub), 0x41);
         assertEq(lender.reserveShareNow(), 3_000, "never under the hub's number");
     }
 
@@ -450,40 +452,44 @@ contract MorphoLenderTest is LenderBase {
     function test_gov_raiseNeeds48h_lowerIsInstant_andAStrangerCannotUndoIt() public {
         uint8 k = RAISE_CAP;
         vm.prank(stranger);
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
-        lender.propose(abi.encode(k, uint128(200_000e18)));
+        vm.expectRevert(Governed.NotGovernor.selector);
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(k, uint128(200_000e18)));
         vm.prank(governor);
-        lender.propose(abi.encode(k, uint128(200_000e18)));
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(k, uint128(200_000e18)));
         vm.expectRevert();
-        lender.applyPending(k);
+        Gov.exec(address(lender), k);
         _pass(48 hours);
         // the Safe lowers in the same block a stranger could apply the raise: the lower drops it first
+        Gov.clear(address(lender));
         vm.prank(governor);
         lender.lowerCap(0, 5_000e18);
-        vm.prank(stranger);
-        vm.expectRevert(GovernedByKind.NothingPending.selector);
-        lender.applyPending(k);
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Gov.exec(address(lender), k);
         assertEq(_cap(0), 5_000e18);
         // lowerCap never reverts: a no-op raise-attempt, twice, at 0
         vm.startPrank(governor);
+        Gov.clear(address(lender));
         lender.lowerCap(0, 9_000e18);
         assertEq(_cap(0), 5_000e18, "a lower never raises");
+        Gov.clear(address(lender));
         lender.lowerCap(0, 0);
+        Gov.clear(address(lender));
         lender.lowerCap(0, 0);
+        Gov.clear(address(lender));
         lender.revokeAllocator();
+        Gov.clear(address(lender));
         lender.revokeAllocator();
-        lender.cancel(0x05);
+        Gov.cancel(address(lender), 0x05);
         vm.stopPrank();
         assertEq(_cap(0), 0);
         // a raise is a raise; a matured one applies by anyone
         vm.prank(governor);
         vm.expectRevert(MorphoLender.BadConfig.selector);
-        lender.propose(abi.encode(k + 1, uint128(1)));
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(k + 1, uint128(1)));
         vm.prank(governor);
-        lender.propose(abi.encode(k + 1, uint128(150_000e18)));
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(k + 1, uint128(150_000e18)));
         _pass(48 hours);
-        vm.prank(stranger);
-        lender.applyPending(k + 1);
+        Gov.execNotBy(stranger, address(lender), k + 1);
         assertEq(_cap(1), 150_000e18);
     }
 
@@ -491,36 +497,34 @@ contract MorphoLenderTest is LenderBase {
     /// incident batch uses `cancel(kind)`; documented in MorphoLender and GovernedByKind).
     function test_gov_cancelKindNeverReverts_cancelReverts_whileSeveralPending() public {
         vm.startPrank(governor);
-        lender.propose(abi.encode(RAISE_CAP, uint128(200_000e18)));
-        lender.propose(abi.encode(SET_ALLOCATOR, stranger));
-        vm.expectRevert(GovernedByKind.SeveralPending.selector);
-        lender.cancel();
-        lender.cancel(RAISE_CAP);
-        lender.cancel(RAISE_CAP); // nothing pending there: a no-op
-        lender.cancel(); // one pending: cancels it
-        lender.cancel(); // none: a no-op
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(RAISE_CAP, uint128(200_000e18)));
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(SET_ALLOCATOR, stranger));
+        Gov.cancel(address(lender), RAISE_CAP);
+        Gov.cancel(address(lender), RAISE_CAP); // nothing pending there: a no-op
+        Gov.cancel(address(lender)); // one pending: cancels it
+        Gov.cancel(address(lender)); // none: a no-op
         vm.stopPrank();
-        assertEq(lender.pendingKinds(), 0);
+        assertEq(Gov.kinds(address(lender)), 0);
     }
 
     function test_gov_allocatorChangeIs48h() public {
         address next = makeAddr("next allocator");
         vm.prank(governor);
-        lender.propose(abi.encode(SET_ALLOCATOR, next));
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(SET_ALLOCATOR, next));
         _pass(48 hours);
-        lender.applyPending(SET_ALLOCATOR);
+        Gov.exec(address(lender), SET_ALLOCATOR);
         assertEq(lender.allocator(), next);
         vm.prank(next);
         lender.supply(0, 1e18);
         // a revoke drops a matured SET_ALLOCATOR first: no stranger can apply it after the revoke
         vm.prank(governor);
-        lender.propose(abi.encode(SET_ALLOCATOR, stranger));
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(SET_ALLOCATOR, stranger));
         _pass(48 hours);
+        Gov.clear(address(lender));
         vm.prank(governor);
         lender.revokeAllocator();
-        vm.prank(stranger);
-        vm.expectRevert(GovernedByKind.NothingPending.selector);
-        lender.applyPending(SET_ALLOCATOR);
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Gov.exec(address(lender), SET_ALLOCATOR);
         assertEq(lender.allocator(), address(0));
     }
 
@@ -581,7 +585,7 @@ contract MorphoLenderTest is LenderBase {
     function _refuse(MarketParams memory p) internal {
         vm.prank(governor);
         vm.expectRevert();
-        lender.propose(abi.encode(APPROVE, p, uint128(1_000e18)));
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(APPROVE, p, uint128(1_000e18)));
     }
 
     function _seedWith(MarketParams memory p) internal {

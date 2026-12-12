@@ -8,6 +8,7 @@ import {MorphoLender} from "../../src/morpho/MorphoLender.sol";
 import {StockLiquidator} from "../../src/morpho/StockLiquidator.sol";
 import {IMorpho, MarketParams, Market, Position, Id} from "../../src/vendor/morpho/IMorpho.sol";
 import {MockMorpho, MockIrm, MockStockOracle} from "./MockMorpho.sol";
+import {Gov} from "./Gov.sol";
 
 /// @notice Every actor of the lender's threat model, one action per call, with L1-L6 checked after each action. A broken
 /// property is RECORDED (violations, lastViolation), never reverted, so `fail_on_revert = false` cannot hide it.
@@ -165,13 +166,12 @@ contract LenderHandler is Test {
             // the Safe withdraws a stale proposal (an expired one holds its slot), then proposes a raise
             if ((seed >> 30) % 2 == 0) {
                 vm.prank(governor);
-                lender.cancel(uint8(0x40 + i));
+                Gov.cancel(address(lender), uint8(0x40 + i));
             }
             vm.prank(governor);
-            try lender.propose(abi.encode(uint8(0x40 + i), uint128(amt * 4 + 50_000e18))) {} catch {}
+            try Gov.tlOf(address(lender)).queue(address(lender), abi.encode(uint8(0x40 + i), uint128(amt * 4 + 50_000e18))) {} catch {}
         } else if (kind == 6) {
-            vm.prank(stranger);
-            try lender.applyPending(uint8(0x40 + i)) {
+            Gov.asGov(address(lender)); try Gov.tlOf(address(lender)).execute(Gov.idOf(address(lender), uint8(0x40 + i))) {
                 ++okRaise;
             } catch {}
         } else if (kind == 7) {

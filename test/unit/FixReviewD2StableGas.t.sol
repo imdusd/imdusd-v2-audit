@@ -25,6 +25,11 @@ contract D2HeavyVault is ERC4626 {
         refuse = r;
     }
 
+    function accrue(uint256 amount) external {
+        (bool ok,) = asset().call(abi.encodeWithSignature("mint(address,uint256)", address(this), amount));
+        require(ok);
+    }
+
     function _withdraw(address caller, address receiver, address owner, uint256 assets, uint256 shares) internal override {
         if (refuse) {
             while (true) {}
@@ -36,30 +41,23 @@ contract D2HeavyVault is ERC4626 {
 }
 
 contract D2Caller {
-    function redeem(StableModule m, address stable, uint256 amountIn, uint256 g) external returns (bool ok, uint256 out) {
-        try m.redeem{gas: g}(stable, amountIn, 0, address(this)) returns (uint256 o) {
-            (ok, out) = (true, o);
-        } catch {}
-    }
-
-    function poke(StableModule m, address stable, uint256 g) external returns (bool ok) {
-        try m.poke{gas: g}(stable) {
-            ok = true;
-        } catch {}
-    }
-
-    function rebalance(StableModule m, address stable, uint256 g) external returns (bool ok) {
-        try m.rebalance{gas: g}(stable) {
-            ok = true;
-        } catch {}
+    /// @dev Any call at gas `g`; true if it did not revert.
+    function run(address target, bytes calldata data, uint256 g) external returns (bool ok) {
+        (ok,) = target.call{gas: g}(data);
     }
 }
 
-/// REGRESSION, a review before wave 7 (the review's proof passed before the fix: a stranger picked a gas limit at which an
-/// honest heavy withdraw ran out, and the exit returned 0 with the leg halted). PROPERTY: no caller's choice of gas makes an
-/// honest vault look like a refusal: a pull that fails with less than PULL_GAS left reverts (`PullGas`), so the halt is never
-/// written; a vault that really refuses still halts the leg once the call carries PULL_GAS. Routes: `redeem` (the exit's pull)
-/// and `rebalance` (its withdraw branch), both permissionless.
+/// Gas limits and the stable module. History: a review of the wave-6 fixes (D2) (a stranger picked a gas limit at which an honest heavy
+/// withdraw ran out, and the exit returned 0 with the leg HALTED) was answered by a gas floor, PULL_GAS, that told a starved
+/// pull from a refusal before the halt was written (and wave-7 judge L5 re-measured it two call levels down).
+/// THE STRUCTURE PASS removes the halt, the floor and the diagnosis: a vault call that fails reverts the
+/// transaction. PROPERTY (P5): no caller-chosen gas limit produces a state change: at every gas limit a call either reverts
+/// (nothing written) or ends in exactly the state the same call reaches with ample gas. Routes: `redeem` (past idle and
+/// within idle), `rebalance` (the withdraw branch and the deposit branch), `poke`, `harvest`, `mint`.
+/// CONVERTED: test_D2_noGasLimitFakesARefusal -> test_P5_redeemAtEveryGasLimit; test_D2_rebalanceCannotBeStarvedIntoAHalt ->
+/// test_P5_rebalanceAtEveryGasLimit; testFuzz_D2_honestHeavyVaultNeverHalts -> testFuzz_P5_noGasLimitChangesAnOutcome;
+/// test_D2_realRefusalStillHalts -> test_P5_aVaultThatBurnsAllItsGasOnlyReverts (a real refusal is not written either);
+/// test_D2_class_starvedPokeNeverClosesTheBand -> test_P5_pokeHarvestMintAtEveryGasLimit (now also the vault's views).
 contract FixReviewD2StableGasTest is StableBase {
     D2HeavyVault heavy;
     D2Caller caller;
@@ -71,86 +69,151 @@ contract FixReviewD2StableGasTest is StableBase {
         usds.approve(address(heavy), type(uint256).max);
         heavy.deposit(100_000_000e18, address(0xbeef));
         ERC4626Adapter a = new ERC4626Adapter(address(mod), IERC4626(address(heavy)));
+        vm.prank(governor);
+        mod.lowerYield(1, 0); // nothing is booked yet: the switch needs no call
         _govern(abi.encode(SET_YIELD | 1, address(a), uint16(7_500), uint16(2_500), uint128(10_000e18), uint16(2_000)));
         _mint(alice, address(usds), 40_000e18);
         mod.rebalance(address(usds)); // idle 10,000, vault 30,000
         heavy.setCost(4_000_000);
         caller = new D2Caller();
+        // the caller pays its own exits and mints
+        vm.prank(alice);
+        usd.transfer(address(caller), 30_000e18);
+        usds.mint(address(caller), 100_000e18);
+        vm.startPrank(address(caller));
+        usd.approve(address(mod), type(uint256).max);
+        usds.approve(address(mod), type(uint256).max);
+        vm.stopPrank();
     }
 
-    /// The reviewer's scan, inverted: no gas limit from 2.0M to 4.2M (nor anywhere up to 7M) starves the 4M withdraw into a halt.
-    function test_D2_noGasLimitFakesARefusal() public {
-        for (uint256 g = 200_000; g <= 7_000_000; g += 100_000) {
-            uint256 s = vm.snapshotState();
-            (bool ok, uint256 out) = caller.redeem(mod, address(usds), 20_000e18, g);
-            assertFalse(mod.leg(1).halted, "a gas limit halted the leg");
-            if (ok) assertGt(out, 19_000e18, "an exit that went through paid");
-            vm.revertToState(s);
+    /// @dev Everything the module stores for both legs, its hub row and what it holds.
+    function _state() internal view returns (bytes32) {
+        (uint256 bad,) = hub.lossOf(address(mod));
+        return keccak256(
+            abi.encode(mod.leg(0), mod.leg(1), bad, _hubOutstanding(), usds.balanceOf(address(mod)), usdc.balanceOf(address(mod)), usd.balanceOf(address(mod)), usd.totalSupply())
+        );
+    }
+
+    /// @dev Run `call` on the module from `caller` at gas `g`; require: the state untouched (it reverted, or `harvest`
+    /// returned having recognised nothing because the vault's read did not answer: wave-6 J3), or exactly the state the
+    /// ample-gas run reaches. Never a third state. Returns whether it reached the ample-gas state.
+    function _atGas(bytes memory data, uint256 g, bytes32 before, bytes32 ample) internal returns (bool landed) {
+        uint256 s = vm.snapshotState();
+        bool ok = caller.run(address(mod), data, g);
+        bytes32 got = _state();
+        if (!ok) assertEq(got, before, "P5: a reverted call wrote something");
+        else if (got != ample) assertEq(got, before, "P5: a gas limit produced a state the ample-gas call does not");
+        landed = got == ample;
+        vm.revertToState(s);
+    }
+
+    function _ample(bytes memory data) internal returns (bytes32 ample) {
+        uint256 s = vm.snapshotState();
+        assertTrue(caller.run(address(mod), data, 30_000_000), "control: the call lands with ample gas");
+        ample = _state();
+        vm.revertToState(s);
+    }
+
+    function _scan(bytes memory data, uint256 from, uint256 to, uint256 step) internal returns (uint256 landed, uint256 reverted) {
+        bytes32 before = _state();
+        bytes32 ample = _ample(data);
+        assertTrue(ample != before, "control: the call changes state");
+        for (uint256 g = from; g <= to; g += step) {
+            if (_atGas(data, g, before, ample)) ++landed;
+            else ++reverted;
         }
     }
 
-    /// Same for `rebalance`'s withdraw branch (a lowered yield share makes it withdraw).
-    function test_D2_rebalanceCannotBeStarvedIntoAHalt() public {
+    /// The reviewer's scan, restated: at no gas limit does an exit that needs the 4M withdraw end anywhere but "reverted" or
+    /// "paid in full as with ample gas" (it used to end "returned 0, leg halted").
+    function test_P5_redeemAtEveryGasLimit() public {
+        bytes memory past = abi.encodeCall(StableModule.redeem, (address(usds), 20_000e18, 0, address(caller)));
+        (uint256 landed, uint256 reverted) = _scan(past, 100_000, 7_000_000, 50_000);
+        assertGt(landed, 10, "not hollow: some limits land");
+        assertGt(reverted, 60, "not hollow: the starved band reverts");
+        bytes memory within = abi.encodeCall(StableModule.redeem, (address(usds), 5_000e18, 0, address(caller)));
+        (landed, reverted) = _scan(within, 20_000, 1_200_000, 10_000);
+        assertGt(landed, 50, "an exit idle covers never needs the vault's withdraw gas");
+        assertGt(reverted, 3);
+    }
+
+    /// Same for `rebalance`: its withdraw branch (the share cut to 0) and its deposit branch.
+    function test_P5_rebalanceAtEveryGasLimit() public {
         vm.prank(governor);
         mod.lowerYield(1, 0);
-        for (uint256 g = 200_000; g <= 9_000_000; g += 50_000) {
-            uint256 s = vm.snapshotState();
-            caller.rebalance(mod, address(usds), g);
-            assertFalse(mod.leg(1).halted, "a starved rebalance halted the leg");
-            vm.revertToState(s);
+        bytes memory rb = abi.encodeCall(StableModule.rebalance, (address(usds)));
+        (uint256 landed, uint256 reverted) = _scan(rb, 100_000, 9_000_000, 50_000);
+        assertGt(landed, 10);
+        assertGt(reverted, 60);
+    }
+
+    function test_P5_rebalanceDepositAtEveryGasLimit() public {
+        _mint(alice, address(usds), 9_000e18); // idle above its buffer: the deposit branch
+        bytes memory rb = abi.encodeCall(StableModule.rebalance, (address(usds)));
+        (uint256 landed, uint256 reverted) = _scan(rb, 50_000, 3_000_000, 10_000);
+        assertGt(landed, 10);
+        assertGt(reverted, 3);
+    }
+
+    /// The reads: `poke` (feed, freeze flag, and now nothing from the vault is recorded), `harvest` (the vault's `assets`),
+    /// `mint` (feed history, freeze flag, the vault's two views). A read starved of gas leaves too little to finish the call.
+    function test_P5_pokeHarvestMintAtEveryGasLimit() public {
+        heavy.accrue(1_000_000e18);
+        _pass(30 days);
+        usdsFeed.set(1e8);
+        usdcFeed.set(1e8);
+        bytes[4] memory calls = [
+            abi.encodeCall(StableModule.harvest, (address(usds))),
+            abi.encodeCall(StableModule.mint, (address(usds), 1_000e18, 0, address(caller))),
+            abi.encodeCall(StableModule.poke, (address(usds))),
+            abi.encodeCall(StableModule.poke, (address(usdc)))
+        ];
+        for (uint256 i; i < 4; ++i) {
+            bytes32 before = _state();
+            bytes32 ample = _ample(calls[i]);
+            // harvest and mint change state; a poke of a leg in band, unfrozen and whole writes nothing with ample gas, so
+            // for the two pokes every gas limit must leave the state untouched (a starved feed or freeze read would close
+            // the band if the rest of the call could finish on the gas the read left: wave-6 D2 class)
+            assertEq(ample != before, i < 2, "control");
+            uint256 landed;
+            for (uint256 g = 5_000; g <= 600_000; g += 1_000) {
+                if (_atGas(calls[i], g, before, ample)) ++landed;
+            }
+            assertGt(landed, 50, "not hollow");
+            assertFalse(mod.leg(1).halted || mod.leg(1).bandClosed || mod.leg(0).bandClosed);
         }
     }
 
-    /// FUZZ: any honest withdraw cost up to 4.9M (inside the vault: ~4.96M measured at the adapter), any gas limit: the leg is
-    /// never halted. Wave-7 judge L5: half the runs step finely through the band just above PULL_GAS, where a starved
-    /// withdraw two call levels down could still leave the module PULL_GAS (the 256-run spread missed it).
-    function testFuzz_D2_honestHeavyVaultNeverHalts(uint32 cost, uint32 gasLimit, bool viaRebalance) public {
+    /// FUZZ: any honest withdraw cost, any gas limit, either route: reverted and untouched, or the ample-gas state.
+    function testFuzz_P5_noGasLimitChangesAnOutcome(uint32 cost, uint32 gasLimit, bool viaRebalance) public {
         heavy.setCost(uint256(cost) % 4_900_000);
         uint256 g = gasLimit % 2 == 0 ? 5_050_000 + uint256(gasLimit) % 500_000 : 100_000 + uint256(gasLimit) % 12_000_000;
+        bytes memory data;
         if (viaRebalance) {
             vm.prank(governor);
             mod.lowerYield(1, 0);
-            caller.rebalance(mod, address(usds), g);
+            data = abi.encodeCall(StableModule.rebalance, (address(usds)));
         } else {
-            caller.redeem(mod, address(usds), 20_000e18, g);
+            data = abi.encodeCall(StableModule.redeem, (address(usds), 20_000e18, 0, address(caller)));
         }
-        assertFalse(mod.leg(1).halted);
+        bytes32 before = _state();
+        _atGas(data, g, before, _ample(data));
     }
 
-    /// Control: a vault that really refuses (burns all it is given) still halts the leg once the call carries PULL_GAS, and
-    /// the exit returns 0 with nothing moved (wave-6 J0 kept); with less gas the exit reverts and nothing is written.
-    function test_D2_realRefusalStillHalts() public {
+    /// A vault that really refuses (burns all it is given, however much): every call that needs it reverts at every gas
+    /// limit and writes nothing (no halt, no share cut, no reported loss); an exit idle covers lands all the same.
+    function test_P5_aVaultThatBurnsAllItsGasOnlyReverts() public {
         heavy.setRefuse(true);
-        uint256 s = vm.snapshotState();
-        (bool ok,) = caller.redeem(mod, address(usds), 20_000e18, 3_000_000);
-        assertFalse(ok, "under PULL_GAS: reverts");
-        assertFalse(mod.leg(1).halted);
-        vm.revertToState(s);
-        uint256 bal = usd.balanceOf(alice);
-        vm.prank(alice);
-        uint256 out = mod.redeem{gas: 6_000_000}(address(usds), 20_000e18, 0, alice);
-        assertEq(out, 0, "J0: an exit idle cannot serve returns 0");
-        assertEq(usd.balanceOf(alice), bal, "nothing taken");
-        assertTrue(mod.leg(1).halted, "the refusal halted the leg");
-        assertFalse(mod.mintOpen(address(usds)));
-    }
-
-    /// CLASS (the other gas-sensitive reads): `poke` writes a band close when the feed or the issuer's freeze flag reads
-    /// unreadable, and both are read with all the gas (63/64). Starving them needs the rest of `poke` to finish on the 1/64
-    /// kept, which a cheap read (Chainlink, `isBlacklisted`) cannot leave: scan every gas limit, the band never closes while
-    /// the feed is in band and nothing is frozen. Both legs (USDC carries a freeze selector; USDS a vault).
-    function test_D2_class_starvedPokeNeverClosesTheBand() public {
-        address[2] memory legs_ = [address(usdc), address(usds)];
-        for (uint256 i; i < 2; ++i) {
-            mod.poke(legs_[i]);
-            assertFalse(mod.leg(i).bandClosed, "control: in band");
-            for (uint256 g = 5_000; g <= 400_000; g += 1_000) {
-                uint256 s = vm.snapshotState();
-                caller.poke(mod, legs_[i], g);
-                assertFalse(mod.leg(i).bandClosed, "a starved poke closed the band");
-                assertFalse(mod.leg(i).halted, "a starved poke halted the leg");
-                vm.revertToState(s);
-            }
+        bytes32 before = _state();
+        for (uint256 g = 1_000_000; g <= 25_000_000; g += 4_000_000) {
+            assertFalse(caller.run(address(mod), abi.encodeCall(StableModule.redeem, (address(usds), 20_000e18, 0, address(caller))), g));
+            assertEq(_state(), before, "a refusal was written");
         }
+        assertFalse(mod.leg(1).halted);
+        assertEq(mod.leg(1).yieldBps, 7_500);
+        assertTrue(mod.mintOpen(address(usds)), "the views still say it pays: nothing here knows better");
+        assertTrue(caller.run(address(mod), abi.encodeCall(StableModule.redeem, (address(usds), 5_000e18, 0, address(caller))), 1_000_000), "idle exit");
+        heavy.setRefuse(false);
+        assertTrue(caller.run(address(mod), abi.encodeCall(StableModule.redeem, (address(usds), 20_000e18, 0, address(caller))), 8_000_000), "P4: it pays again, no act");
     }
 }

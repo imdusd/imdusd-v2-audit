@@ -10,6 +10,7 @@ import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
 import {MockERC20} from "./Mocks.sol";
 import {MockStakedImd} from "./MockStakedImd.sol";
 import {TestSpoke} from "./HubKit.sol";
+import {Gov} from "./Gov.sol";
 
 contract WithCode {}
 
@@ -48,19 +49,19 @@ abstract contract FixedBase is Test {
         vm.warp(1_800_000_000);
         vm.roll(20_000_000);
         usd = new ImdUSD(address(this), 1_000_000e18, address(0));
-        hub = new MinterHub(usd, governor, treasury, 5_000_000e18, 500_000e18, 500_000e18, 3);
+        hub = new MinterHub(usd, Gov.tl(governor), treasury, 5_000_000e18, 500_000e18, 500_000e18, 3);
         usd.wire(address(new WithCode()), address(hub), address(new WithCode()));
         imd = new MockERC20("IMD", 18);
         simd = new MockStakedImd(imd);
-        fl = new FixedLoans(IMinterHub(address(hub)), IERC20(address(simd)), treasury, governor, PRICE, _terms(), _limits());
+        fl = new FixedLoans(IMinterHub(address(hub)), IERC20(address(simd)), treasury, Gov.tl(governor), PRICE, _terms(), _limits());
         faucet = new TestSpoke(hub);
         MinterHub.NewSpoke[] memory list = new MinterHub.NewSpoke[](2);
         list[0] = MinterHub.NewSpoke(address(faucet), 4_000_000e18, false, 0);
         list[1] = MinterHub.NewSpoke(address(fl), CAP, true, 5_000);
         vm.prank(governor);
-        hub.propose(abi.encode(uint8(0x10), list));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), list));
         _pass(48 hours);
-        hub.applyPending(0x10);
+        Gov.exec(address(hub), 0x10);
         // a vault others use too, at 8 IMD per 1.0 sIMD
         imd.mint(address(this), 1_000_000e18);
         imd.approve(address(simd), type(uint256).max);
@@ -109,7 +110,7 @@ abstract contract FixedBase is Test {
 
     function _gov(bytes memory payload) internal {
         vm.prank(governor);
-        fl.propose(payload);
+        Gov.tlOf(address(fl)).queue(address(fl), payload);
     }
 
     /// @dev Propose, wait, a stranger applies, the Safe affirms (wave-6 swarm J2/J3/J4: an applied change lends only after an
@@ -117,14 +118,13 @@ abstract contract FixedBase is Test {
     function _govApply(bytes memory payload) internal {
         _gov(payload);
         _pass(48 hours);
-        vm.prank(stranger);
-        fl.applyPending(abi.decode(payload, (uint8)));
+        Gov.execNotBy(stranger, address(fl), abi.decode(payload, (uint8)));
         _affirm();
     }
 
     function _hubGov(bytes memory payload) internal {
         vm.prank(governor);
-        hub.propose(payload);
+        Gov.tlOf(address(hub)).queue(address(hub), payload);
     }
 
     /// @dev Into the window in which `extend(id)` is allowed, with the price affirmed.

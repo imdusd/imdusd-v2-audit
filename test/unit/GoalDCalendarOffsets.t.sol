@@ -7,6 +7,7 @@ pragma solidity 0.8.38;
 import {Test} from "forge-std/Test.sol";
 import {MarketCalendar2} from "src/stocks/MarketCalendar2.sol";
 import {RobinhoodConfig} from "script/DeployConfig.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract GovLiveCal is Test {
  address governor = makeAddr("safe");
@@ -15,7 +16,7 @@ contract GovLiveCal is Test {
 
  function setUp() public {
   (uint32[] memory closed, uint32[] memory early) = RobinhoodConfig.nyse2026to2028();
-  cal = new MarketCalendar2(governor, closed, early);
+  cal = new MarketCalendar2(Gov.tl(governor), closed, early);
   T = cal.daysFromCivil(2026, 10, 19);
   vm.warp(T * 1 days + 14 hours);
  }
@@ -25,7 +26,7 @@ contract GovLiveCal is Test {
   e[0] = uint64(day << 32 | west);
   uint256 kept = cal.keptOffsets();
   vm.prank(governor);
-  cal.propose(abi.encode(uint8(2), kept, e));
+  Gov.tlOf(address(cal)).queue(address(cal), abi.encode(uint8(2), kept, e));
  }
 
  // F6: what a matured SET_OFFSETS does depends on the UTC day it is applied: the entries it was written to replace
@@ -34,11 +35,11 @@ contract GovLiveCal is Test {
   late = bound(late, 0, 7 days);
   _offsets(T + 5, 5 hours); // a wrong entry: EST from Saturday, a week before DST ends
   vm.warp(vm.getBlockTimestamp() + 48 hours);
-  cal.applyPending();
+  Gov.exec(address(cal));
   _offsets(T + 12, 0); // the correction, proposed at once: "the future part of the table is: computed rule from T+12"
   vm.warp(vm.getBlockTimestamp() + 48 hours); // day T+4, 14:00 UTC
   uint256 snap = vm.snapshotState();
-  cal.applyPending();
+  Gov.exec(address(cal));
   uint256 atEta = cal.offsetOf(T + 7);
   assertEq(atEta, 4 hours);
   vm.revertToState(snap);
@@ -46,11 +47,11 @@ contract GovLiveCal is Test {
   if (vm.getBlockTimestamp() / 1 days >= T + 5) {
    // the wrong entry's day has come: the table the proposal was written against is gone, so the apply is refused
    vm.expectRevert(abi.encodeWithSelector(MarketCalendar2.BadOffset.selector, uint256(0)));
-   cal.applyPending();
+   Gov.exec(address(cal));
    assertEq(cal.offsetOf(T + 7), 5 hours, "nothing applied; the Safe re-proposes knowingly");
    return;
   }
-  cal.applyPending();
+  Gov.exec(address(cal));
   assertEq(cal.offsetOf(T + 7), atEta, "P1: the same proposal, applied later, leaves the wrong offset in force for good");
  }
 

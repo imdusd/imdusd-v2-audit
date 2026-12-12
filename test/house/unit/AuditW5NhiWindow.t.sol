@@ -7,7 +7,7 @@ import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {ParametersBase} from "../../../src/house/ParametersBase.sol";
 import {Pricer} from "../../../src/house/Pricer.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {DoorNhiLeaf} from "./PricerTwin.t.sol";
 
 /// @notice FIXED BEFORE AUDIT WAVE 5 (NHI bound per TIME, not per epoch). Wave 4 bounded NHI one cap per

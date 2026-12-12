@@ -7,8 +7,8 @@ import {W5Bridge} from "../utils/W5Bridge.sol";
 /// A forged stockpile verified at the endpoint while the path is closed cannot be told apart from honest packets on chain
 /// (lzReceive does not know when a packet was verified), so after any reopening it runs in pieces that fit the refilling
 /// allowance: instant Received, no Queued. The response is procedural, the VOID SWEEP: before any reopening the Safe voids
-/// every forged payload the endpoint stores for the path. A forgery the Safe only HELD now always queues when it runs
-/// (a review before wave 5b), so a hold is a delay, not a void: the claim it becomes must be cancelled within D.
+/// every forged payload the endpoint stores for the path. A refusal does not
+/// expire: a forgery refused in time never runs.
 /// BOUND (launch C 10,000, D 12 h):
 ///   Safe acts within D (pause, or C 0 + a cutoff at or before the first forged Queued) AND sweeps before reopening:
 ///     forged mints <= C x (1 + D / 1 day) = 15,000, across any number of reopenings;
@@ -79,15 +79,18 @@ contract AuditW5BridgeIncidentBoundTest is W5Bridge {
         assertLe(after_, C * (vm.getBlockTimestamp() - t0) / 1 days, "faster than C per day after the reopening");
     }
 
-    /// A forgery the Safe only held runs at the hold's end as a claim; cancelled within D it never mints.
-    function test_heldForgeryQueuesAtExpiry() public {
-        uint256 f = _forge(16_000e18);
-        (uint64 n,) = _origin(f);
+    /// A forgery refused by mistake-then-lifted runs as a claim; cancelled within D it never mints.
+    function test_liftedForgeryQueuesAndCancels() public {
+        uint256 f = _forge(6_000e18); // fits the instant cap: only the lifted refusal makes it queue
+        (uint64 n, bytes32 snd) = _origin(f);
+        bytes32 h = homeEp.payloadHashOf(f);
         vm.prank(safe);
-        rh.hold(HOME, n);
+        rh.refuse(HOME, snd, n, h);
         _warp(72 hours);
+        assertFalse(homeEp.deliver(f), "nothing expires");
+        _governRh(abi.encode(uint8(12), HOME, snd, n, h));
         assertTrue(homeEp.deliver(f));
-        assertEq(rhTok.balanceOf(attacker), 0, "a held forgery minted at once at its expiry");
+        assertEq(rhTok.balanceOf(attacker), 0, "a lifted forgery minted at once");
         bytes32 k = _claimKey(homeEp, f);
         vm.prank(safe);
         rh.cancelClaim(HOME, k);

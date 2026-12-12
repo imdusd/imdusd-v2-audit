@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
 import {stdStorage, StdStorage} from "forge-std/Test.sol";
 import {HubBase} from "../utils/HubBase.sol";
 import {LedgerBase} from "../../src/LedgerBase.sol";
-import {GovernedByKind} from "../../src/GovernedByKind.sol";
+import {Governed} from "../../src/Governed.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// A governance decision after an internal review.
 /// PROPERTIES. (1) An exotic hub loss brakes core borrowing only past the hub reserve plus the exotic margin: at
@@ -23,12 +25,12 @@ contract AuditD1ExoticMarginTest is HubBase {
         _borrow(alice, 100e18, 100_000e18); // core debt
         uint8 k = params.SET_EXOTIC_MARGIN();
         vm.prank(governor);
-        params.propose(abi.encode(k, MARGIN));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, MARGIN));
         vm.warp(vm.getBlockTimestamp() + 48 hours - 1);
         vm.expectPartialRevert(bytes4(keccak256("TooEarly(uint256)")));
-        params.applyPending(k); // a raise waits 48 h
+        Gov.exec(address(params), k); // a raise waits 48 h
         _pass(1);
-        params.applyPending(k);
+        Gov.exec(address(params), k);
         assertEq(params.exoticMargin(), MARGIN);
         house.mint(address(house), 50_000e18); // the exotic row's outstanding
         mod.mint(address(mod), 50_000e18); // the non-exotic row's
@@ -45,7 +47,7 @@ contract AuditD1ExoticMarginTest is HubBase {
         try ledger.open(ETH, uint256(keccak256(abi.encode(vm.getBlockTimestamp(), gasleft()))), Adjust(int256(10e18), int256(1_000e18), 0.05e18, p, n, false, type(uint256).max, address(0))) {
             ok = true;
         } catch (bytes memory err) {
-            assertEq(bytes4(err), LedgerBase.Braked.selector, "only the brake refuses");
+            assertEq(bytes4(err), LedgerCommon.Braked.selector, "only the brake refuses");
         }
     }
 
@@ -101,7 +103,7 @@ contract AuditD1ExoticMarginTest is HubBase {
         assertEq(params.exoticMargin(), 0);
         assertFalse(_canBorrow(), "no margin: the exotic loss past the reserve brakes");
         vm.prank(stranger);
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
+        vm.expectRevert(Governed.NotGovernor.selector);
         params.lowerExoticMargin(0);
     }
 
@@ -110,6 +112,6 @@ contract AuditD1ExoticMarginTest is HubBase {
         uint8 k = params.SET_EXOTIC_MARGIN();
         vm.prank(governor);
         vm.expectRevert(bytes4(keccak256("OutOfBounds()")));
-        params.propose(abi.encode(k, maxM + 1));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, maxM + 1));
     }
 }

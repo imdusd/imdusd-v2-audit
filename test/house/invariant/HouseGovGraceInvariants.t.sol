@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../../src/common/LedgerCommon.sol";
+import {ParametersCommon} from "../../../src/common/ParametersCommon.sol";
 import {Test} from "forge-std/Test.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {ParametersBase} from "../../../src/house/ParametersBase.sol";
 import {Parameters} from "../../../src/house/Parameters.sol";
@@ -14,6 +16,7 @@ import {LedgerBase} from "../../../src/house/LedgerBase.sol";
 import {Liquidator} from "../../../src/house/Liquidator.sol";
 import {Pricer} from "../../../src/house/Pricer.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 contract HouseGovGraceYRate {
     uint256 public rate = 1e18;
@@ -52,7 +55,7 @@ contract HouseGovGraceHandler is Test {
     address[3] internal users;
 
     struct Ghost {
-        ParametersBase.LiqRisk rec;
+        ParametersCommon.LiqRisk rec;
         uint256 harsherAt;
         bool set;
     }
@@ -170,7 +173,7 @@ contract HouseGovGraceHandler is Test {
         else r.yieldFee = uint64(bound(value, 0, 0.25e18));
         bytes memory pl = abi.encode(params.SET_RISK(), ilk, r);
         vm.prank(governor);
-        try params.propose(pl) {} catch {}
+        try Gov.tlOf(address(params)).queue(address(params), pl) {} catch {}
     }
 
     /// A skew RAISE on either type (the change whose bound and stored quotes differ for a week: the case I3/I4 look at).
@@ -181,14 +184,14 @@ contract HouseGovGraceHandler is Test {
         r.skew = uint64(bound(value, uint256(r.skew) + 0.01e18, 0.25e18));
         bytes memory pl = abi.encode(params.SET_RISK(), ilk, r);
         vm.prank(governor);
-        try params.propose(pl) {} catch {}
+        try Gov.tlOf(address(params)).queue(address(params), pl) {} catch {}
     }
 
     function proposeTarget(uint256 seed) external {
         uint64 b = seed % 4 == 0 ? 0 : uint64(bound(seed, 0.05e18, 0.5e18));
         bytes memory pl = abi.encode(params.SET_TARGET(), ETH, b);
         vm.prank(governor);
-        try params.propose(pl) {} catch {}
+        try Gov.tlOf(address(params)).queue(address(params), pl) {} catch {}
     }
 
     /// A stranger applies a matured change at a moment of its choosing (I2 checked in the same block).
@@ -199,8 +202,7 @@ contract HouseGovGraceHandler is Test {
             (bool ok, bool priced) = ledger.healthy(ids[i]);
             was[i] = ok && priced && ledger.debtOf(ids[i]) != 0;
         }
-        vm.prank(stranger);
-        try params.applyPending(kind) {
+        Gov.asGov(address(params)); try Gov.tlOf(address(params)).execute(Gov.idOf(address(params), kind)) {
             ++applies;
             for (uint256 i; i < ids.length; ++i) {
                 (bool ok,) = ledger.healthy(ids[i]);
@@ -208,7 +210,7 @@ contract HouseGovGraceHandler is Test {
                 Ghost storage g = ghosts[ids[i]];
                 if (!g.set || g.harsherAt != 0) continue;
                 bytes32 ilk = i % 2 == 0 ? ETH : YLD;
-                ParametersBase.LiqRisk memory n = params.boundRisk(ilk, params.riskVersion(ilk));
+                ParametersCommon.LiqRisk memory n = params.boundRisk(ilk, params.riskVersion(ilk));
                 if (_harsher(n, g.rec)) g.harsherAt = block.timestamp;
             }
         } catch {}
@@ -289,10 +291,10 @@ contract HouseGovGraceHandler is Test {
     /// The debt the position's pending harvest leaves at its BOUND record (the quote at the bound skew, the bound yieldFee),
     /// and whether the STORED quote prices that harvest differently right now (a skew gap with yield pending).
     function _boundView(bytes32 ilk, uint256 id) internal view returns (uint256 debt, bool gap) {
-        LedgerBase.Position memory p = ledger.position(id);
+        LedgerCommon.Position memory p = ledger.position(id);
         debt = ledger.debtOf(id);
         if (ilk != YLD || debt == 0 || p.collateral == 0) return (debt, false);
-        ParametersBase.LiqRisk memory rec = params.boundRisk(ilk, p.version);
+        ParametersCommon.LiqRisk memory rec = params.boundRisk(ilk, p.version);
         Pricer.Quote memory q = pricer.quoteAt(ilk, rec.skew);
         uint256 rateNow = yrate.rate();
         uint256 mark = p.yieldMark;
@@ -303,17 +305,17 @@ contract HouseGovGraceHandler is Test {
         debt -= Math.min(net, debt);
     }
 
-    function _harsher(ParametersBase.LiqRisk memory n, ParametersBase.LiqRisk memory v) internal pure returns (bool) {
+    function _harsher(ParametersCommon.LiqRisk memory n, ParametersCommon.LiqRisk memory v) internal pure returns (bool) {
         return n.mat > v.mat || n.chop > v.chop || n.skew > v.skew || n.yieldFee > v.yieldFee || n.dust > v.dust
             || (v.buffer != 0 && (n.buffer == 0 || n.buffer > v.buffer));
     }
 
     /// Health under `rec` after the pending harvest at rec.yieldFee, priced at the quote for rec.skew (Ledger._afterHarvest,
     /// _yieldTake and _healthy, written out).
-    function _healthyUnder(bytes32 ilk, uint256 id, ParametersBase.LiqRisk memory rec) internal view returns (bool) {
+    function _healthyUnder(bytes32 ilk, uint256 id, ParametersCommon.LiqRisk memory rec) internal view returns (bool) {
         Pricer.Quote memory q = pricer.quoteAt(ilk, rec.skew);
         if (!q.priced) return false;
-        LedgerBase.Position memory p = ledger.position(id);
+        LedgerCommon.Position memory p = ledger.position(id);
         uint256 coll = p.collateral;
         uint256 debt = ledger.debtOf(id);
         if (ilk == YLD && debt != 0 && coll != 0) {

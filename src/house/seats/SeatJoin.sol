@@ -10,7 +10,7 @@ import {TransientReentrancyGuard} from "../../TransientReentrancyGuard.sol";
 import {Ledger} from "../Ledger.sol";
 import {Parameters} from "../Parameters.sol";
 import {Liquidator} from "../Liquidator.sol";
-import {IFeed} from "../interfaces/IFeed.sol";
+import {IFeed} from "../../interfaces/IFeed.sol";
 import {SeatFeed} from "../feeds/SeatFeed.sol";
 import {SeatAccount, IImdAgentAdapter} from "./SeatAccount.sol";
 import {IHolderJoin, IAuctionJoin} from "../interfaces/IPositions.sol";

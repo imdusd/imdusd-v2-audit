@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {ParametersCommon} from "src/common/ParametersCommon.sol";
 import {Modules} from "test/utils/Modules.sol";
 import "forge-std/Test.sol";
 import {Parameters} from "src/Parameters.sol";
 import {ParametersBase} from "src/ParametersBase.sol";
 import {IFeed} from "src/interfaces/IFeed.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract W1GovStub {}
 
@@ -70,7 +72,7 @@ contract AuditW1BatchItemsTest is Test {
         items[0] = abi.encode(uint8(1), ETH, _risk(2_000_000e18)); // an ETH line raise
         items[1] = second;
         vm.prank(gov);
-        params.propose(abi.encode(uint8(17), items)); // BATCH
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(17), items)); // BATCH
     }
 
     /// Control: with well-formed items, the Safe can freeze WBTC at once and the ETH batch stays queued.
@@ -88,21 +90,22 @@ contract AuditW1BatchItemsTest is Test {
         items[1] = abi.encode(uint8(19)); // one word (SET_UNBACKED_BRAKE; day 1: kinds 3 and 14 are retired, see below)
         vm.startPrank(gov);
         vm.expectRevert(bytes("")); // the one-word item fails to decode at propose (no reason data), not some other check
-        params.propose(abi.encode(uint8(17), items));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(17), items));
         vm.expectRevert(bytes(""));
-        params.propose(abi.encode(uint8(19)));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(19)));
         vm.stopPrank();
-        (, uint256 eta) = params.pendingOf(17);
+        (, uint256 eta) = Gov.pendingOf(address(params), 17);
         assertEq(eta, 0, "nothing queued");
     }
 
     /// The batch's own type can still be lowered at once (the lower cancels the batch, which carries its line).
     function test_instantLowerOfTheBatchedTypeStillWorks() public {
         _proposeBatch(abi.encode(uint8(19), uint64(0.01e18))); // SET_UNBACKED_BRAKE (day 1: kinds 3 and 14 are retired)
+        Gov.clear(address(params));
         vm.prank(gov);
         params.lowerLine(ETH, 0);
         assertEq(params.storedRisk(ETH).line, 0);
-        (, uint256 eta) = params.pendingOf(17);
+        (, uint256 eta) = Gov.pendingOf(address(params), 17);
         assertEq(eta, 0, "the batch carrying ETH's line is cancelled");
     }
 
@@ -117,24 +120,24 @@ contract AuditW1BatchItemsTest is Test {
         items[0] = abi.encode(uint8(1), ETH, _risk(2_000_000e18));
         vm.startPrank(gov);
         for (uint256 i; i < retired.length; ++i) {
-            vm.expectRevert(ParametersBase.UnknownKind.selector);
-            params.propose(abi.encode(retired[i], uint256(1)));
-            vm.expectRevert(ParametersBase.UnknownKind.selector);
-            params.propose(abi.encode(retired[i], ETH, uint8(1), uint256(1))); // the old group payload
-            vm.expectRevert(ParametersBase.UnknownKind.selector);
-            params.propose(abi.encode(retired[i], address(this), uint256(10), uint256(1))); // the old seat-limits payload
-            vm.expectRevert(ParametersBase.UnknownKind.selector);
-            params.propose(abi.encode(retired[i], address(this), address(this), bytes4(0x12345678), uint8(1))); // seat claim
-            vm.expectRevert(ParametersBase.UnknownKind.selector);
-            params.propose(abi.encode(retired[i], address(this)));
-            vm.expectRevert(ParametersBase.UnknownKind.selector);
-            params.propose(abi.encode(retired[i]));
+            vm.expectRevert(ParametersCommon.UnknownKind.selector);
+            Gov.tlOf(address(params)).queue(address(params), abi.encode(retired[i], uint256(1)));
+            vm.expectRevert(ParametersCommon.UnknownKind.selector);
+            Gov.tlOf(address(params)).queue(address(params), abi.encode(retired[i], ETH, uint8(1), uint256(1))); // the old group payload
+            vm.expectRevert(ParametersCommon.UnknownKind.selector);
+            Gov.tlOf(address(params)).queue(address(params), abi.encode(retired[i], address(this), uint256(10), uint256(1))); // the old seat-limits payload
+            vm.expectRevert(ParametersCommon.UnknownKind.selector);
+            Gov.tlOf(address(params)).queue(address(params), abi.encode(retired[i], address(this), address(this), bytes4(0x12345678), uint8(1))); // seat claim
+            vm.expectRevert(ParametersCommon.UnknownKind.selector);
+            Gov.tlOf(address(params)).queue(address(params), abi.encode(retired[i], address(this)));
+            vm.expectRevert(ParametersCommon.UnknownKind.selector);
+            Gov.tlOf(address(params)).queue(address(params), abi.encode(retired[i]));
             items[1] = abi.encode(retired[i], uint256(1));
-            vm.expectRevert(ParametersBase.UnknownKind.selector);
-            params.propose(abi.encode(uint8(17), items));
+            vm.expectRevert(ParametersCommon.UnknownKind.selector);
+            Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(17), items));
         }
         vm.stopPrank();
-        assertEq(params.pendingKinds(), 0, "nothing queued");
+        assertEq(Gov.kinds(address(params)), 0, "nothing queued");
         // No constant names them any more, and the live numbers around them are unchanged.
         assertEq(params.SET_RISK(), 1);
         assertEq(params.ADD_ILK(), 2);

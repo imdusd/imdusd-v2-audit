@@ -7,6 +7,9 @@ import os, sys
 F = "src/spokes/FixedLoans.sol"
 I = "invariant_I1toI7_noPropertyBrokenByAnyAction|testFuzz_I1toI8_everyActorAnyOrder"
 ROWS = [
+    # The structure pass: the rows "an instant act leaves the pending loosening" are GONE with the code they mutated (no
+    # contract holds or drops a pending change any more). Their property (nothing queued lands unless the Safe executes it; the
+    # Safe's batch [timelock.cancelAll(target), act] withdraws it) is the Timelock's: test/fixtures/timelock/mutants.py.
     ("P1 repay reads the pause", "        if (l.state != OPEN) revert NotOpen();\n        (uint256 shares, uint256 debt)", "        if (paused) revert IsPaused();\n        if (l.state != OPEN) revert NotOpen();\n        (uint256 shares, uint256 debt)", "test_P1_repayInEveryGovernanceAndHubState"),
     ("P1 repay reads the hub's room", "        if (amount == 0) revert ZeroAmount();\n        uint256 rest", "        if (hub.room(address(this)) == 0) revert OverCap();\n        uint256 rest", "test_P1_repayInEveryGovernanceAndHubState"),
     ("P1 repay needs a live price", "        if (amount == 0) revert ZeroAmount();\n        uint256 rest", "        _live();\n        uint256 rest", "test_P1_repayInEveryGovernanceAndHubState"),
@@ -82,12 +85,6 @@ ROWS = [
     ("no minOut", "if (debt - fee < minOut) revert MinOut();", "", "test_open_refusals"),
     ("(e) the reserve share not paid", "        if (res != 0) {\n", "        if (res != 0 && false) {\n", "test_open_lendsThePriceLessTheFee_andSplitsTheFee"),
     ("gov lowering can raise the price", "        if (p < lendPrice) {\n", "        if (p != lendPrice) {\n", "test_gov_instantTighteningNeverReverts_andNeverLoosens"),
-    ("gov lowering leaves the pending raise", "        _clear(SET_LEND_PRICE);\n        if (p < lendPrice)", "        if (p < lendPrice)", "test_gov_aRaiseIsRevalidatedAgainstThePriceInForce"),
-    ("gov daily lower leaves SET_LIMITS", "        _clear(SET_LIMITS);\n        if (x < _limits.dailyLimit)", "        if (x < _limits.dailyLimit)", "test_gov_maturedRaiseCannotOutliveALowerOrAPause"),
-    ("gov surge lower leaves SET_LIMITS", "        _clear(SET_LIMITS);\n        if (x < _limits.surgeLimit)", "        if (x < _limits.surgeLimit)", "test_gov_maturedRaiseCannotOutliveALowerOrAPause"),
-    ("gov pause leaves UNPAUSE", "        _clear(UNPAUSE);\n", "", "test_gov_maturedRaiseCannotOutliveALowerOrAPause"),
-    ("gov pause leaves the price raise", "        _clear(UNPAUSE);\n        _clear(SET_LEND_PRICE);\n", "        _clear(UNPAUSE);\n", "test_gov_maturedRaiseCannotOutliveALowerOrAPause"),
-    ("gov pause leaves SET_TERMS", "        _clear(SET_TERMS);\n", "", "test_gov_maturedRaiseCannotOutliveALowerOrAPause"),
     ("gov raise without bound", " || uint256(p) * 10_000 > uint256(lendPrice) * MAX_RAISE_BPS) revert", ") revert", "test_gov_raiseIs48h_atMost25PercentOfThePriceAtApply"),
     ("gov SET_LIMITS may lower", "            if (x.dailyLimit < _limits.dailyLimit || x.surgeLimit < _limits.surgeLimit) revert BadConfig();\n", "", "test_gov_boundsOnTermsAndLimits"),
     ("gov UNPAUSE while open", "            if (!paused) revert BadConfig();\n", "", "test_gov_boundsOnTermsAndLimits"),
@@ -106,7 +103,8 @@ ROWS = [
     ("J1 anyone repays in part", "            if (msg.sender != l.borrower) revert NotBorrower();\n            if (rest < l.minDebt) revert TooSmall();", "            if (rest < l.minDebt) revert TooSmall();", "test_J1_strangerCannotRepayInPart_soCannotTakeTheExtensionAway|test_P1_dustRepayInFrontCannotBlockAFullRepay"),
     ("J2 an applied change keeps the affirm", "        affirmedAt = 0;\n", "", "test_J2_aRaiseAppliedAfterTheAffirmLendsNothingUntilReaffirmed|test_J3_aTermsApplyInFrontRevertsTheOpen|test_J4_noSecondExtensionAcrossASetTermsApply"),
     # A review before wave 7 (FixReviewD3FixedAffirm.t.sol): affirm binds the numbers the Safe read.
-    ("D3 affirm binds no numbers (before the fix)", "        if (h != configHash()) revert ConfigChanged();\n", "", "test_D3_affirmBindsTheNumbers|testFuzz_D3_lendingOpenOnlyOnAffirmedNumbers"),
+    ("D3 affirm binds no numbers (before the fix)", "        if (h != configHash()) revert ConfigChanged();\n", "", "test_D3_affirmBindsTheNumbers|testFuzz_D3_lendingOpenOnlyOnAffirmedNumbers|testFuzz_G2_theSafesOwnExecuteBetweenBuildAndFile"),
+    ("G2 lowerLendPrice can raise", "        if (p < lendPrice) {\n            lendPrice = p;", "        if (p != lendPrice) {\n            lendPrice = p;", "testFuzz_G2_noStrangerCanRevertTheFlFile"),
     ("D3 the hash leaves out the limits", "keccak256(abi.encode(lendPrice, _terms, _limits))", "keccak256(abi.encode(lendPrice, _terms))", "test_D3_configHashCoversPriceTermsLimits|testFuzz_D3_lendingOpenOnlyOnAffirmedNumbers"),
     ("D3 the hash leaves out the terms", "keccak256(abi.encode(lendPrice, _terms, _limits))", "keccak256(abi.encode(lendPrice, _limits))", "test_D3_configHashCoversPriceTermsLimits|testFuzz_D3_lendingOpenOnlyOnAffirmedNumbers"),
     ("D3 the hash leaves out the lend price (review w7 r1)", "keccak256(abi.encode(lendPrice, _terms, _limits))", "keccak256(abi.encode(_terms, _limits))", "test_D3_configHashCoversPriceTermsLimits|testFuzz_D3_lendingOpenOnlyOnAffirmedNumbers"),
@@ -129,10 +127,7 @@ ROWS = [
     ("D14 affirm keeps the old minimum", "(_affirmedPrice, _affirmedMinDebt, _affirmedEvery) = (lendPrice, _limits.minDebt, _limits.affirmEvery);", "(_affirmedPrice, _affirmedEvery) = (lendPrice, _limits.affirmEvery);", "test_D14_aLowerMinimumAppliedIsNotTaken"),
     ("D14 extend ignores the pause", "        if (paused) revert IsPaused();\n        (uint256 liveUntil", "        (uint256 liveUntil", "test_D14_pauseStopsExtensions_anUnpauseAppliedReopensThemOnTheAffirmedNumbers"),
     ("J6 a zero fee is allowed", "t.feeBps == 0 || t.feeBps > 1_000", "t.feeBps > 1_000", "test_J6_zeroFeeTermsAreRefused"),
-    # A review before wave 7 (FixReview2FixedFlBatch.t.sol): the FL Safe file is never built across a pending SET_TERMS / SET_LIMITS.
     # Wave-7 panel 3 judge (AuditW7JudgeFixed.t.sol).
-    ("W7 L2 lowerAndAffirm does not lower", "        _lower(p);\n        bytes32 now_ = configHash();", "        bytes32 now_ = configHash();", "test_L2_flFileLowerLandsAfterALaterProposalMatures"),
-    ("W7 L2 lowerAndAffirm affirms numbers nobody read", "        if (h != now_) {", "        if (false) {", "test_L2_flFileLowerLandsAfterALaterProposalMatures"),
     ("W7 L3 the bound open binds nothing", "        if (expect != configHash()) revert ConfigChanged();\n        return open(shares, minOut);", "        expect;\n        return open(shares, minOut);", "test_L3_openBoundToWhatSheReadIsRefusedAfterAnApplyAndSignedAffirmInFront"),
     ("W7 L3 the bound extend binds nothing", "        if (expect != extendHash()) revert ConfigChanged();", "        expect;", "test_L3_extendBoundToWhatSheReadIsRefusedAfterASignedAffirmInFront"),
     ("W7 L3 extendHash leaves out the terms", "        return keccak256(abi.encode(lend, t, minDebt));", "        t;\n        return keccak256(abi.encode(lend, minDebt));", "test_L3_extendBoundToWhatSheReadIsRefusedAfterASignedAffirmInFront"),
@@ -140,8 +135,6 @@ ROWS = [
     ("W7 L4 the affirmed set is not checked", "        if (dA < _affirmedMinDebt || dC < _limits.minDebt) revert TooSmall();", "        if (dC < _limits.minDebt) revert TooSmall();", "test_L4_theAffirmedSetStillRefuses"),
     ("W7 L4 the set in force is not checked", "        if (dA < _affirmedMinDebt || dC < _limits.minDebt) revert TooSmall();", "        if (dA < _affirmedMinDebt) revert TooSmall();", "test_L4_theSetInForceStillRefuses|test_D14_minDebtIsTheHigher"),
     ("W7 L4 a minimum above the loan's own debt", "        if (minDebt > debt) minDebt = uint96(debt);\n", "", "test_L4_appliesInFrontDoNotRefuseWhatBothSetsAllow|test_D14_aLowerMinimumAppliedIsNotTaken"),
-    ("FR2 D3 the FL gate passes everything (before the fix: only SET_LEND_PRICE was checked)", "        return pendingKinds & ((uint256(1) << SET_TERMS) | (uint256(1) << SET_LIMITS));", "        return 0;", "test_FR2D3_matureSetTermsBlocksTheBuild|testFuzz_FR2D3_whatTheGatePassesNoApplyCanRevert", "script/launch/FlGate.sol"),
-    ("FR2 D3 the FL gate forgets SET_LIMITS", "(uint256(1) << SET_TERMS) | (uint256(1) << SET_LIMITS)", "(uint256(1) << SET_TERMS)", "test_FR2D3_setLimitsBlocksTheBuild", "script/launch/FlGate.sol"),
 ]
 
 FIXED_MATCH = "{test/*/Fixed*,test/unit/AuditW6Fixed*,test/unit/AuditW6JudgeFixed*,test/unit/FixReviewD3*,test/unit/FixReview2FixedFlBatch*,test/unit/AuditW7JudgeFixed*}"

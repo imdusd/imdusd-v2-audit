@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LiquidatorCommon} from "../../../src/common/LiquidatorCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
@@ -12,9 +13,10 @@ import {LedgerSettlement} from "../../../src/house/LedgerSettlement.sol";
 import {Backstop} from "../../../src/house/backstop/Backstop.sol";
 import {ILedgerCover, IBackstopOracle} from "../../../src/house/backstop/IBackstop.sol";
 import {PricerOracle} from "../../../src/house/backstop/PricerOracle.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 /// @notice The standing bid wired into the core: the standing bid in `Liquidator.bite`, partial liquidation to a target,
 /// the edge premium, the SUMMED edge capacity bound and the Treasury's waterfall (sleeve first).
@@ -117,10 +119,10 @@ contract StandingBidTest is System {
     function _setTarget(bytes32 ilk, uint64 buffer) internal {
         uint8 kind = params.SET_TARGET();
         vm.prank(governor);
-        params.propose(abi.encode(kind, ilk, buffer));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(kind, ilk, buffer));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         _refresh();
-        params.applyPending();
+        Gov.exec(address(params));
     }
 
     // ------------------------------------------------------------ standing bid
@@ -310,7 +312,7 @@ contract StandingBidTest is System {
         vm.warp(vm.getBlockTimestamp() + 7 days);
         vm.expectRevert(Liquidator.EdgeMarkLive.selector);
         liquidator.releaseEdgeMark(id);
-        vm.expectRevert(Liquidator.NotPriced.selector);
+        vm.expectRevert(LiquidatorCommon.NotPriced.selector);
         liquidator.clear(id);
         vm.warp(vm.getBlockTimestamp() + 1);
         liquidator.releaseEdgeMark(id);
@@ -327,7 +329,7 @@ contract StandingBidTest is System {
         vm.startPrank(alice);
         ledger.adjust(id, Adjust(0, -int256(ledger.debtOf(id)), 0, 0, 0, false, type(uint256).max, address(0)));
         vm.stopPrank();
-        vm.expectRevert(Liquidator.NotPriced.selector);
+        vm.expectRevert(LiquidatorCommon.NotPriced.selector);
         liquidator.clear(id);
         liquidator.releaseEdgeMark(id);
         assertEq(liquidator.edgeInAuction(), 0);

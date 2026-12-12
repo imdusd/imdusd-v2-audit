@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LiquidatorCommon} from "../../src/common/LiquidatorCommon.sol";
 import {TwoChains} from "../utils/TwoChains.sol";
 import {Pulse} from "../../src/Pulse.sol";
 import {Ledger} from "../../src/Ledger.sol";
@@ -152,7 +153,7 @@ contract PulseTest is TwoChains {
         rh.ledger.open(ETH, 0, Adjust(5e18, 0, 0, 0, 0, false, type(uint256).max, address(0))); // repaired inside the grace
         _alive(1 hours);
         vm.prank(liq);
-        vm.expectRevert(Liquidator.Healthy.selector);
+        vm.expectRevert(LiquidatorCommon.Healthy.selector);
         rh.liquidator.bite(_pid(ETH, alice));
     }
 

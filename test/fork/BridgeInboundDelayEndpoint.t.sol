@@ -8,6 +8,7 @@ import {ImdBridge, IMintableBurnable} from "../../src/bridge/ImdBridge.sol";
 import {ILayerZeroEndpointV2, Origin} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
 import {SetConfigParam} from "layerzero-v2/protocol/interfaces/IMessageLibManager.sol";
 import {Uln, IReceiveUln302, IEndpointFull, ForkTok} from "./AuditW4BridgeEndpoint.t.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice The inbound delay on the REAL LayerZero EndpointV2 + ReceiveUln302 of
 /// a mainnet fork (AuditW4BridgeEndpoint.t.sol's set-up, in its own file): an ImdBridge as Ethereum's side of the 4663 path,
@@ -49,7 +50,7 @@ contract BridgeInboundDelayEndpointForkTest is Test {
     function setUp() public {
         vm.createSelectFork(vm.envString("MAINNET_RPC_URL"), FORK_BLOCK);
         tok = new ForkTok();
-        bridge = new ImdBridge(ILayerZeroEndpointV2(address(EP)), IMintableBurnable(address(tok)), safe, makeAddr("treasury"));
+        bridge = new ImdBridge(ILayerZeroEndpointV2(address(EP)), IMintableBurnable(address(tok)), Gov.tl(safe), makeAddr("treasury"));
         _launch();
         C = LzPaths.INSTANT_CAP;
         big = C + 1_000e18;
@@ -85,9 +86,9 @@ contract BridgeInboundDelayEndpointForkTest is Test {
 
     function _govern(bytes memory payload) internal {
         vm.prank(safe);
-        bridge.propose(payload);
+        Gov.tlOf(address(bridge)).queue(address(bridge), payload);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        bridge.applyPending();
+        Gov.exec(address(bridge));
     }
 
     function _header(uint64 n) internal view returns (bytes memory) {
@@ -186,7 +187,7 @@ contract BridgeInboundDelayEndpointForkTest is Test {
         assertTrue(_exec(i));
         assertTrue(_exec(h));
         assertTrue(_exec(f));
-        (,, bool tripped,,,,) = bridge.breakers(RH);
+        (, bool tripped,,,) = bridge.breakers(RH);
         assertFalse(tripped);
         vm.prank(safe);
         bridge.pause(RH);
@@ -219,7 +220,7 @@ contract BridgeInboundDelayEndpointForkTest is Test {
         _verify(f);
         assertTrue(_exec(h));
         assertTrue(_exec(f1));
-        (,, bool open,,,,) = bridge.breakers(RH);
+        (, bool open,,,) = bridge.breakers(RH);
         assertFalse(open, "under the breaker so far");
         vm.warp(vm.getBlockTimestamp() + 12 hours);
         uint256 g = gasleft();
@@ -227,9 +228,8 @@ contract BridgeInboundDelayEndpointForkTest is Test {
         g -= gasleft();
         console2.log("endpoint.lzReceive gas, queued and tripping:", g);
         assertLt(g, ENFORCED_GAS);
-        (, uint32 trips, bool tripped,,,,) = bridge.breakers(RH);
+        (, bool tripped,,,) = bridge.breakers(RH);
         assertTrue(tripped);
-        assertEq(trips, 1);
         vm.warp(vm.getBlockTimestamp() + 30 days);
         vm.expectRevert(abi.encodeWithSelector(ImdBridge.Tripped.selector, RH));
         _claim(1);
@@ -246,14 +246,14 @@ contract BridgeInboundDelayEndpointForkTest is Test {
         vm.prank(safe);
         bridge.pause(RH);
         bytes[] memory items = new bytes[](2);
-        (items[0], items[1]) = (abi.encode(uint8(14), RH, uint256(1)), abi.encode(uint8(5), RH));
+        (items[0], items[1]) = (abi.encode(uint8(14), RH), abi.encode(uint8(5), RH));
         vm.prank(safe);
-        bridge.propose(abi.encode(uint8(6), items));
+        Gov.tlOf(address(bridge)).queue(address(bridge), abi.encode(uint8(6), items));
         vm.warp(vm.getBlockTimestamp() + 48 hours - 1);
         vm.expectRevert();
-        bridge.applyPending();
+        Gov.exec(address(bridge));
         vm.warp(vm.getBlockTimestamp() + 1);
-        bridge.applyPending();
+        Gov.exec(address(bridge));
         _claim(1);
         assertEq(tok.balanceOf(alice), big);
         vm.expectRevert();

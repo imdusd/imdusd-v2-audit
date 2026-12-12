@@ -19,6 +19,7 @@ import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
 import {MinterHub} from "../../src/hub/MinterHub.sol";
 import {IMinterHub} from "../../src/hub/IMinterHub.sol";
 import {ILayerZeroEndpointV2} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 import {DeployTypes} from "../DeployConfig.sol";
 import {LzChains} from "../LzPaths.sol";
 import {DeployBase} from "./DeployBase.sol";
@@ -42,7 +43,10 @@ abstract contract StageCore is DeployBase {
                 revert BadEndpoint(block.chainid, cfg.bridge.endpoint);
             }
         }
-        uint256 g;
+        // The chain's Timelock first: governor = the chain's Safe; every governed contract below takes it.
+        uint256 g = gasleft();
+        d.timelock = new Timelock(cfg.governor);
+        _rec("Timelock", g, type(Timelock).creationCode.length + 32);
         // 0. The sequencer-outage grace, where the chain needs one: the Ledger pokes it on every accrual.
         if (cfg.chain.pulse) {
             g = gasleft();
@@ -54,16 +58,16 @@ abstract contract StageCore is DeployBase {
         _rec("ImdUSD", g, type(ImdUSD).creationCode.length + 64);
         // The rules module first (audit wave 3): Parameters takes its address.
         g = gasleft();
-        ParametersRules rules_ = new ParametersRules(cfg.governor);
+        ParametersRules rules_ = new ParametersRules(address(d.timelock));
         _rec("ParametersRules", g, type(ParametersRules).creationCode.length + 32);
         g = gasleft();
-        d.params = new Parameters(cfg.governor, me, rules_);
+        d.params = new Parameters(address(d.timelock), me, rules_);
         _rec("Parameters", g, type(Parameters).creationCode.length + 96);
         g = gasleft();
         d.pricer = new Pricer(d.params);
         _rec("Pricer", g, type(Pricer).creationCode.length + 32);
         g = gasleft();
-        d.treasury = new Treasury(cfg.governor, IERC20(address(d.usd)), me);
+        d.treasury = new Treasury(address(d.timelock), IERC20(address(d.usd)), me);
         _rec("Treasury", g, type(Treasury).creationCode.length + 96);
         g = gasleft();
         PositionNFT nft_ = new PositionNFT(me); // first, so the Ledger's creation code stays under EIP-3860
@@ -93,7 +97,7 @@ abstract contract StageCore is DeployBase {
         // The minter hub: numbers only, no wirer, no seal, no rows. Spokes arrive by its own 48 h ADD_SPOKE.
         g = gasleft();
         d.hub = new MinterHub(
-            d.usd, cfg.governor, address(d.treasury), cfg.hub.totalCap, cfg.hub.exoticCap, cfg.hub.exoticFloor, cfg.hub.reserveMultiple
+            d.usd, address(d.timelock), address(d.treasury), cfg.hub.totalCap, cfg.hub.exoticCap, cfg.hub.exoticFloor, cfg.hub.reserveMultiple
         );
         _rec("MinterHub", g, type(MinterHub).creationCode.length + 224);
         g = gasleft();
@@ -121,7 +125,7 @@ abstract contract StageCore is DeployBase {
         if (cfg.fixedLoans.collateral == address(0)) return;
         g = gasleft();
         d.fixedLoans = new FixedLoans(
-            IMinterHub(address(d.hub)), IERC20(cfg.fixedLoans.collateral), address(d.treasury), cfg.governor,
+            IMinterHub(address(d.hub)), IERC20(cfg.fixedLoans.collateral), address(d.treasury), address(d.timelock),
             cfg.fixedLoans.lendPrice, cfg.fixedLoans.terms, cfg.fixedLoans.limits
         );
         _rec("FixedLoans", g, type(FixedLoans).creationCode.length + 544);

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {BackstopCommon} from "../../../src/common/BackstopCommon.sol";
+import {PricerOracleCommon} from "../../../src/common/PricerOracleCommon.sol";
 import "forge-std/Test.sol";
 import {HouseRig} from "../utils/HouseRig.sol";
 import {Backstop} from "../../../src/house/backstop/Backstop.sol";
@@ -46,7 +48,7 @@ contract FixReviewW7HouseTest is HouseRig {
         }
         emit log_named_uint("owedEndedAt", edge.owedEndedAt());
         vm.prank(carol);
-        (bool ok, bytes memory err) = address(edge).call(abi.encodeCall(Backstop.withdraw, (carol)));
+        (bool ok, bytes memory err) = address(edge).call(abi.encodeCall(BackstopCommon.withdraw, (carol)));
         assertFalse(ok, string.concat("a request matured ~60 days ago is still claimable (standing exit) ", vm.toString(err)));
     }
 
@@ -58,12 +60,12 @@ contract FixReviewW7HouseTest is HouseRig {
         edge.requestWithdraw(shares);
         _skip(7 days + 2 days + 1); // lapsed
         vm.prank(carol);
-        vm.expectRevert(Backstop.Expired.selector);
+        vm.expectRevert(BackstopCommon.Expired.selector);
         edge.withdraw(carol);
         vm.prank(eve);
         ledger.reportLoss(SIMD);
         vm.prank(carol);
-        (bool ok,) = address(edge).call(abi.encodeCall(Backstop.withdraw, (carol)));
+        (bool ok,) = address(edge).call(abi.encodeCall(BackstopCommon.withdraw, (carol)));
         assertFalse(ok, "a lapsed request was revived by a stranger's zero-loss reportLoss");
     }
 
@@ -89,7 +91,7 @@ contract FixReviewW7HouseTest is HouseRig {
         uint256 at = bound(tryAt, now_, now_ + 70 days);
         _skip(at - now_);
         vm.prank(carol);
-        (bool ok,) = address(edge).call(abi.encodeCall(Backstop.withdraw, (carol)));
+        (bool ok,) = address(edge).call(abi.encodeCall(BackstopCommon.withdraw, (carol)));
         assertEq(ok, at >= open_ && at < close_, "the claim window moved without a loss");
     }
 
@@ -112,7 +114,7 @@ contract FixReviewW7HouseTest is HouseRig {
         _skip(bound(waitLen, 1 hours, 30 days));
         vm.mockCall(
             address(oracle),
-            abi.encodeWithSelector(PricerOracle.priceOf.selector, address(simd)),
+            abi.encodeWithSelector(PricerOracleCommon.priceOf.selector, address(simd)),
             abi.encode(uint256(1.5e18), uint256(1.9e18), false)
         );
         vm.prank(carol);
@@ -124,7 +126,7 @@ contract FixReviewW7HouseTest is HouseRig {
         uint256 dt = bound(claimAfter, 0, 4 days);
         _skip(dt);
         vm.prank(carol);
-        (bool ok,) = address(edge).call(abi.encodeCall(Backstop.withdraw, (carol)));
+        (bool ok,) = address(edge).call(abi.encodeCall(BackstopCommon.withdraw, (carol)));
         assertEq(ok, dt < edge.CLAIM_WINDOW(), "claimable for exactly a CLAIM_WINDOW after a real wait");
     }
 }

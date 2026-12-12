@@ -10,7 +10,7 @@ import {ParametersBase} from "../../../src/house/ParametersBase.sol";
 import {Backstop} from "../../../src/house/backstop/Backstop.sol";
 import {ILedgerCover, IBackstopOracle} from "../../../src/house/backstop/IBackstop.sol";
 import {PricerOracle} from "../../../src/house/backstop/PricerOracle.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 
 /// An internal review: tests written for the survivors of the house Backstop mutation list
 /// (test/fixtures/house-backstop/mutants.py): the edge sleeve's in-kind first loss (Backstop.coverBadDebt, inside

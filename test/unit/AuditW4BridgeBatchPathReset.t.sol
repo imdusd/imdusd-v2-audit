@@ -4,6 +4,7 @@ pragma solidity 0.8.38;
 import {W4Bridge} from "../utils/W4Bridge.sol";
 import {MessagingFee} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
 import {SendParam} from "layerzero-v2/oft/interfaces/IOFT.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Wave 4 LOW (audit 34e546c2): a BATCH of two SET_PATH (inbound limit to 0, then back) erases what is in flight in
 /// one block while its final limits read as a no-op.
@@ -22,17 +23,17 @@ contract AuditW4BridgeBatchPathResetTest is W4Bridge {
         rh.pause(HOME); // (lowering an inbound limit needs a paused path: AuditW4BridgeStrandedOverLimit)
         vm.prank(safe);
         vm.expectRevert();
-        rh.propose(_b(_path(HOME, _b32(address(home)), L, 0), _path(HOME, _b32(address(home)), L, L)));
+        Gov.tlOf(address(rh)).queue(address(rh), _b(_path(HOME, _b32(address(home)), L, 0), _path(HOME, _b32(address(home)), L, L)));
     }
 
     /// Closing a path (limit 0) keeps what is in flight, so reopening hands out no fresh window (outbound: lowering it needs
     /// no pause).
     function test_closingKeepsWhatIsInFlight() public {
         vm.prank(safe);
-        rh.propose(_path(HOME, _b32(address(home)), 0, L));
+        Gov.tlOf(address(rh)).queue(address(rh), _path(HOME, _b32(address(home)), 0, L));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         _sendFromRh(L); // the window full in the block the close applies
-        rh.applyPending();
+        Gov.exec(address(rh));
         (,, uint128 inFlight,) = rh.outbound(HOME);
         assertEq(inFlight, L, "closing erased what was in flight");
         _govern(rh, _path(HOME, _b32(address(home)), L, L));

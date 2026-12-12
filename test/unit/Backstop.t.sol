@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {BackstopCommon} from "../../src/common/BackstopCommon.sol";
 import {Test} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -233,14 +234,14 @@ contract BackstopTest is BackstopBase {
     /// their slot of today, and the user's own deposits are never blocked by it.
     function test_strangerCannotFillAUsersPendingSlots() public {
         vm.prank(bob);
-        vm.expectRevert(Backstop.TooManyPending.selector);
+        vm.expectRevert(BackstopCommon.TooManyPending.selector);
         blue.deposit(1, alice); // alice has no slot today: a stranger cannot open one
         _deposit(blue, alice, 10e18);
         vm.prank(bob);
         blue.deposit(5e18, alice); // adding to alice's slot of today is fine (a gift)
         skip(1 days);
         vm.prank(bob);
-        vm.expectRevert(Backstop.TooManyPending.selector);
+        vm.expectRevert(BackstopCommon.TooManyPending.selector);
         blue.deposit(1, alice); // a new day: no slot of alice's to add to
         _deposit(blue, alice, 10e18); // alice's own deposit opens her second slot
     }
@@ -294,7 +295,7 @@ contract BackstopTest is BackstopBase {
         skip(2 days);
         blue.realize(bob); // converts the bucket
         vm.prank(alice);
-        vm.expectRevert(Backstop.NotReady.selector);
+        vm.expectRevert(BackstopCommon.NotReady.selector);
         blue.cancelDeposit(500e18);
     }
 
@@ -359,7 +360,7 @@ contract BackstopTest is BackstopBase {
         vm.prank(bob);
         usd.approve(address(b), type(uint256).max);
         _join(b, bob, 10_000e18);
-        vm.expectRevert(Backstop.OverRoom.selector);
+        vm.expectRevert(BackstopCommon.OverRoom.selector);
         l2.lie(b, ETH, weth, 1000e18, 0.6e18);
     }
 
@@ -379,14 +380,14 @@ contract BackstopTest is BackstopBase {
     function test_bidOverRoomReverts() public {
         _join(blue, alice, 1000e18);
         liq.setBackstop(blue);
-        vm.expectRevert(Backstop.OverRoom.selector);
+        vm.expectRevert(BackstopCommon.OverRoom.selector);
         liq.liquidate(ETH, weth, 1000e18, 0.6e18); // the floor keeps 1 wei+: 1000 is over the room
     }
 
     function test_bidAtALossReverts() public {
         _join(blue, alice, 10_000e18);
         liq.setBackstop(blue);
-        vm.expectRevert(Backstop.BadPrice.selector);
+        vm.expectRevert(BackstopCommon.BadPrice.selector);
         liq.liquidate(ETH, weth, 4000e18, 1.9e18); // 1.9 WETH = 3,800 < 4,000
     }
 
@@ -394,14 +395,14 @@ contract BackstopTest is BackstopBase {
         _join(blue, alice, 10_000e18);
         oracle.setBad(address(weth), true);
         liq.setBackstop(blue);
-        vm.expectRevert(Backstop.BadPrice.selector);
+        vm.expectRevert(BackstopCommon.BadPrice.selector);
         liq.liquidate(ETH, weth, 1000e18, 0.6e18);
     }
 
     function test_onlyLiquidatorBids() public {
-        vm.expectRevert(Backstop.Unauthorized.selector);
+        vm.expectRevert(BackstopCommon.Unauthorized.selector);
         blue.openBid(ETH);
-        vm.expectRevert(Backstop.Unauthorized.selector);
+        vm.expectRevert(BackstopCommon.Unauthorized.selector);
         blue.closeBid(ETH, 0);
     }
 
@@ -409,22 +410,22 @@ contract BackstopTest is BackstopBase {
         _join(blue, alice, 10_000e18);
         liq.setBackstop(blue);
         bytes[3] memory calls = [
-            abi.encodeCall(Backstop.deposit, (1e18, address(liq))),
-            abi.encodeCall(Backstop.realize, (alice)),
-            abi.encodeCall(Backstop.requestWithdraw, (1))
+            abi.encodeCall(BackstopCommon.deposit, (1e18, address(liq))),
+            abi.encodeCall(BackstopCommon.realize, (alice)),
+            abi.encodeCall(BackstopCommon.requestWithdraw, (1))
         ];
         for (uint256 i; i < 3; ++i) {
             bytes memory ret = liq.openCallClose(ETH, address(blue), calls[i]);
-            assertEq(bytes4(ret), Backstop.BidOpen.selector);
+            assertEq(bytes4(ret), BackstopCommon.BidOpen.selector);
         }
         _deposit(blue, bob, 1e18); // works again after the close
     }
 
     function test_reentrantCollateralCannotActDuringBid() public {
         _join(blue, alice, 10_000e18);
-        weth.setHook(address(blue), abi.encodeCall(Backstop.deposit, (1e18, address(this))));
+        weth.setHook(address(blue), abi.encodeCall(BackstopCommon.deposit, (1e18, address(this))));
         liq.setBackstop(blue);
-        vm.expectRevert(Backstop.BidOpen.selector);
+        vm.expectRevert(BackstopCommon.BidOpen.selector);
         liq.liquidate(ETH, weth, 1000e18, 0.6e18);
     }
 
@@ -433,7 +434,7 @@ contract BackstopTest is BackstopBase {
         blue.disableIlk(ETH);
         assertEq(blue.bidRoom(ETH), 0);
         liq.setBackstop(blue);
-        vm.expectRevert(Backstop.UnknownIlk.selector);
+        vm.expectRevert(BackstopCommon.UnknownIlk.selector);
         liq.liquidate(ETH, weth, 1000e18, 0.6e18);
     }
 
@@ -446,7 +447,7 @@ contract BackstopTest is BackstopBase {
         blue.requestWithdraw(sh);
         skip(7 days - 1);
         vm.prank(alice);
-        vm.expectRevert(Backstop.NotReady.selector);
+        vm.expectRevert(BackstopCommon.NotReady.selector);
         blue.withdraw(alice);
     }
 
@@ -456,7 +457,7 @@ contract BackstopTest is BackstopBase {
         vm.prank(alice);
         blue.requestWithdraw(sh / 2);
         vm.prank(alice);
-        vm.expectRevert(Backstop.Locked.selector);
+        vm.expectRevert(BackstopCommon.Locked.selector);
         blue.transfer(bob, sh / 2 + 1);
         vm.prank(alice);
         blue.transfer(bob, sh / 2);
@@ -597,15 +598,15 @@ contract BackstopTest is BackstopBase {
 
     function test_listingRules() public {
         vm.prank(eve);
-        vm.expectRevert(Backstop.Unauthorized.selector);
+        vm.expectRevert(BackstopCommon.Unauthorized.selector);
         blue.addIlk("X", address(simd));
-        vm.expectRevert(Backstop.Exists.selector);
+        vm.expectRevert(BackstopCommon.Exists.selector);
         blue.addIlk(ETH, address(weth));
         for (uint256 i = blue.tokenCount(); i < blue.MAX_TOKENS(); ++i) {
             blue.addIlk(bytes32(i + 1), address(new BToken("T")));
         }
         address extra = address(new BToken("EXTRA"));
-        vm.expectRevert(Backstop.TooManyTokens.selector);
+        vm.expectRevert(BackstopCommon.TooManyTokens.selector);
         blue.addIlk("EXTRA", extra);
     }
 
@@ -659,7 +660,7 @@ contract BackstopHandler is Test {
 
     function cancel(uint256 i, uint256 a) external {
         address u = _u(i);
-        Backstop.Pend[2] memory p = bs.pendingOf(u);
+        BackstopCommon.Pend[2] memory p = bs.pendingOf(u);
         uint256 max = p[0].amount + p[1].amount;
         if (max == 0) return;
         a = bound(a, 1, max);

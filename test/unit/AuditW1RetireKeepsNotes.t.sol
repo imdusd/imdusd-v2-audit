@@ -6,6 +6,7 @@ import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Treasury, ICoverable} from "src/Treasury.sol";
 import {FeeNotes, ITreasuryNotes} from "src/peg/FeeNotes.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract W1RkTok is ERC20 {
     uint8 private immutable d;
@@ -51,7 +52,7 @@ contract W1RkProofRetireBlocksNotes is Test {
         imd = new W1RkTok("imdUSD", 18);
         usdc = new W1RkTok("USDC", 6);
         ledger = new W1RkMiniLedger(imd);
-        treasury = new Treasury(address(0x5AFE), IERC20(address(imd)), address(this));
+        treasury = new Treasury(Gov.tl(address(0x5AFE)), IERC20(address(imd)), address(this));
         ledger.setTreasury(treasury);
         treasury.wire(ICoverable(address(ledger)));
         notes = new FeeNotes(IERC20(address(imd)), IERC20(address(usdc)), ITreasuryNotes(address(treasury)), address(this));

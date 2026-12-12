@@ -2,7 +2,7 @@
 pragma solidity 0.8.38;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {GovernedByKind} from "../GovernedByKind.sol";
+import {Governed} from "../Governed.sol";
 import {TransientReentrancyGuard} from "../TransientReentrancyGuard.sol";
 import {IMinterHub} from "../hub/IMinterHub.sol";
 import {IMorpho, MarketParams, Market, Position, Id} from "../vendor/morpho/IMorpho.sol";
@@ -56,13 +56,11 @@ interface IStockOracleReads {
 ///    amount for 1-2 h, for gas only, bounded by Σ principal and the markets' idle liquidity. It only tightens (brakes sooner,
 ///    redemption fees higher), the allocator is our keeper key or the Safe, and the keeper never cycles a row (the operator runbook, not public).
 ///
-/// Governance (`governor` = the Safe; GovernedByKind, 48 h, anyone applies): APPROVE a market with its cap, RAISE_CAP,
-/// SET_ALLOCATOR. Instant and never reverting on a valid index: `lowerCap` (0 = frozen), `refuse(id)` (a pending or listed
-/// market withdrawn, in either order against a stranger's apply), `revokeAllocator`, `cancel(kind)`;
-/// each first drops the pending proposal that would loosen the same number, so no stranger's `applyPending` undoes it.
-/// The no-argument `cancel()` (GovernedByKind's one-slot convenience) REVERTS `SeveralPending` while two or more kinds are
-/// pending: an incident batch uses `cancel(kind)`, never `cancel()`.
-contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender {
+/// Governance (`governor` = the Safe; src/Governed.sol: queued in the chain's Timelock, 48 h, executed by the Safe only):
+/// APPROVE a market with its cap, RAISE_CAP, SET_ALLOCATOR. Instant and never reverting on a valid index: `lowerCap`
+/// (0 = frozen), `refuse(id)` (a listed market frozen), `revokeAllocator`. They read nothing queued and drop nothing
+/// (the structure pass): the Safe's incident batch is [timelock.cancelAll(lender), the act].
+contract MorphoLender is Governed, TransientReentrancyGuard, IMorphoLender {
     using MorphoMath for uint256;
 
     uint8 public constant APPROVE = 0x01; //       (uint8, MarketParams params, uint128 cap)
@@ -129,12 +127,12 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
         IMorpho morpho_,
         IMinterHub hub_,
         address treasury_,
-        address governor_,
+        address timelock_,
         address irm_,
         address allocator_,
         address calendar_,
         address pulse_
-    ) GovernedByKind(governor_) {
+    ) Governed(timelock_) {
         if (
             address(morpho_) == address(0) || address(hub_) == address(0) || treasury_ == address(0) || irm_ == address(0)
                 || (calendar_ == address(0)) != (pulse_ == address(0))
@@ -249,31 +247,24 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
 
     // ---------------------------------------------------------------- the Safe: instant, tightening only
 
-    /// @notice Lower market `index`'s cap at once to min(current, `cap`) (0 freezes it), dropping a pending raise.
+    /// @notice Lower market `index`'s cap at once to min(current, `cap`) (0 freezes it). Drops nothing
+    /// queued: the incident batch is [timelock.cancelAll(this), lowerCap].
     /// Principal above the new cap can then be taken out by anyone with `pull`.
     function lowerCap(uint256 index, uint128 cap) external onlyGovernor {
         Row storage r = _row(index);
-        _clear(uint8(RAISE_CAP + index));
         if (cap < r.cap) {
             r.cap = cap;
             emit CapSet(index, cap);
         }
     }
 
-    /// @notice Withdraw market `id` at once, whichever side of a stranger's `applyPending(APPROVE)` this lands on (goal audit
-    /// GLP-4: `cancel(APPROVE)` after a stranger's apply was a silent no-op, the row then lived with its cap for good, and
-    /// `lowerCap` reverts while the row does not exist, so no single Safe transaction was right in both orders). A pending
-    /// APPROVE of `id` is dropped; a listed `id` is frozen (cap 0, its pending RAISE_CAP dropped; anyone's `pull` then takes
-    /// its principal out). Never reverts; does nothing for an id neither pending nor listed. Rows are never removed.
+    /// @notice Withdraw market `id` at once: a listed `id` is frozen (cap 0; anyone's `pull` then takes its principal out).
+    /// Never reverts; does nothing for an id that is not listed (goal audit GLP-4: `lowerCap` reverts while the row does not
+    /// exist). An APPROVE or RAISE_CAP of it still queued is withdrawn in the Timelock: the Safe's batch is
+    /// [timelock.cancelAll(lender), refuse(id)] (the structure pass). Rows are never removed.
     function refuse(Id id) external onlyGovernor {
-        Slot storage a = _slots[APPROVE];
-        if (a.eta != 0) {
-            (, MarketParams memory p,) = abi.decode(a.payload, (uint8, MarketParams, uint128));
-            if (Id.unwrap(_id(p)) == Id.unwrap(id)) _clear(APPROVE);
-        }
         uint256 i = indexOf[id];
         if (i != 0) {
-            _clear(uint8(RAISE_CAP + i - 1));
             if (_rows[i - 1].cap != 0) {
                 _rows[i - 1].cap = 0;
                 emit CapSet(i - 1, 0);
@@ -281,9 +272,8 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
         }
     }
 
-    /// @notice Remove the allocator at once, dropping a pending SET_ALLOCATOR.
+    /// @notice Remove the allocator at once. Drops nothing queued: withdraw a queued SET_ALLOCATOR with timelock.cancelAll.
     function revokeAllocator() external onlyGovernor {
-        _clear(SET_ALLOCATOR);
         if (allocator != address(0)) {
             allocator = address(0);
             emit AllocatorSet(address(0));
@@ -298,7 +288,7 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
 
     /// @dev At apply the dead deposit and dead borrow are not re-read: anyone may repay the dead borrow on its behalf, so a
     /// re-check would let a stranger block a matured approval. They were checked at propose.
-    function _validateAtApply(bytes memory payload) internal view override {
+    function _validateAtApply(uint256, bytes memory payload) internal view override {
         _check(payload, false);
     }
 
@@ -319,9 +309,9 @@ contract MorphoLender is GovernedByKind, TransientReentrancyGuard, IMorphoLender
                         || o.morpho() != address(morpho)
                 ) revert BadMarket();
                 // an internal review: the oracle's forced release is the Safe's, its calendar the chain's, and one
-                // wrong round cannot make a liquidation at the market's LLTV realise bad debt: LLTV x LIF / (1 - JUMP) < 1
-                // (StockOracle CLAIMS, LIQUIDATION AT THE ORACLE PRICE; StocksConfigRules R1b). Goal audit 2 SO-2: and its
-                // sequencer grace is the chain's Pulse (F8).
+                // wrong round cannot make a liquidation at LLTV of a borrower healthy at the honest round realise bad debt:
+                // LLTV x LIF / (1 - JUMP) < 1 (StockOracle CLAIMS F1, LIQUIDATION AT THE ORACLE PRICE; StocksConfigRules R1b).
+                // Goal audit 2 SO-2: and its sequencer grace is the chain's Pulse (F8).
                 if (o.governor() != governor || o.calendar() != calendar || o.pulse() != pulse) revert BadMarket();
                 uint256 lif = 1e36 / (1e18 - LIF_CURSOR * (1e18 - p.lltv) / 1e18);
                 if (lif > MAX_LIF) lif = MAX_LIF;

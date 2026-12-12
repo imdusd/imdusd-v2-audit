@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {BackstopCommon} from "../../../src/common/BackstopCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {System} from "../utils/System.sol";
@@ -10,7 +11,7 @@ import {Pricer} from "../../../src/house/Pricer.sol";
 import {PricerOracle} from "../../../src/house/backstop/PricerOracle.sol";
 import {Backstop} from "../../../src/house/backstop/Backstop.sol";
 import {ILedgerCover, IBackstopOracle} from "../../../src/house/backstop/IBackstop.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {ProductFeed} from "../../../src/house/feeds/ProductFeed.sol";
 import {RateFeed} from "../../../src/house/feeds/RateFeed.sol";
 import {DoorLeaf, MockProven} from "./PricerTwin.t.sol";
@@ -158,7 +159,7 @@ contract AuditW5PriceTwinUpValueTest is System {
         proven.set(10 * A); // one pushed-up proof: priceOf refuses
         (,, bool ok) = oracle.priceOf(twinToken);
         assertFalse(ok);
-        vm.expectRevert(Backstop.StillPriced.selector);
+        vm.expectRevert(BackstopCommon.StillPriced.selector);
         edge.retire(twinToken, true);
         // a dead feed (median stale) can still be retired
         vm.warp(vm.getBlockTimestamp() + 2 hours);

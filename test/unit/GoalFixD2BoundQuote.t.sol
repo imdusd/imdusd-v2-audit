@@ -7,6 +7,7 @@ import {MockERC20, MockFeed, MockAggregator} from "../utils/Mocks.sol";
 import {ParametersBase} from "../../src/ParametersBase.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract D2YRate {
     uint256 public rate = 1e18;
@@ -73,10 +74,9 @@ contract GoalFixD2BoundQuoteTest is System {
     function _set(ParametersBase.Risk memory r) internal {
         bytes memory payload = abi.encode(params.SET_RISK(), Y2, r);
         vm.prank(governor);
-        params.propose(payload);
+        Gov.tlOf(address(params)).queue(address(params), payload);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.prank(stranger);
-        params.applyPending(1);
+        Gov.execNotBy(stranger, address(params), 1);
     }
 
     /// A mat raise (pending RISK_GRACE), then a skew lowering postponed behind it (the position keeps the higher bound skew);

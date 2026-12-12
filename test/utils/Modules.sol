@@ -12,6 +12,7 @@ import {IPulse} from "src/LedgerBase.sol";
 import {SortedPositions} from "src/SortedPositions.sol";
 import {PositionNFT} from "src/PositionNFT.sol";
 import {MinterHub} from "src/hub/MinterHub.sol";
+import {Gov} from "./Gov.sol";
 
 /// @dev Tests build Parameters and Ledger as the deploy script does (audit wave 3): each module first, by the same deployer.
 /// Internal library functions run in the caller's context, so the caller is the creator of both contracts.
@@ -23,7 +24,7 @@ library Modules {
     uint128 internal constant HUB_TOTAL = 1_000_000_000e18;
 
     function newHub(ImdUSD token, address governor, address treasury) internal returns (MinterHub) {
-        return new MinterHub(token, governor, treasury, HUB_TOTAL, HUB_TOTAL, HUB_TOTAL, 3);
+        return new MinterHub(token, Gov.tl(governor), treasury, HUB_TOTAL, HUB_TOTAL, HUB_TOTAL, 3);
     }
 
     /// @dev Add one row through the hub's own 48 h proposal, then put the clock back: a test's feeds and timers do not age.
@@ -35,15 +36,15 @@ library Modules {
         bytes memory payload = abi.encode(kind, rows);
         address gov = hub.governor();
         vm.prank(gov);
-        hub.propose(payload);
+        Gov.tlOf(address(hub)).queue(address(hub), payload);
         vm.warp(t0 + 48 hours);
-        hub.applyPending(kind);
+        Gov.exec(address(hub), kind);
         vm.warp(t0);
         return hub.indexOf(spoke) - 1;
     }
 
     function newParameters(address governor, address wirer) internal returns (Parameters) {
-        return new Parameters(governor, wirer, new ParametersRules(governor));
+        return new Parameters(Gov.tl(governor), wirer, new ParametersRules(Gov.tl(governor)));
     }
 
     /// @dev The settlement is made for the Ledger's address (the creator's next nonce after it) and its SortedPositions

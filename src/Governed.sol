@@ -1,38 +1,39 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
-/// @notice One proposal at a time, held public for `TIMELOCK`, then applied by anyone.
-/// @dev v1's `Governed` with one change: the governor is an immutable constructor argument (the
-/// governance Safe) instead of a source constant, so one codebase can deploy on several chains with a
-/// different Safe on each. The delay rationale is unchanged: every value here is one a borrower priced
-/// their position against, so nothing may change inside the window except a cancellation.
-/// EXPIRY: a proposal left unapplied for `PROPOSAL_EXPIRY` past its ETA can no longer be
-/// applied (`Expired`): a forgotten change must not land months later, when the figures it was validated against are
-/// gone. `cancel` still clears it, and a fresh proposal restarts the 48h.
+interface ITimelockGovernor {
+    function governor() external view returns (address);
+}
+
+/// @notice The base of every governed contract.
+/// @dev A governed contract keeps its change kinds, its payload encodings, its `_validate` and its `_apply`, and holds NO
+/// pending change of its own: every loosening is queued in the chain's `Timelock` (src/gov/Timelock.sol) by the governor,
+/// waits 48 h in public there, and lands only when the governor executes it (within 7 days of its ETA). So nobody but the
+/// governor chooses the moment or the order a rule change lands; the governor withdraws by `Timelock.cancel(id)` /
+/// `Timelock.cancelAll(target)`, which never revert.
+///  - `onQueue(id, payload)`, Timelock only: validate now, then the contract's queue-time hook (`_queued`).
+///  - `execute(id, payload)`, Timelock only: validate against the state THEN in force (`_validateAtApply`), apply, `Applied`.
+///  `id` is the Timelock's operation id (1, 2, 3, ..., never reused): what a contract keys a per-operation record by.
+///  - The governor's instant, tightening-only acts stay `onlyGovernor` functions of each contract. They read nothing that
+///    is queued and drop nothing: the incident batch is [timelock.cancelAll(this), this.<act>()].
+/// The governor is the Timelock's (read once, immutable): one Safe queues, executes, cancels and acts at once.
 abstract contract Governed {
-    uint256 public constant TIMELOCK = 48 hours;
-    uint256 public constant PROPOSAL_EXPIRY = 14 days;
-
-    /// @notice Who may propose and cancel.
+    /// @notice Who acts at once (tightening only) and who alone drives the Timelock.
     address public immutable governor;
-
-    bytes public pending;
-    uint256 public pendingEta;
+    /// @notice The chain's Timelock: the only caller of `onQueue` and `execute`.
+    address public immutable timelock;
 
     error NotGovernor();
-    error NothingPending();
-    error ProposalPending();
-    error TooEarly(uint256 eta);
-    error Expired(uint256 eta);
+    error NotTimelock();
     error ZeroAddress();
 
-    event Proposed(bytes payload, uint256 eta);
-    event Cancelled(bytes payload);
     event Applied(bytes payload);
 
-    constructor(address governor_) {
+    constructor(address timelock_) {
+        if (timelock_.code.length == 0) revert ZeroAddress();
+        address governor_ = ITimelockGovernor(timelock_).governor();
         if (governor_ == address(0)) revert ZeroAddress();
-        governor = governor_;
+        (timelock, governor) = (timelock_, governor_);
     }
 
     modifier onlyGovernor() {
@@ -40,46 +41,31 @@ abstract contract Governed {
         _;
     }
 
-    /// @notice Queue a change. Validated now and again at application.
-    function propose(bytes calldata payload) external onlyGovernor {
-        if (pendingEta != 0) revert ProposalPending();
+    /// @notice The Timelock is queuing `payload`: refuse it now if it is not valid now.
+    function onQueue(uint256 id, bytes calldata payload) external {
+        if (msg.sender != timelock) revert NotTimelock();
         _validate(payload);
-        pending = payload;
-        pendingEta = block.timestamp + TIMELOCK;
-        emit Proposed(payload, block.timestamp + TIMELOCK);
+        _queued(id, payload);
     }
 
-    /// @notice Withdraw the pending change: the only action with no delay. With nothing pending it does nothing (audit wave 5):
-    /// `applyPending` is permissionless, so a stranger can apply a matured proposal just before the governor's
-    /// incident batch [cancel(), pause()/tighten()]; a revert here would revert the governor's instant act with it.
-    function cancel() external onlyGovernor {
-        _cancelPending();
-    }
-
-    /// @dev Drop the pending proposal, if any (never reverts). `cancel` and an instant act that must drop its undoing.
-    function _cancelPending() internal {
-        if (pendingEta == 0) return;
-        bytes memory payload = pending;
-        delete pending;
-        pendingEta = 0;
-        emit Cancelled(payload);
-    }
-
-    /// @notice Apply the pending change once its delay has run. Callable by anyone.
-    function applyPending() external {
-        uint256 eta = pendingEta;
-        if (eta == 0) revert NothingPending();
-        if (block.timestamp < eta) revert TooEarly(eta);
-        if (block.timestamp > eta + PROPOSAL_EXPIRY) revert Expired(eta);
-        bytes memory payload = pending;
-        delete pending;
-        pendingEta = 0;
-        _validate(payload);
+    /// @notice The Timelock is landing `payload` (its delay has run, the governor chose this moment).
+    function execute(uint256 id, bytes calldata payload) external {
+        if (msg.sender != timelock) revert NotTimelock();
+        _validateAtApply(id, payload);
         _apply(payload);
         emit Applied(payload);
     }
 
-    function _validate(bytes memory payload) internal view virtual;
+    function _validate(bytes memory payload) internal virtual;
+
+    /// @dev Called once a valid payload is being queued as operation `id`. Default: nothing. MinterHub starts the
+    /// operation's reserve low-water mark here.
+    function _queued(uint256 id, bytes memory payload) internal virtual {}
+
+    /// @dev The check `execute` runs before applying: `_validate` unless a kind's apply checks itself.
+    function _validateAtApply(uint256, bytes memory payload) internal virtual {
+        _validate(payload);
+    }
 
     function _apply(bytes memory payload) internal virtual;
 }

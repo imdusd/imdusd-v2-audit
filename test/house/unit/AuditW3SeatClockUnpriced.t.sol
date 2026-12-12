@@ -6,7 +6,7 @@ import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {SeatJoin} from "src/house/seats/SeatJoin.sol";
 import {IImdAgentAdapter} from "src/house/seats/SeatAccount.sol";
 import {SeatFeed} from "src/house/feeds/SeatFeed.sol";
-import {IFeed} from "src/house/interfaces/IFeed.sol";
+import {IFeed} from "src/interfaces/IFeed.sol";
 import {ParametersBase} from "src/house/ParametersBase.sol";
 
 contract Leaf is IFeed {

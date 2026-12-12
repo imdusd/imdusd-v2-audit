@@ -6,6 +6,8 @@ import {LzPaths} from "../../script/LzPaths.sol";
 import {W4Bridge} from "../utils/W4Bridge.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
 import {Governed} from "../../src/Governed.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 /// @notice Bulk cancel: a compromised DVN set signs any number of forged messages, so the Safe needs ONE
 /// act that stops every forged claim, whatever their number. The act is the instant `tighten` with a cutoff
@@ -16,7 +18,7 @@ import {Governed} from "../../src/Governed.sol";
 ///     lifts the cutoff or moves it later; the honest ones then claim, the forged ones the Safe cancelled one by one never
 ///     do.
 ///  K3 Only the governor cuts; the instant route only moves the cutoff earlier (never lifts or delays it: since audit wave 5
-///     a later or zero argument is clamped to the cutoff that stands); a cut bumps the settings version, so a restore proposed before it is refused when applied.
+///     a later or zero argument is clamped to the cutoff that stands); the Safe's batch [cancelAll(bridge), tighten] kills a restore queued before it.
 contract AuditW5BridgeBulkCancelTest is W4Bridge {
     uint256 constant L = 50_000e18;
     uint256 C;
@@ -31,8 +33,8 @@ contract AuditW5BridgeBulkCancelTest is W4Bridge {
         rh.tighten(HOME, 0, D, B, 0); // cap 0: every message queues
     }
 
-    function _cut() internal view returns (uint40 cut, uint32 version) {
-        (,,,,, cut, version) = rh.breakers(HOME);
+    function _cut() internal view returns (uint40 cut) {
+        (,,,, cut) = rh.breakers(HOME);
     }
 
     /// @dev The instant bulk cancel: the cap, delay and breaker as they are, the cutoff `since`.
@@ -41,10 +43,9 @@ contract AuditW5BridgeBulkCancelTest is W4Bridge {
         rh.tighten(HOME, 0, D, B, since);
     }
 
-    /// @dev The timelocked restore: SET_DELAY with the same settings and cutoff `cutoff` (0 = none), naming the version.
+    /// @dev The timelocked restore: SET_DELAY with the same settings and cutoff `cutoff` (0 = none).
     function _restore(uint256 cutoff) internal view returns (bytes memory) {
-        (, uint32 version) = _cut();
-        return abi.encode(uint8(15), HOME, uint256(0), D, B, cutoff, uint256(version));
+        return abi.encode(uint8(15), HOME, uint256(0), D, B, cutoff);
     }
 
     function _claimable(uint256 i) internal returns (bool ok) {
@@ -119,12 +120,12 @@ contract AuditW5BridgeBulkCancelTest is W4Bridge {
         rh.cancelClaim(HOME, fk);
         bytes memory lift = _restore(0);
         vm.prank(safe);
-        rh.propose(lift);
+        Gov.tlOf(address(rh)).queue(address(rh), lift);
         vm.warp(vm.getBlockTimestamp() + 48 hours - 1);
         vm.expectRevert();
-        rh.applyPending();
+        Gov.exec(address(rh));
         vm.warp(vm.getBlockTimestamp() + 1);
-        rh.applyPending();
+        Gov.exec(address(rh));
         rh.claim(HOME, hk);
         assertEq(rhTok.balanceOf(alice), 700e18);
         vm.expectRevert();
@@ -132,7 +133,7 @@ contract AuditW5BridgeBulkCancelTest is W4Bridge {
         assertEq(rhTok.balanceOf(attacker), 0);
     }
 
-    /// K3: only the governor; instantly only earlier; a cut refuses a restore proposed before it.
+    /// K3: only the governor; instantly only earlier; [cancelAll, cut] kills a restore queued before it.
     function test_rules() public {
         vm.prank(attacker);
         vm.expectRevert(Governed.NotGovernor.selector);
@@ -142,24 +143,25 @@ contract AuditW5BridgeBulkCancelTest is W4Bridge {
         vm.startPrank(safe);
         // audit wave 5: a later cutoff or none is clamped to the one that stands (never a revert, never a loosening)
         rh.tighten(HOME, 0, D, B, t + 5); // later
-        (uint40 c1,) = _cut();
+        uint40 c1 = _cut();
         assertEq(c1, t);
         rh.tighten(HOME, 0, D, B, 0); // lifting
-        (c1,) = _cut();
+        c1 = _cut();
         assertEq(c1, t);
         rh.tighten(HOME, 0, D, B, t); // the same: allowed (no change)
         rh.tighten(HOME, 0, D, B, t - 5); // earlier: tighter
         vm.stopPrank();
-        (uint40 cut,) = _cut();
+        uint40 cut = _cut();
         assertEq(cut, t - 5);
         bytes memory later = _restore(t + 100);
         vm.prank(safe);
-        rh.propose(later);
-        _cancelFrom(t - 10); // a cut in between: the pending restore is refused when applied
+        Gov.tlOf(address(rh)).queue(address(rh), later);
+        Gov.clear(address(rh)); // the Safe's batch [cancelAll, tighten]: the queued restore is dead
+        _cancelFrom(t - 10);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.expectRevert(ImdBridge.BadPayload.selector);
-        rh.applyPending();
-        (cut,) = _cut();
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Gov.exec(address(rh));
+        cut = _cut();
         assertEq(cut, t - 10);
     }
 }

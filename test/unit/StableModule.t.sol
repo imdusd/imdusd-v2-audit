@@ -8,9 +8,11 @@ import {MockERC20, MockLiveAggregator} from "../utils/Mocks.sol";
 import {StableModule} from "../../src/peg/StableModule.sol";
 import {IStableModule} from "../../src/peg/IStableModule.sol";
 import {ERC4626Adapter} from "../../src/peg/ERC4626Adapter.sol";
-import {GovernedByKind} from "../../src/GovernedByKind.sol";
+import {Governed} from "../../src/Governed.sol";
 import {IMinterHub} from "../../src/hub/IMinterHub.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 using StableViews for StableModule;
 
@@ -35,8 +37,9 @@ contract StableModuleTest is StableBase {
 
     // ------------------------------------------------------------------ P1
 
-    /// P1: R_i >= O_i in units after every call; only an external loss breaks it, the shortfall is exactly that loss, it is
-    /// reported to the hub, and no module call makes it grow.
+    /// P1: R_i >= O_i in units after every call; only an external loss breaks it, the shortfall is exactly that loss, and no
+    /// module call makes it grow. The structure pass: a VAULT loss is reported to the hub by the Safe (`reportLoss`); `poke`
+    /// reports only what stands on the module's own books, and writes nothing from a vault's read.
     function test_P1_backingInUnits() public {
         _mint(alice, USDC, 40_000e6);
         assertTrue(_backed(USDC));
@@ -64,6 +67,14 @@ contract StableModuleTest is StableBase {
         vm.prank(stranger);
         mod.poke(USDS);
         (uint256 bad,) = hub.lossOf(address(mod));
+        assertEq(bad, 0, "poke reports nothing from the vault's read");
+        assertFalse(mod.leg(1).halted);
+        vm.expectRevert(StableModule.Impaired.selector); // closed per call while R < minted
+        vm.prank(alice);
+        mod.mint(USDS, 1e18, 0, alice);
+        vm.prank(governor);
+        mod.reportLoss(1, shortfall); // the Safe's figure
+        (bad,) = hub.lossOf(address(mod));
         assertEq(bad, shortfall, "reported to the hub in full");
         assertEq(mod.mintedOf(USDS), minted - shortfall);
         assertTrue(_backed(USDS), "what is left outstanding is backed again");
@@ -88,7 +99,7 @@ contract StableModuleTest is StableBase {
         IStableModule.LegConfig[] memory legs = new IStableModule.LegConfig[](1);
         legs[0] = _legUsds(address(la));
         (legs[0].feeMin, legs[0].feeMax, legs[0].mintFeeMax) = (0, 0, 0);
-        StableModule m = new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), governor, legs);
+        StableModule m = new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), Gov.tl(governor), legs);
         require(address(m) == predicted, "module address");
         _addSpoke(address(m), 1_000_000e18, false);
         vm.startPrank(alice);
@@ -507,7 +518,8 @@ contract StableModuleTest is StableBase {
         mod.redeem(USDS, 5_000e18, 0, alice);
     }
 
-    /// P10: the vault says it will pay and then does not. The exit is priced on idle alone and still paid.
+    /// P10: the vault says it will pay and then does not. The structure pass: an exit that needs it reverts whole and nothing is
+    /// recorded; an exit idle covers is paid as quoted (CONVERTED: it used to return 0 and halt the leg).
     function test_P10_vaultRefusesInsideTheExit() public {
         _mint(alice, USDS, 12_000e18);
         _pass(1 days);
@@ -517,19 +529,19 @@ contract StableModuleTest is StableBase {
         vault.setStuck(true);
         uint256 idle = usds.balanceOf(address(mod));
         assertEq(idle, 10_000e18);
-        // 11k asks for more than idle: the pull fails, so the liquid reserve IS idle; 11k costs more than all of it. Wave-6
-        // stable J0: the exit returns 0 with nothing moved (a revert would undo the halt the refusal wrote) and the leg halts.
+        // 11k asks for more than idle: the pull fails and the exit reverts whole.
         uint256 held = usd.balanceOf(alice);
         vm.prank(alice);
-        assertEq(mod.redeem(USDS, 11_000e18, 0, alice), 0);
+        vm.expectRevert(bytes("stuck"));
+        mod.redeem(USDS, 11_000e18, 0, alice);
         assertEq(usd.balanceOf(alice), held);
-        assertTrue(mod.leg(1).halted, "the refusal halted the leg");
-        // Within idle (priced on idle after the failed pull, the refusal cut the vault's share to 0): paid as quoted. Audit suite
-        // An internal review: the views price a cut leg on idle too (before, the quote still counted the vault and promised more).
-        (uint256 quoted,) = mod.quoteRedeem(USDS, 10_010e18);
-        uint256 out = _redeem(alice, USDS, 10_010e18);
-        assertEq(out, quoted, "priced on the idle part once the vault refused, and so is the quote");
-        assertGt(out, uint256(10_010e18) * 1000 / 1005 - 1, "at most f_max");
+        assertFalse(mod.leg(1).halted, "nothing is written about the refusal");
+        assertEq(mod.leg(1).yieldBps, 7_500);
+        // Within idle: paid as quoted, never calling the vault.
+        (uint256 quoted,) = mod.quoteRedeem(USDS, 10_000e18);
+        uint256 out = _redeem(alice, USDS, 10_000e18);
+        assertEq(out, quoted, "an exit idle covers is paid as quoted");
+        assertGt(out, uint256(10_000e18) * 1000 / 1005 - 1, "at most f_max");
         assertTrue(_backed(USDS));
     }
 
@@ -567,6 +579,11 @@ contract StableModuleTest is StableBase {
         vault.setBlind(false);
         mod.poke(USDS);
         (uint256 bad2,) = hub.lossOf(address(mod));
+        assertEq(bad2, 0, "nor is a vault that reads short (the structure pass): the Safe reports a vault loss");
+        uint256 shortBy = mod.mintedOf(USDS) - mod.reserve(USDS);
+        vm.prank(governor);
+        mod.reportLoss(1, shortBy);
+        (bad2,) = hub.lossOf(address(mod));
         assertGt(bad2, 0);
         assertTrue(_backed(USDS));
     }
@@ -580,48 +597,47 @@ contract StableModuleTest is StableBase {
         // An exit fee above 1%, a mint fee above 1%, f_min above f_max.
         vm.startPrank(governor);
         vm.expectRevert(StableModule.BadConfig.selector);
-        mod.propose(abi.encode(SET_CURVE | 0, TARGET, FEE_MIN, uint64(0.01e18 + 1), MINT_FEE));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_CURVE | 0, TARGET, FEE_MIN, uint64(0.01e18 + 1), MINT_FEE));
         vm.expectRevert(StableModule.BadConfig.selector);
-        mod.propose(abi.encode(SET_CURVE | 0, TARGET, FEE_MIN, FEE_MAX, uint64(0.01e18 + 1)));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_CURVE | 0, TARGET, FEE_MIN, FEE_MAX, uint64(0.01e18 + 1)));
         vm.expectRevert(StableModule.BadConfig.selector);
-        mod.propose(abi.encode(SET_CURVE | 0, TARGET, FEE_MAX + 1, FEE_MAX, MINT_FEE));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_CURVE | 0, TARGET, FEE_MAX + 1, FEE_MAX, MINT_FEE));
         // A vault of another stable, a vault that takes orders from someone else, more than 80% in a vault, no adapter but a share.
         ERC4626Adapter wrongAsset = new ERC4626Adapter(address(mod), IERC4626(address(vault)));
         vm.expectRevert(StableModule.BadConfig.selector);
-        mod.propose(abi.encode(SET_YIELD | 0, address(wrongAsset), uint16(5_000), uint16(2_500), uint128(0), uint16(0)));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_YIELD | 0, address(wrongAsset), uint16(5_000), uint16(2_500), uint128(0), uint16(0)));
         ERC4626Adapter notOurs = new ERC4626Adapter(address(this), IERC4626(address(vault)));
         vm.expectRevert(StableModule.BadConfig.selector);
-        mod.propose(abi.encode(SET_YIELD | 1, address(notOurs), uint16(5_000), uint16(2_500), uint128(0), uint16(0)));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_YIELD | 1, address(notOurs), uint16(5_000), uint16(2_500), uint128(0), uint16(0)));
         vm.expectRevert(StableModule.BadConfig.selector);
-        mod.propose(abi.encode(SET_YIELD | 1, address(adapter), uint16(8_001), uint16(2_500), uint128(0), uint16(0)));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_YIELD | 1, address(adapter), uint16(8_001), uint16(2_500), uint128(0), uint16(0)));
         vm.expectRevert(StableModule.BadConfig.selector);
-        mod.propose(abi.encode(SET_YIELD | 0, address(0), uint16(1), uint16(2_500), uint128(0), uint16(0)));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_YIELD | 0, address(0), uint16(1), uint16(2_500), uint128(0), uint16(0)));
         // A band wider than 2%, a feed that is not a contract, a leg that does not exist, an unknown kind.
         vm.expectRevert(StableModule.BadConfig.selector);
-        mod.propose(abi.encode(SET_BAND | 0, address(usdcFeed), uint32(1 days), uint16(201), uint32(6 hours), bytes4(0)));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_BAND | 0, address(usdcFeed), uint32(1 days), uint16(201), uint32(6 hours), bytes4(0)));
         vm.expectRevert(StableModule.BadConfig.selector);
-        mod.propose(abi.encode(SET_BAND | 0, address(0x1234), uint32(1 days), uint16(100), uint32(6 hours), bytes4(0)));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_BAND | 0, address(0x1234), uint32(1 days), uint16(100), uint32(6 hours), bytes4(0)));
         vm.expectRevert(StableModule.UnknownKind.selector);
-        mod.propose(abi.encode(SET_CAPS | 2, uint128(1), uint128(1)));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_CAPS | 2, uint128(1), uint128(1)));
         vm.expectRevert(StableModule.UnknownKind.selector);
-        mod.propose(abi.encode(uint8(0x60)));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(uint8(0x60)));
         // The same stable twice, the imdUSD itself.
         IStableModule.LegConfig memory c = _legUsdc();
         vm.expectRevert(StableModule.BadConfig.selector);
-        mod.propose(abi.encode(ADD_LEG, c));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(ADD_LEG, c));
         c.stable = address(usd);
         vm.expectRevert(StableModule.BadConfig.selector);
-        mod.propose(abi.encode(ADD_LEG, c));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(ADD_LEG, c));
         vm.stopPrank();
 
         // A raise takes 48 h.
         _propose(abi.encode(SET_CAPS | 0, uint128(2 * CAP_USDC), uint128(CAP_USDC)));
         _pass(48 hours - 1);
         vm.expectRevert();
-        mod.applyPending(SET_CAPS | 0);
+        Gov.exec(address(mod), SET_CAPS | 0);
         _pass(1);
-        vm.prank(stranger);
-        mod.applyPending(SET_CAPS | 0);
+        Gov.execNotBy(stranger, address(mod), SET_CAPS | 0);
         assertEq(mod.leg(0).cap, 2 * CAP_USDC);
 
         // No function moves reserve anywhere but the leg's adapter, and nobody but the module moves the adapter.
@@ -633,16 +649,16 @@ contract StableModuleTest is StableBase {
         adapter.deposit(0);
         // Strangers govern nothing.
         vm.startPrank(stranger);
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
+        vm.expectRevert(Governed.NotGovernor.selector);
         mod.close(0);
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
+        vm.expectRevert(Governed.NotGovernor.selector);
         mod.lowerCaps(0, 0, 0);
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
+        vm.expectRevert(Governed.NotGovernor.selector);
         mod.lowerYield(1, 0);
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
+        vm.expectRevert(Governed.NotGovernor.selector);
         mod.reportLoss(0, 1);
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
-        mod.propose(abi.encode(REOPEN | 0));
+        vm.expectRevert(Governed.NotGovernor.selector);
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(REOPEN | 0));
         vm.stopPrank();
     }
 
@@ -651,6 +667,7 @@ contract StableModuleTest is StableBase {
         _mint(alice, USDS, 12_000e18);
         mod.rebalance(USDS);
         // Pending: a cap raise, a yield raise, a reopen (after a close).
+        Gov.clear(address(mod));
         vm.prank(governor);
         mod.close(0);
         _propose(abi.encode(SET_CAPS | 0, uint128(5 * CAP_USDC), uint128(5 * CAP_USDC)));
@@ -659,32 +676,36 @@ contract StableModuleTest is StableBase {
         _pass(48 hours);
         // Case 1: the Safe acts first: the pending loosening is gone, a stranger's apply finds nothing.
         uint256 snap = vm.snapshotState();
+        // (the structure pass: the Safe's batch is [timelock.cancelAll(module), the acts]; nobody else can execute at all)
         vm.startPrank(governor);
+        Gov.clear(address(mod));
         mod.lowerCaps(0, 10e18, 10e18);
         mod.lowerYield(1, 0);
         mod.close(0);
         vm.stopPrank();
-        vm.startPrank(stranger);
-        vm.expectRevert(GovernedByKind.NothingPending.selector);
-        mod.applyPending(SET_CAPS | 0);
-        vm.expectRevert(GovernedByKind.NothingPending.selector);
-        mod.applyPending(SET_YIELD | 1);
-        vm.expectRevert(GovernedByKind.NothingPending.selector);
-        mod.applyPending(REOPEN | 0);
-        vm.stopPrank();
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Gov.exec(address(mod), SET_CAPS | 0);
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Gov.exec(address(mod), SET_YIELD | 1);
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Gov.exec(address(mod), REOPEN | 0);
         vm.revertToState(snap);
         // Case 2: the stranger applies first; the Safe's acts still go through and still hold.
-        vm.startPrank(stranger);
-        mod.applyPending(SET_CAPS | 0);
-        mod.applyPending(SET_YIELD | 1);
-        mod.applyPending(REOPEN | 0);
-        vm.stopPrank();
+        Gov.execNotBy(stranger, address(mod), SET_CAPS | 0);
+        Gov.execNotBy(stranger, address(mod), SET_YIELD | 1);
+        Gov.execNotBy(stranger, address(mod), REOPEN | 0);
         vm.startPrank(governor);
+        Gov.clear(address(mod));
         mod.lowerCaps(0, 10e18, 10e18);
+        Gov.clear(address(mod));
         mod.lowerYield(1, 0);
+        Gov.clear(address(mod));
         mod.close(0);
+        Gov.clear(address(mod));
         mod.close(0); // a no-op never reverts
+        Gov.clear(address(mod));
         mod.lowerCaps(0, type(uint128).max, type(uint128).max);
+        Gov.clear(address(mod));
         mod.lowerYield(1, 9_999);
         mod.reportLoss(0, 0);
         vm.stopPrank();
@@ -698,7 +719,7 @@ contract StableModuleTest is StableBase {
         // Reopening is 48 h, and never onto a shortfall.
         _propose(abi.encode(REOPEN | 0));
         _pass(48 hours);
-        mod.applyPending(REOPEN | 0);
+        Gov.exec(address(mod), REOPEN | 0);
         assertTrue(mod.mintOpen(USDC));
     }
 
@@ -820,7 +841,8 @@ contract StableModuleTest is StableBase {
         assertTrue(_backed(USDC));
     }
 
-    /// T13: a leg's adapter is replaced whole: everything comes back to idle first.
+    /// T13: a leg's adapter is replaced whole: everything comes back to idle first. The structure pass: by anyone's rebalance
+    /// once the Safe cut the share to 0 (SET_YIELD itself calls no vault), a gain not yet recognised included.
     function test_T13_adapterSwapBringsEverythingHome() public {
         _mint(alice, USDS, 12_000e18);
         _pass(1 days);
@@ -828,7 +850,12 @@ contract StableModuleTest is StableBase {
         mod.rebalance(USDS);
         vault.accrue(usds.balanceOf(address(vault)) / 100); // 1% unrecognised gain
         uint256 r = mod.reserve(USDS);
+        vm.prank(governor);
+        mod.lowerYield(1, 0);
+        vm.prank(stranger);
+        mod.rebalance(USDS);
         _govern(abi.encode(SET_YIELD | 1, address(0), uint16(0), uint16(2_500), uint128(10_000e18), uint16(0)));
+        assertEq(mod.leg(1).adapter, address(0));
         assertGt(mod.reserve(USDS), r, "the gain came home too");
         assertEq(usds.balanceOf(address(mod)), mod.reserve(USDS));
         assertLt(adapter.assets(), 1e6, "nothing left behind");
@@ -841,14 +868,14 @@ contract StableModuleTest is StableBase {
         legs[1] = _legUsdc();
         // try/catch, not vm.expectRevert + `new`: under dynamic test linking (Solar, forge 1.9's default) a reverting `new`
         // ended the test there as a pass, so the later cases never ran (a review before wave 7).
-        try new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), governor, legs) returns (StableModule) {
+        try new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), Gov.tl(governor), legs) returns (StableModule) {
             revert("two legs of one stable built");
         } catch (bytes memory e) {
             assertEq(bytes4(e), StableModule.BadConfig.selector);
         }
         legs = new IStableModule.LegConfig[](1);
         legs[0] = _legUsdc();
-        StableModule fresh = new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), governor, legs);
+        StableModule fresh = new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), Gov.tl(governor), legs);
         vm.startPrank(alice);
         usdc.approve(address(fresh), type(uint256).max);
         vm.expectRevert(); // NotSpoke: not a row yet, nothing can mint

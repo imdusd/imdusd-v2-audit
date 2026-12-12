@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../../src/common/LedgerCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {System} from "../utils/System.sol";
@@ -10,9 +11,9 @@ import {Parameters} from "../../../src/house/Parameters.sol";
 import {Pricer} from "../../../src/house/Pricer.sol";
 import {Ledger} from "../../../src/house/Ledger.sol";
 import {LedgerBase} from "../../../src/house/LedgerBase.sol";
-import {Join} from "../../../src/house/Join.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
-import {ChainlinkFeed} from "../../../src/house/feeds/ChainlinkFeed.sol";
+import {Join} from "../../../src/Join.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
+import {ChainlinkFeed} from "../../../src/feeds/ChainlinkFeed.sol";
 import {ProductFeed} from "../../../src/house/feeds/ProductFeed.sol";
 import {RateFeed} from "../../../src/house/feeds/RateFeed.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";
@@ -316,7 +317,7 @@ contract MainnetForkTest is System {
             abi.encode(uint80(1), int256(0.97e8), block.timestamp, block.timestamp, uint80(1))
         );
         vm.prank(alice);
-        vm.expectRevert(LedgerBase.NotPriced.selector);
+        vm.expectRevert(LedgerCommon.NotPriced.selector);
         ledger.open(USDC, 0, Adjust(0, 100e18, 0, 0, 0, false, type(uint256).max, address(0)));
     }
 
@@ -483,7 +484,7 @@ contract MainnetForkTest is System {
         vm.prank(bob);
         IERC20(Mainnet.WETH).forceApprove(address(ledger), 20e18);
         vm.prank(bob);
-        vm.expectPartialRevert(LedgerBase.Braked.selector);
+        vm.expectPartialRevert(LedgerCommon.Braked.selector);
         ledger.open(ETH, 0, Adjust(10e18, 1_000e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));
         vm.prank(bob);
         hub.cover(houseRow, hubBad);

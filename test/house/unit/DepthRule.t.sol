@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {ParametersCommon} from "../../../src/common/ParametersCommon.sol";
 import {Modules} from "test/house/utils/Modules.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
@@ -8,7 +9,8 @@ import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {ParametersBase} from "../../../src/house/ParametersBase.sol";
 import {Parameters} from "../../../src/house/Parameters.sol";
 import {Governed} from "../../../src/Governed.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 /// @notice D1: line x (1 + chop) + redeemCap <= k x depthIMD for the sIMD type. Raises through the
 /// timelock, checked at apply; lowering line, k or depth instant by the governor. Plus the BATCH kind the day-7 Safe act uses.
@@ -31,7 +33,7 @@ contract DepthRuleTest is System {
 
     function _gov(bytes memory payload) internal {
         vm.prank(governor);
-        params.propose(payload);
+        Gov.tlOf(address(params)).queue(address(params), payload);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
     }
 
@@ -45,13 +47,13 @@ contract DepthRuleTest is System {
         // 50k x 1.2 + 20k = 80k > 64,080: refused at apply.
         _gov(_lineTo(50_000e18));
         vm.expectRevert(abi.encodeWithSelector(ParametersBase.DepthRuleFails.selector, 80_000e18, 64_080e18));
-        params.applyPending();
+        Gov.exec(address(params));
         assertEq(params.storedRisk(SIMD).line, 0);
         // 36,733 x 1.2 + 20k = 64,079.6 <= 64,080: applies.
         vm.prank(governor);
-        params.cancel();
+        Gov.cancel(address(params));
         _gov(_lineTo(36_733e18));
-        params.applyPending();
+        Gov.exec(address(params));
         assertEq(params.storedRisk(SIMD).line, 36_733e18);
         (bool holds, uint256 need, uint256 room) = params.depthRule();
         assertTrue(holds);
@@ -61,37 +63,37 @@ contract DepthRuleTest is System {
         r.redeemCap = 21_000e18;
         _gov(abi.encode(params.SET_RISK(), SIMD, r));
         vm.expectRevert();
-        params.applyPending();
+        Gov.exec(address(params));
         // Other types are not gated.
         ParametersBase.Risk memory e = params.storedRisk(ETH);
         e.line = 1e27;
         vm.prank(governor);
-        params.cancel();
+        Gov.cancel(address(params));
         _gov(abi.encode(params.SET_RISK(), ETH, e));
-        params.applyPending();
+        Gov.exec(address(params));
     }
 
     function test_kBoundedAtOne() public {
         assertEq(params.MAX_DEPTH_K(), 1e18);
         bytes memory over = abi.encode(params.SET_DEPTH_K(), uint64(1e18 + 1));
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(over);
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), over);
         // Raising k through the timelock to 1 makes room for a bigger line.
         _gov(abi.encode(params.SET_DEPTH_K(), uint64(1e18)));
-        params.applyPending();
+        Gov.exec(address(params));
         assertEq(params.depthK(), 1e18);
         _gov(_lineTo(50_000e18)); // 80k <= 80.1k
-        params.applyPending();
+        Gov.exec(address(params));
         // At genesis too.
         Parameters p = Modules.newParameters(governor, address(this));
-        vm.expectRevert(ParametersBase.UnknownIlk.selector);
+        vm.expectRevert(ParametersCommon.UnknownIlk.selector);
         p.setGenesisDepthRule(SIMD, 0.8e18, 1, 0, 0);
     }
 
     function test_instantLoweringByGovernorOnly() public {
         _gov(_lineTo(30_000e18));
-        params.applyPending();
+        Gov.exec(address(params));
         vm.expectRevert(Governed.NotGovernor.selector);
         params.lowerDepthLine(10_000e18);
         vm.startPrank(governor);
@@ -115,10 +117,10 @@ contract DepthRuleTest is System {
         assertEq(uint256(params.depthCap()), r4Before112, "no-op");
         _gov(abi.encode(params.SET_DEPTH(), uint256(100_000e18)));
         assertEq(params.depthIMD(), 80_100e18, "not before the timelock");
-        params.applyPending();
+        Gov.exec(address(params));
         assertEq(params.depthIMD(), 100_000e18);
         _gov(_lineTo(40_000e18)); // 68k <= 80k
-        params.applyPending();
+        Gov.exec(address(params));
         // Down: instant; the rule breaks (68k > 0.8 x 50k): an event, nothing forced.
         vm.expectEmit(address(params));
         emit ParametersBase.DepthRuleBroken(68_000e18, 40_000e18);
@@ -131,12 +133,12 @@ contract DepthRuleTest is System {
         // ...and no raise applies until it holds again, even a tiny one.
         _gov(_lineTo(40_001e18));
         vm.expectRevert();
-        params.applyPending();
+        Gov.exec(address(params));
         // Lowering through the timelock still applies while broken.
         vm.prank(governor);
-        params.cancel();
+        Gov.cancel(address(params));
         _gov(_lineTo(15_000e18));
-        params.applyPending();
+        Gov.exec(address(params));
         (holds,,) = params.depthRule();
         assertTrue(holds, "38k <= 40k");
     }
@@ -144,19 +146,19 @@ contract DepthRuleTest is System {
     /// E2: other chains' IMD lines count against the rule; raised through the timelock, lowered instantly.
     function test_otherChainImdLinesCount() public {
         _gov(_lineTo(36_000e18)); // 63.2k <= 64,080
-        params.applyPending();
+        Gov.exec(address(params));
         // Robinhood's 3k IMD line at 20% chop adds 3.6k: 66.8k > 64,080 -> refused at apply.
         bytes memory up = abi.encode(params.SET_OTHER_IMD(), uint256(3_000e18), uint64(0.2e18));
         _gov(up);
         vm.expectRevert(abi.encodeWithSelector(ParametersBase.DepthRuleFails.selector, 66_800e18, 64_080e18));
-        params.applyPending();
+        Gov.exec(address(params));
         vm.prank(governor);
-        params.cancel();
+        Gov.cancel(address(params));
         // Make room first (instant lowering of the sIMD line), then the other-chain line applies.
         vm.prank(governor);
         params.lowerDepthLine(33_000e18); // 59.6k
         _gov(up);
-        params.applyPending();
+        Gov.exec(address(params));
         assertEq(params.otherImdLines(), 3_000e18);
         (bool holds, uint256 need,) = params.depthRule();
         assertTrue(holds);
@@ -164,9 +166,9 @@ contract DepthRuleTest is System {
         // ...and it now limits sIMD raises.
         _gov(_lineTo(34_000e18)); // 64.4k
         vm.expectRevert();
-        params.applyPending();
+        Gov.exec(address(params));
         vm.prank(governor);
-        params.cancel();
+        Gov.cancel(address(params));
         // There is no instant lower of the other chains' lines (audit wave 2): it changes through SET_OTHER_IMD only.
     }
 
@@ -177,7 +179,7 @@ contract DepthRuleTest is System {
         items[1] = _lineTo(46_000e18); // 75.2k: holds only after the depth post
         items[2] = abi.encode(params.SET_MAX_LULL(), uint64(2 hours)); // (the buffer target until an internal review, the unbacked brake until wave 6)
         _gov(abi.encode(params.BATCH(), items));
-        params.applyPending();
+        Gov.exec(address(params));
         assertEq(params.depthIMD(), 95_000e18);
         assertEq(params.storedRisk(SIMD).line, 46_000e18);
         assertEq(params.maxLull(), 2 hours);
@@ -187,23 +189,23 @@ contract DepthRuleTest is System {
         items[2] = abi.encode(params.SET_MAX_LULL(), uint64(3 hours));
         _gov(abi.encode(params.BATCH(), items));
         vm.expectRevert();
-        params.applyPending();
+        Gov.exec(address(params));
         assertEq(params.maxLull(), 2 hours);
         // No nesting, no empty batch, items validated at propose.
         vm.prank(governor);
-        params.cancel();
+        Gov.cancel(address(params));
         uint8 B = params.BATCH();
         bytes[] memory nested = new bytes[](1);
         nested[0] = abi.encode(B, items);
         bytes[] memory bad = new bytes[](1);
         bad[0] = abi.encode(params.SET_DEPTH_K(), uint64(2e18));
         vm.startPrank(governor);
-        vm.expectRevert(ParametersBase.UnknownKind.selector);
-        params.propose(abi.encode(B, nested));
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(B, new bytes[](0)));
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(B, bad));
+        vm.expectRevert(ParametersCommon.UnknownKind.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(B, nested));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(B, new bytes[](0)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(B, bad));
         vm.stopPrank();
     }
 }

@@ -159,7 +159,7 @@ abstract contract StageGenesis is DeployBase {
             legs[i] = _legConfig(cfg.stableLegs[i], adapter);
         }
         g = gasleft();
-        m = new StableModule(IERC20(address(d.usd)), IMinterHub(address(d.hub)), cfg.governor, legs);
+        m = new StableModule(IERC20(address(d.usd)), IMinterHub(address(d.hub)), address(d.timelock), legs);
         _rec("StableModule", g, type(StableModule).creationCode.length + 96 + 576 * n);
         require(address(m) == next, "StableModule: not at the address its adapters were made for");
     }

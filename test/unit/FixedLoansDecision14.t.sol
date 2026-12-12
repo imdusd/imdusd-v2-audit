@@ -6,6 +6,8 @@ import {FixedBase} from "../utils/FixedBase.sol";
 import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IMinterHub} from "../../src/hub/IMinterHub.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 /// The extension rule (a review before wave 7, C12): an applied change closes NEW loans until the Safe
 /// affirms it, but EXTENSIONS stay open on the more conservative of the last affirmed numbers and the current ones (lend price
@@ -49,8 +51,7 @@ contract FixedLoansDecision14Test is FixedBase {
         _affirm();
         _gov(abi.encode(uint8(3), _limitsUp()));
         vm.warp(l.expiry - 6 hours); // her window opens and the raise matures
-        vm.prank(stranger);
-        fl.applyPending(3);
+        Gov.execNotBy(stranger, address(fl), 3);
         assertEq(fl.openRoom(), 0, "new loans wait for the affirm");
         uint256 s = _sharesFor(100e18);
         vm.prank(bob);
@@ -71,8 +72,7 @@ contract FixedLoansDecision14Test is FixedBase {
         vm.prank(governor);
         fl.lowerLendPrice(0.6e18);
         _affirmProposeToWindow(id, abi.encode(uint8(1), uint128(0.7e18))); // the Safe affirms 0.6, proposes 0.7
-        vm.prank(stranger);
-        fl.applyPending(1); // the raise back to 0.7 lands, not affirmed
+        Gov.execNotBy(stranger, address(fl), 1); // the raise back to 0.7 lands, not affirmed
         (, uint128 p,,) = fl.extendTerms();
         assertEq(p, 0.6e18, "extensions keep the affirmed (lower) price");
         uint256 fits = Math.mulDiv(simd.convertToAssets(fl.loan(id).shares), 0.6e18, 1e18);
@@ -98,8 +98,7 @@ contract FixedLoansDecision14Test is FixedBase {
         uint256 id = _open(alice, 500e18); // affirmed: 14 d, grace 24 h, fee 1%, 3 ext, curve 80_000 / 6 h / 72 h / 5_000
         FixedLoans.Terms memory n = FixedLoans.Terms(20 days, 2 days, 300, 3, 40_000, 3 hours, 96 hours, 4_000);
         _affirmProposeToWindow(id, abi.encode(uint8(2), n));
-        vm.prank(stranger);
-        fl.applyPending(2);
+        Gov.execNotBy(stranger, address(fl), 2);
         FixedLoans.Loan memory l = fl.loan(id);
         uint256 before = usd.balanceOf(alice);
         vm.prank(alice);
@@ -119,8 +118,7 @@ contract FixedLoansDecision14Test is FixedBase {
         FixedLoans.Terms memory n = _terms();
         n.feeBps = 1;
         _affirmProposeToWindow(id, abi.encode(uint8(2), n));
-        vm.prank(stranger);
-        fl.applyPending(2);
+        Gov.execNotBy(stranger, address(fl), 2);
         uint256 before = usd.balanceOf(alice);
         vm.prank(alice);
         fl.extend(id, MAX);
@@ -133,8 +131,7 @@ contract FixedLoansDecision14Test is FixedBase {
         FixedLoans.Terms memory n = _terms();
         n.maxExtensions = 0;
         _affirmProposeToWindow(id, abi.encode(uint8(2), n));
-        vm.prank(stranger);
-        fl.applyPending(2);
+        Gov.execNotBy(stranger, address(fl), 2);
         vm.prank(alice);
         vm.expectRevert(FixedLoans.TooManyExtensions.selector);
         fl.extend(id, MAX);
@@ -147,8 +144,7 @@ contract FixedLoansDecision14Test is FixedBase {
         FixedLoans.Limits memory x = _limitsUp();
         x.minDebt = 200e18;
         _affirmProposeToWindow(id, abi.encode(uint8(3), x));
-        vm.prank(stranger);
-        fl.applyPending(3);
+        Gov.execNotBy(stranger, address(fl), 3);
         vm.prank(alice);
         vm.expectRevert(FixedLoans.TooSmall.selector);
         fl.extend(id, MAX);
@@ -164,8 +160,7 @@ contract FixedLoansDecision14Test is FixedBase {
         FixedLoans.Limits memory x = _limits();
         x.minDebt = 10e18;
         _affirmProposeToWindow(id, abi.encode(uint8(3), x));
-        vm.prank(stranger);
-        fl.applyPending(3);
+        Gov.execNotBy(stranger, address(fl), 3);
         vm.prank(governor);
         fl.lowerLendPrice(0.45e18); // the debt left would be ~38.6
         // Wave-7 panel 3 judge L4: each set is judged whole: under the affirmed numbers (no pay-down at the affirmed price, 60 >=
@@ -188,8 +183,7 @@ contract FixedLoansDecision14Test is FixedBase {
         x.affirmEvery = 1 days;
         _gov(abi.encode(uint8(3), x));
         _pass(48 hours);
-        vm.prank(stranger);
-        fl.applyPending(3); // affirmEvery 1 day, 2 days after the affirm
+        Gov.execNotBy(stranger, address(fl), 3); // affirmEvery 1 day, 2 days after the affirm
         (uint256 until,,,) = fl.extendTerms();
         assertEq(until, a0 + 7 days);
         uint256 snap = vm.snapshotState();
@@ -197,8 +191,7 @@ contract FixedLoansDecision14Test is FixedBase {
         x.affirmEvery = 14 days;
         _gov(abi.encode(uint8(3), x));
         _pass(48 hours);
-        vm.prank(stranger);
-        fl.applyPending(3);
+        Gov.execNotBy(stranger, address(fl), 3);
         (until,,,) = fl.extendTerms();
         assertEq(until, a0 + 7 days, "a longer affirmEvery applied does not extend the affirmed period");
         vm.revertToState(snap);
@@ -224,8 +217,7 @@ contract FixedLoansDecision14Test is FixedBase {
         fl.extend(id, MAX);
         _gov(abi.encode(uint8(4)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.prank(stranger);
-        fl.applyPending(4);
+        Gov.execNotBy(stranger, address(fl), 4);
         assertEq(fl.openRoom(), 0, "new loans wait for the affirm");
         vm.prank(alice);
         fl.extend(id, MAX); // still inside her 3-day window, the last affirm 48 h old
@@ -245,7 +237,7 @@ contract FixedLoansDecision14Test is FixedBase {
 
     function test_D14_neverAffirmedNeverExtends() public {
         FixedLoans f =
-            new FixedLoans(IMinterHub(address(hub)), IERC20(address(simd)), treasury, governor, PRICE, _terms(), _limits());
+            new FixedLoans(IMinterHub(address(hub)), IERC20(address(simd)), treasury, Gov.tl(governor), PRICE, _terms(), _limits());
         (uint256 until, uint128 p,,) = f.extendTerms();
         assertEq(p, 0, "no affirmed price before the first affirm");
         assertEq(until, 0);
@@ -261,14 +253,14 @@ contract FixedLoansDecision14Test is FixedBase {
     /// proposal (one slot per kind, 4 kinds, each 48 h old), new loans only: extensions stay open throughout (the extension rule).
     function test_W3_secondApplyRevertsTheAffirmOrClosesAgain_newLoansOnly() public {
         uint256 id = _open(alice, 500e18);
+        _pass(fl.loan(id).expiry - fl.extendWindow() - 48 hours - vm.getBlockTimestamp()); // queued 48 h before her window
         _gov(abi.encode(uint8(3), _limitsUp()));
         _gov(abi.encode(uint8(2), _t(30 days)));
         _toWindow(id);
         _affirm();
-        fl.applyPending(3);
+        Gov.exec(address(fl), 3);
         bytes32 h = fl.configHash();
-        vm.prank(stranger);
-        fl.applyPending(2);
+        Gov.execNotBy(stranger, address(fl), 2);
         vm.prank(governor);
         vm.expectRevert(FixedLoans.ConfigChanged.selector);
         fl.affirm(h);
@@ -279,7 +271,7 @@ contract FixedLoansDecision14Test is FixedBase {
         assertEq(fl.loan(id).expiry, e0 + 14 days);
         _affirm(); // the Safe re-signs for the numbers after both: no proposal is left to apply
         assertGt(fl.openRoom(), 0);
-        assertEq(fl.pendingKinds(), 0);
+        assertEq(Gov.kinds(address(fl)), 0);
     }
 
     // ------------------------------------------------------------------ J4 across an apply
@@ -296,7 +288,9 @@ contract FixedLoansDecision14Test is FixedBase {
         _affirm();
         vm.startPrank(alice);
         fl.extend(id, MAX);
-        fl.applyPending(2);
+        vm.stopPrank();
+        Gov.execNotBy(alice, address(fl), 2);
+        vm.startPrank(alice);
         assertEq(fl.extendWindow(), 18 hours, "the window is the affirmed term's, not the applied one's");
         vm.expectRevert(FixedLoans.ExtendTooEarly.selector);
         fl.extend(id, MAX);
@@ -311,7 +305,9 @@ contract FixedLoansDecision14Test is FixedBase {
         id = id2;
         vm.startPrank(carol);
         fl.extend(id, MAX);
-        fl.applyPending(2);
+        vm.stopPrank();
+        Gov.execNotBy(carol, address(fl), 2);
+        vm.startPrank(carol);
         vm.expectRevert(FixedLoans.ExtendTooEarly.selector);
         fl.extend(id, MAX);
         vm.stopPrank();
@@ -376,8 +372,7 @@ contract FixedLoansDecision14Test is FixedBase {
             if (ev[i].at == type(uint256).max) break;
             if (ev[i].at > vm.getBlockTimestamp()) vm.warp(ev[i].at);
             if (ev[i].kind != 9) {
-                vm.prank(stranger);
-                fl.applyPending(ev[i].kind); // rule-abiding: validated again at apply
+                Gov.execNotBy(stranger, address(fl), ev[i].kind); // rule-abiding: validated again at apply
                 continue;
             }
             _checkExtension(id, A);
@@ -403,15 +398,20 @@ contract FixedLoansDecision14Test is FixedBase {
             assertEq(m.debt, debt, "paid down to the lower price");
             assertEq(before - usd.balanceOf(alice), l.debt - debt + Math.mulDiv(debt, fee, 10_000, Math.Rounding.Ceil), "the higher fee");
             assertGe(uint256(m.expiry) + m.grace, uint256(l.expiry) + l.grace, "J0");
-            // no second extension in this transaction, whatever is applied now
-            vm.startPrank(alice);
+            // no second extension right after it, whatever lands now. The structure pass: she cannot land anything herself (her
+            // execute is refused); the Safe executing every matured change in the same block does not give her one either.
             for (uint8 k = 1; k <= 3; ++k) {
-                try fl.applyPending(k) {} catch {}
+                uint256 op = Gov.idOf(address(fl), k);
+                vm.prank(alice);
+                (bool hers,) = address(Gov.tlOf(address(fl))).call(abi.encodeCall(Timelock.execute, (op)));
+                assertFalse(hers, "a borrower executed a queued change");
+                Gov.asGov(address(fl));
+                try Gov.tlOf(address(fl)).execute(op) {} catch {}
             }
+            vm.prank(alice);
             try fl.extend(id, MAX) {
-                assertTrue(false, "two extensions in one transaction");
+                assertTrue(false, "two extensions around one apply");
             } catch {}
-            vm.stopPrank();
         } catch (bytes memory e) {
             assertFalse(want, "an apply cost her the extension");
             bytes4 s = bytes4(e);

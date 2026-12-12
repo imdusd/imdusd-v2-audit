@@ -3,6 +3,7 @@ pragma solidity 0.8.38;
 
 import {FixedBase} from "../utils/FixedBase.sol";
 import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// Wave-6 swarm audit, panel 4 (fixed loans), judge findings (job 157d860f). Every test here FAILS before the wave-6 fixes.
 contract AuditW6JudgeFixedTest is FixedBase {
@@ -76,10 +77,9 @@ contract AuditW6JudgeFixedTest is FixedBase {
     /// Safe affirms again. The judge's numbers: 0.875 proposed and left, affirm at 0.70, a stranger applies.
     function test_J2_aRaiseAppliedAfterTheAffirmLendsNothingUntilReaffirmed() public {
         _gov(abi.encode(uint8(1), uint128(0.875e18)));
-        _pass(10 days);
+        _pass(8 days);
         _affirm();
-        vm.prank(stranger);
-        fl.applyPending(1);
+        Gov.execNotBy(stranger, address(fl), 1);
         uint256 s = _sharesFor(500e18) * 70 / 87; // 800 IMD-ish worth
         vm.prank(alice);
         vm.expectRevert(FixedLoans.PriceStale.selector);
@@ -101,8 +101,7 @@ contract AuditW6JudgeFixedTest is FixedBase {
         uint256 s = _sharesFor(500e18);
         (,, uint256 out) = fl.quote(s);
         uint256 quotedTerm = fl.terms().term;
-        vm.prank(stranger);
-        fl.applyPending(2); // in front
+        Gov.execNotBy(stranger, address(fl), 2); // in front
         vm.prank(alice);
         try fl.open(s, out) returns (uint256 id) {
             assertEq(fl.loan(id).expiry, vm.getBlockTimestamp() + quotedTerm, "the loan's term is not the one quoted");
@@ -123,7 +122,9 @@ contract AuditW6JudgeFixedTest is FixedBase {
         _affirm();
         vm.startPrank(alice);
         fl.extend(id, MAX);
-        fl.applyPending(2);
+        vm.stopPrank();
+        Gov.execNotBy(alice, address(fl), 2);
+        vm.startPrank(alice);
         try fl.extend(id, MAX) {} catch {}
         vm.stopPrank();
         assertEq(fl.loan(id).extensions, 1, "two extensions bought in one block at one lend price");
@@ -137,6 +138,6 @@ contract AuditW6JudgeFixedTest is FixedBase {
         t.feeBps = 0;
         vm.prank(governor);
         vm.expectRevert(FixedLoans.BadConfig.selector);
-        fl.propose(abi.encode(uint8(2), t));
+        Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(2), t));
     }
 }

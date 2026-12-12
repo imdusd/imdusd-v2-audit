@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LiquidatorCommon} from "../../../src/common/LiquidatorCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
 import {HouseRig} from "../utils/HouseRig.sol";
@@ -9,8 +10,9 @@ import {ParametersBase} from "../../../src/house/ParametersBase.sol";
 import {Liquidator} from "../../../src/house/Liquidator.sol";
 import {Adjust} from "../../../src/house/Ledger.sol";
 import {Pricer} from "../../../src/house/Pricer.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 contract GoalFixAHouseYRate {
     uint256 public rate = 1e18;
@@ -97,7 +99,7 @@ contract GoalFixAHouseTest is System {
 
     function _propose(bytes memory p) internal {
         vm.prank(governor);
-        params.propose(p);
+        Gov.tlOf(address(params)).queue(address(params), p);
     }
 
     function _healthy(uint256 id) internal view returns (bool ok) {
@@ -118,11 +120,10 @@ contract GoalFixAHouseTest is System {
         spot.set(2000e18 * (1e18 - gap) / 1e18);
         uint256 id = _pid(ETH, alice);
         assertTrue(_healthy(id), "healthy before the apply");
-        vm.prank(stranger);
-        params.applyPending(1);
+        Gov.execNotBy(stranger, address(params), 1);
         assertTrue(_healthy(id), "P1: not liquidatable in the applying block");
         vm.prank(dave);
-        vm.expectRevert(Liquidator.Healthy.selector);
+        vm.expectRevert(LiquidatorCommon.Healthy.selector);
         liquidator.liquidate(id);
         _skip(params.RISK_GRACE() - 1);
         _refresh();
@@ -139,7 +140,7 @@ contract GoalFixAHouseTest is System {
         _adjust(dave, ETH, 200e18, 50_000e18, 0.05e18);
         bytes memory pl = abi.encode(params.SET_MAX_LULL(), uint64(0));
         vm.prank(governor);
-        params.propose(pl);
+        Gov.tlOf(address(params)).queue(address(params), pl);
         _skip(48 hours);
         _refresh();
         simdFeed.set(3e18);
@@ -148,8 +149,7 @@ contract GoalFixAHouseTest is System {
         uint256 id = _pid(SIMD, alice);
         vm.prank(dave);
         liquidator.bark(id);
-        vm.prank(stranger);
-        params.applyPending(20);
+        Gov.execNotBy(stranger, address(params), 20);
         vm.prank(dave);
         vm.expectRevert(abi.encodeWithSelector(Liquidator.InGrace.selector, block.timestamp + 6 hours));
         liquidator.bite(id);
@@ -199,8 +199,7 @@ contract GoalFixAHouseTest is System {
         yfeed.set(bound(px, 85e18, 110e18));
         uint256 id = _pid(YLD, alice);
         vm.assume(_healthy(id));
-        vm.prank(stranger);
-        params.applyPending(1);
+        Gov.execNotBy(stranger, address(params), 1);
         assertTrue(_healthy(id), "P1: the fee raise did not flip the position in the applying block");
         // anyone's harvest inside the grace settles the yield since the mark at the old fee (0)
         uint256 before = ledger.debtOf(id);
@@ -226,8 +225,7 @@ contract GoalFixAHouseTest is System {
         vm.prank(dave);
         (uint256 r0,,,) = liquidator.liquidate(id, 0, type(uint256).max);
         vm.revertToState(snap);
-        vm.prank(stranger);
-        params.applyPending(22);
+        Gov.execNotBy(stranger, address(params), 22);
         snap = vm.snapshotState();
         vm.prank(dave);
         (uint256 r1,,,) = liquidator.liquidate(id, 0, r0);
@@ -236,7 +234,7 @@ contract GoalFixAHouseTest is System {
         _skip(params.RISK_GRACE());
         _refresh();
         vm.prank(dave);
-        vm.expectPartialRevert(Liquidator.RepaidTooHigh.selector);
+        vm.expectPartialRevert(LiquidatorCommon.RepaidTooHigh.selector);
         liquidator.liquidate(id, 0, r0); // a full close now: bounded by maxRepaid
         vm.prank(dave);
         (uint256 r2,,,) = liquidator.liquidate(id, 0, type(uint256).max);
@@ -260,10 +258,9 @@ contract GoalFixAHouseEdgeTest is HouseRig {
         uint256 t0 = ledger.bookedTreasury();
         bytes memory pl = abi.encode(params.SET_EDGE_PREMIUM(), uint64(0.4e18));
         vm.prank(governor);
-        params.propose(pl);
-        _skip(10 days);
-        vm.prank(stranger);
-        params.applyPending(23);
+        Gov.tlOf(address(params)).queue(address(params), pl);
+        _skip(8 days);
+        Gov.execNotBy(stranger, address(params), 23);
         uint256 de = ledger.bookedEdge() - e0;
         uint256 dt = ledger.bookedTreasury() - t0;
         assertGt(de, 0);
@@ -277,17 +274,16 @@ contract GoalFixAHouseEdgeTest is HouseRig {
         r.cut = 0.8e18;
         bytes memory pl = abi.encode(params.SET_RISK(), ETH, r);
         vm.prank(governor);
-        params.propose(pl);
+        Gov.tlOf(address(params)).queue(address(params), pl);
         _skip(48 hours);
         ethFeed.set(1300e18);
         uint256 snap = vm.snapshotState();
         vm.prank(bob);
         (uint256 r0,,, uint256 paid0) = liquidator.liquidate(id, 0, type(uint256).max);
         vm.revertToState(snap);
-        vm.prank(stranger);
-        params.applyPending(1);
+        Gov.execNotBy(stranger, address(params), 1);
         vm.prank(bob);
-        vm.expectPartialRevert(Liquidator.PaidTooLow.selector);
+        vm.expectPartialRevert(LiquidatorCommon.PaidTooLow.selector);
         liquidator.liquidate(id, paid0, r0);
     }
 }

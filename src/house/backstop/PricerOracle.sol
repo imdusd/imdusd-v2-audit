@@ -5,52 +5,25 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {ParametersBase} from "../ParametersBase.sol";
 import {Parameters} from "../Parameters.sol";
 import {Pricer} from "../Pricer.sol";
-import {IBackstopOracle} from "./IBackstop.sol";
+import {PricerOracleCommon} from "../../common/PricerOracleCommon.sol";
 
-/// @notice A Backstop sleeve's prices: imdUSD per 1e18 raw units of a collateral token, read from the Pricer quote
-/// of the type that pays out that token (low = the quote's `low`, high = its `high`, ok = `priced` and a `high` the median
-/// supports: see `priceOf`). One type per token, set
-/// by the deployer for every genesis token a sleeve covers, then sealed. After the seal only Parameters may map a NEW token
-/// (its timelocked ADD_SLEEVE_ILK, for a type listed after launch). Nothing can ever repoint a token.
-contract PricerOracle is IBackstopOracle {
+/// @notice The house sleeve's prices (PricerOracleCommon): low = the quote's `low`, high = its `high`, ok = `priced` and a
+/// `high` the median supports (`_read`); plus the redemption payout price and the NHI leg's age.
+contract PricerOracle is PricerOracleCommon {
     Pricer public immutable pricer;
-    address public immutable deployer;
-    /// @notice Parameters: the only mapper after the seal (new tokens only).
-    address public immutable params;
-    bool public sealed_;
-    mapping(address token => bytes32) public ilkOf;
 
-    error Unauthorized();
-    error Sealed();
-    error Exists();
-
-    constructor(Pricer pricer_, address params_) {
+    constructor(Pricer pricer_, address params_) PricerOracleCommon(params_) {
         pricer = pricer_;
-        params = params_;
-        deployer = msg.sender;
     }
 
-    function setIlk(address token, bytes32 ilk) external {
-        if (sealed_ ? msg.sender != params : msg.sender != deployer) revert Unauthorized();
-        if (ilkOf[token] != bytes32(0) || ilk == bytes32(0)) revert Exists();
-        ilkOf[token] = ilk;
-    }
-
-    function seal() external {
-        if (msg.sender != deployer) revert Unauthorized();
-        sealed_ = true;
-    }
-
-    /// @dev A token with no type, or a quote that reverts, reads as unpriced (ok = false): the sleeve then refuses to value it.
+    /// @dev A quote that reverts reads as unpriced (ok = false): the sleeve then refuses to value it.
     /// A VALUE ONLY ONE LEG SHOWS reads as unpriced too (audit wave 5, medium): while the legs disagree, the Pricer's twin
     /// rule sets low = high = the proven spot when it is above the median, with no upper bound (one pushed-up proven block
     /// end does it, no key). That only shelters a loan until a newer block is proved, but `nav()` values held collateral at
     /// `high` and conversions mint shares at that nav. So `ok` also needs `high <= median x (1 + skew)`: always true in
     /// agreement, and true for every disagreeing quote that collapses to the median or below it (the median rule, the twin's
     /// down arm), so only the one-leg-above shape fails closed (nav waits, a sale or auction reverts as unpriced).
-    function priceOf(address token) external view returns (uint256 low, uint256 high, bool ok) {
-        bytes32 ilk = ilkOf[token];
-        if (ilk == bytes32(0)) return (0, 0, false);
+    function _read(bytes32 ilk) internal view override returns (uint256, uint256, bool) {
         try pricer.quote(ilk) returns (Pricer.Quote memory q) {
             if (!q.priced || q.low == 0) return (q.low, q.high, false);
             // The prices stay in the answer (ok = false): `Backstop.retire` refuses any token whose type still has a price, so
@@ -94,16 +67,9 @@ contract PricerOracle is IBackstopOracle {
         bytes32 ilk = ilkOf[token];
         if (ilk == bytes32(0)) return 0;
         ParametersBase.Config memory c = pricer.params().config(ilk);
-        try c.median.latestValue() returns (uint256, uint64 t) {
-            at = t;
-        } catch {
-            return 0;
-        }
+        at = _updatedAt(c.median);
         if (address(c.nhi) == address(0)) return at;
-        try c.nhi.latestValue() returns (uint256, uint64 t) {
-            if (t < at) at = t;
-        } catch {
-            return 0;
-        }
+        uint256 t = _updatedAt(c.nhi);
+        if (t < at) at = t;
     }
 }

@@ -2,6 +2,7 @@
 pragma solidity 0.8.38;
 
 import {StockOracleBase} from "../utils/StockOracleBase.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// WAVE 7, panel 4 (stock oracle + calendar), judge job 94f14292-18e2-4c65-8397-abb29b502d09.
 /// L5  instant acts: after closeDay(D) no call by a non-governor makes D a trading day.
@@ -20,13 +21,13 @@ contract AuditW7JudgeStocksTest is StockOracleBase {
         uint32[] memory list = new uint32[](1);
         list[0] = fri;
         vm.prank(governor);
-        cal.propose(abi.encode(uint8(1), uint8(2), list)); // SET_DAYS EARLY_CLOSE Friday
+        Gov.tlOf(address(cal)).queue(address(cal), abi.encode(uint8(1), uint8(2), list)); // SET_DAYS EARLY_CLOSE Friday
         vm.warp((tue + 1) * 1 days + 12 hours);
+        Gov.clear(address(cal));
         vm.prank(governor);
         cal.closeDay(fri);
         vm.warp((tue + 2) * 1 days + 12 hours + 1);
-        vm.prank(stranger);
-        try cal.applyPending() {} catch {}
+        Gov.asGov(address(cal)); try Gov.tlOf(address(cal)).execute(Gov.idOf(address(cal))) {} catch {}
         (uint8 kind,,,) = cal.session(uint256(fri) * 1 days + 15 hours);
         assertEq(kind, 0, "the Safe's instant closeDay was undone by a stranger's applyPending");
     }
@@ -38,9 +39,9 @@ contract AuditW7JudgeStocksTest is StockOracleBase {
         uint32[] memory list = new uint32[](1);
         list[0] = uint32(tue + 7);
         vm.prank(governor);
-        cal.propose(abi.encode(uint8(1), uint8(2), list));
+        Gov.tlOf(address(cal)).queue(address(cal), abi.encode(uint8(1), uint8(2), list));
         vm.prank(governor);
         cal.closeDay(uint32(tue + 3));
-        assertGt(cal.pendingEta(), 0, "an unrelated proposal was dropped");
+        assertGt(Gov.eta(address(cal)), 0, "an unrelated proposal was dropped");
     }
 }

@@ -5,7 +5,7 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IPoolManager} from "v4-core/src/interfaces/IPoolManager.sol";
 import {PoolId} from "v4-core/src/types/PoolId.sol";
 import {StateLibrary} from "v4-core/src/libraries/StateLibrary.sol";
-import {IFeed} from "../interfaces/IFeed.sol";
+import {IFeed} from "../../interfaces/IFeed.sol";
 
 /// @notice The current price of a Uniswap v4 pool, read in the same call: quote raw units per 1e18 raw
 /// units of `base`, 1e18-scaled (for IMD/ETH: wei of ETH per 1e18 raw IMD, the unit of v1's swarm feeds).

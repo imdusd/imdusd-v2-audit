@@ -7,6 +7,7 @@ import {MockLzEndpoint, MockMessageLib} from "./MockLzEndpoint.sol";
 import {ILayerZeroEndpointV2, MessagingFee} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
 import {SetConfigParam} from "layerzero-v2/protocol/interfaces/IMessageLibManager.sol";
 import {SendParam} from "layerzero-v2/oft/interfaces/IOFT.sol";
+import {Gov} from "./Gov.sol";
 
 /// @notice A bare mint/burn token for the bridge (ImdUSD's bridge-minter surface only).
 contract W4Tok {
@@ -69,10 +70,10 @@ abstract contract W4Bridge is Test {
         homeTok = new W4Tok();
         rhTok = new W4Tok();
         home = new ImdBridge(
-            ILayerZeroEndpointV2(address(homeEp)), IMintableBurnable(address(homeTok)), safe, makeAddr("homeTreasury")
+            ILayerZeroEndpointV2(address(homeEp)), IMintableBurnable(address(homeTok)), Gov.tl(safe), makeAddr("homeTreasury")
         );
         rh = new ImdBridge(
-            ILayerZeroEndpointV2(address(rhEp)), IMintableBurnable(address(rhTok)), safe, makeAddr("rhTreasury")
+            ILayerZeroEndpointV2(address(rhEp)), IMintableBurnable(address(rhTok)), Gov.tl(safe), makeAddr("rhTreasury")
         );
         homeSendLib = address(new MockMessageLib());
         homeRecvLib = address(new MockMessageLib());
@@ -132,9 +133,9 @@ abstract contract W4Bridge is Test {
 
     function _govern(ImdBridge b, bytes memory payload) internal {
         vm.prank(safe);
-        b.propose(payload);
+        Gov.tlOf(address(b)).queue(address(b), payload);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        b.applyPending();
+        Gov.exec(address(b));
     }
 
     /// @dev The launch BATCH (the deploy config's shape) for `b`'s path to `remote`.

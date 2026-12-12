@@ -6,8 +6,9 @@ import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {ParametersBase} from "../../../src/house/ParametersBase.sol";
 import {Adjust} from "../../../src/house/Ledger.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 contract D1HouseYRate {
     uint256 public rate = 1e18;
@@ -69,7 +70,7 @@ contract GoalFixD1HarvestHouseTest is System {
             r.skew = 0.2e18;
             bytes memory payload = abi.encode(params.SET_RISK(), Y2, r);
             vm.prank(governor);
-            params.propose(payload);
+            Gov.tlOf(address(params)).queue(address(params), payload);
         }
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         efeed.set(2000e18);
@@ -77,8 +78,7 @@ contract GoalFixD1HarvestHouseTest is System {
         med.set(100e18);
         spot.set(90e18);
         if (raise) {
-            vm.prank(stranger);
-            params.applyPending(1);
+            Gov.execNotBy(stranger, address(params), 1);
             assertEq(params.boundRisk(Y2, ledger.position(id).version).skew, 0.05e18, "old skew still bound");
         }
         (before,) = ledger.healthy(id);

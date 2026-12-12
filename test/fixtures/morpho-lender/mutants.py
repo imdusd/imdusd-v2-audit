@@ -9,16 +9,17 @@ M = "src/morpho/MorphoMath.sol"
 Q = "src/morpho/StockLiquidator.sol"
 S = "src/morpho/StockMarketSeeder.sol"
 ROWS = [
+    # The structure pass: the rows "an instant act leaves the pending loosening" are GONE with the code they mutated (no
+    # contract holds or drops a pending change any more). Their property (nothing queued lands unless the Safe executes it; the
+    # Safe's batch [timelock.cancelAll(target), act] withdraws it) is the Timelock's: test/fixtures/timelock/mutants.py.
     ("L1 no cap check", L, "if (p > r.cap) revert OverCap(); // L1", "", "test_L1_capBoundsEverySupply"),
     ("L1 cap check off by 1e18", L, "if (p > r.cap) revert OverCap(); // L1", "if (p > uint256(r.cap) + 1e18) revert OverCap();", "testFuzz_L1_principalNeverAboveCap"),
     ("L1 lowerCap can raise", L, "if (cap < r.cap) {\n            r.cap = cap;", "if (cap != r.cap) {\n            r.cap = cap;", "test_gov_raiseNeeds48h_lowerIsInstant_andAStrangerCannotUndoIt"),
-    ("L1 lower leaves the pending raise", L, "_clear(uint8(RAISE_CAP + index));", "", "test_gov_raiseNeeds48h_lowerIsInstant_andAStrangerCannotUndoIt"),
     ("L2 any loan token", L, "if (p.loanToken != address(token) || p.irm", "if (p.irm", "test_L2_approveRefusesEveryBadMarket"),
     ("L2 no dead legs check", L, "morpho.position(id, DEAD).supplyShares < MIN_DEAD_SHARES || m.totalBorrowAssets < MIN_DEAD_BORROW", "false", "test_L2_approveRefusesEveryBadMarket"),
     ("L2 any oracle", L, "o.VERSION() != 2 || o.token() != p.collateralToken ||", "o.VERSION() != 2 ||", "test_L2_approveRefusesEveryBadMarket"),
     ("L2 standing allowance", L, "token.approve(address(morpho), amount);", "token.approve(address(morpho), type(uint256).max);", "test_L2_suppliesOnlyStoredParams_holdsNothing_allowancesSpent"),
     ("L2 anyone supplies", L, "function supply(uint256 index, uint256 amount) external onlyOps nonReentrant", "function supply(uint256 index, uint256 amount) external nonReentrant", "test_L2_onlyAllocatorOrSafeMovesMoney"),
-    ("L2 revoke leaves the pending allocator", L, "_clear(SET_ALLOCATOR);", "", "test_gov_allocatorChangeIs48h"),
     ("L3 pull takes nothing", L, "return p > r.cap ? _exit(index, r, p - r.cap) : 0;", "return 0;", "test_L3_pullByAnyone_inEveryHubAndOracleState"),
     ("L3 exit ignores idle", L, "if (t > idle) t = idle;", "", "test_L3_pullByAnyone_inEveryHubAndOracleState"),
     ("L3 exit keeps principal", L, "r.principal = uint128(pr - t);", "", "test_L3_withdrawToZeroByAllocator_andPullNeedsAnExcess"),
@@ -61,9 +62,7 @@ ROWS = [
     ("S12 any oracle governor", L, "o.governor() != governor || ", "", "test_approveBindsGovernorCalendarAndTheJumpRule"),
     ("S12 any calendar", L, " || o.calendar() != calendar", "", "test_approveBindsGovernorCalendarAndTheJumpRule"),
     ("S12 no JUMP rule", L, "if (p.lltv * lif / 1e18 * 1e4 >= (1e4 - o.JUMP()) * 1e18) revert BadMarket();", "", "test_approveBindsGovernorCalendarAndTheJumpRule|testFuzz_jumpRuleIsTheExactBound"),
-    ("GLP-4 refuse leaves a pending APPROVE", L, "            if (Id.unwrap(_id(p)) == Id.unwrap(id)) _clear(APPROVE);", "            if (Id.unwrap(_id(p)) == Id.unwrap(id)) {}", "testFuzz_GLP4_refuseIsOrderIndependent"),
     ("GLP-4 refuse leaves a listed row's cap", L, "                _rows[i - 1].cap = 0;\n", "", "testFuzz_GLP4_refuseIsOrderIndependent"),
-    ("GLP-4 refuse leaves the pending raise", L, "            _clear(uint8(RAISE_CAP + i - 1));\n", "", "test_GLP4_refuseDropsTheRaiseAndIgnoresUnknownIds"),
     ("GLP-4 refuse by anyone", L, "    function refuse(Id id) external onlyGovernor {", "    function refuse(Id id) external {", "test_GLP4_refuseDropsTheRaiseAndIgnoresUnknownIds"),
     ("W7 L3 interest is never harvested (liveness)", L, "            idle = idle > owed ? idle - owed : 0;", "            idle = 0; owed;", "test_L3_interestBeyondTheOwedIdleIsStillHarvested"),
 ]

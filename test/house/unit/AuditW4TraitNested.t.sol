@@ -3,10 +3,10 @@ pragma solidity 0.8.38;
 
 import {Test} from "forge-std/Test.sol";
 import {MockFeed} from "../utils/Mocks.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {ProductFeed} from "../../../src/house/feeds/ProductFeed.sol";
 import {RateFeed} from "../../../src/house/feeds/RateFeed.sol";
-import {FeedTraits} from "../../../src/house/feeds/FeedTraits.sol";
+import {FeedTraits} from "../../../src/feeds/FeedTraits.sol";
 
 /// @dev Leaf kinds for the trait reads: one whose traits burn all gas, one whose traits revert WITH data, one that answers
 /// false (not converged, not proven: the honest "no").

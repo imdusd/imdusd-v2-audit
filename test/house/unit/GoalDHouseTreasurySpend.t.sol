@@ -4,10 +4,12 @@ pragma solidity 0.8.38;
 // Goal audit CBS-1, the house twin: the Safe's timelocked imdUSD payout, applied by anyone, is refused while the house
 // Ledger has bad debt booked (FAILS before the fix: it paid out the cover). Other assets (the sleeve's in-kind first loss the Safe
 // sells) are not held to it.
+import {TreasuryCommon} from "src/common/TreasuryCommon.sol";
 import {Test} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Treasury, ICoverable} from "src/house/Treasury.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 contract HTTok is ERC20 {
     constructor(string memory n) ERC20(n, n) {}
@@ -29,7 +31,7 @@ contract GoalDHouseTreasurySpendTest is Test {
         vm.warp(1_800_000_000);
         usd = new HTTok("imdUSD");
         ledger = new HTLedger();
-        t = new Treasury(gov, IERC20(address(usd)), address(this));
+        t = new Treasury(Gov.tl(gov), IERC20(address(usd)), address(this));
         t.wire(ICoverable(address(ledger)));
     }
 
@@ -38,15 +40,15 @@ contract GoalDHouseTreasurySpendTest is Test {
         amt = uint96(bound(amt, 1, bal));
         usd.mint(address(t), bal);
         vm.prank(gov);
-        t.propose(abi.encode(address(usd), gov, uint256(amt)));
+        Gov.tlOf(address(t)).queue(address(t), abi.encode(address(usd), gov, uint256(amt)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         ledger.book(bad);
         vm.prank(gov); // goal-2 TGE-1: an imdUSD payout is governor-applied
         if (bad != 0) {
-            vm.expectRevert(Treasury.BadDebtOutstanding.selector);
-            t.applyPending();
+            vm.expectRevert(TreasuryCommon.BadDebtOutstanding.selector);
+            Gov.exec(address(t));
         } else {
-            t.applyPending();
+            Gov.exec(address(t));
             assertEq(usd.balanceOf(gov), amt);
         }
     }
@@ -56,9 +58,9 @@ contract GoalDHouseTreasurySpendTest is Test {
         simd.mint(address(t), 10e18);
         ledger.book(1e18);
         vm.prank(gov);
-        t.propose(abi.encode(address(simd), gov, uint256(10e18)));
+        Gov.tlOf(address(t)).queue(address(t), abi.encode(address(simd), gov, uint256(10e18)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        t.applyPending();
+        Gov.exec(address(t));
         assertEq(simd.balanceOf(gov), 10e18);
     }
 }

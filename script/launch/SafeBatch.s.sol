@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
-import {FlGate} from "./FlGate.sol";
 import {console2} from "forge-std/console2.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ParametersBase} from "../../src/ParametersBase.sol";
@@ -14,15 +13,13 @@ import {MorphoLender} from "../../src/morpho/MorphoLender.sol";
 import {StockOracle} from "../../src/stocks/StockOracle.sol";
 import {MarketParams, Id, IMorpho} from "../../src/vendor/morpho/IMorpho.sol";
 import {DeployTypes, StocksConfig} from "../DeployConfig.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
+import {Governed} from "../../src/Governed.sol";
 import {LaunchBase, EthEntry, RobinhoodEntry, BaseChainEntry} from "./LaunchBase.sol";
 
 interface IHouseParams {
     function SET_RISK() external view returns (uint8);
     function BATCH() external view returns (uint8);
-    function propose(bytes calldata) external;
-    function applyPending(uint8) external;
-    function pendingOf(uint8) external view returns (bytes memory, uint256);
-    function locked() external view returns (uint256);
     function storedRisk(bytes32) external view returns (HouseRisk memory);
 }
 
@@ -104,16 +101,16 @@ abstract contract SafeBatch is LaunchBase {
             items[i] = abi.encode(p.SET_RISK(), cfg.ilks[i].ilk, r);
             what = string.concat(what, i == 0 ? "" : ", ", _s(cfg.ilks[i].ilk), " ", vm.toString(uint256(r.line) / 1e18));
         }
-        require(p.locked() & ((uint256(1) << p.SET_RISK()) | (uint256(1) << p.BATCH())) == 0, "C1: a proposal holds SET_RISK or BATCH");
+        require(_queuedKinds(address(p)) & ((uint256(1) << p.SET_RISK()) | (uint256(1) << p.BATCH())) == 0, "C1: a SET_RISK or BATCH is queued for Parameters: execute or cancel it first");
         Tx[] memory t = new Tx[](1);
-        t[0] = Tx(address(p), abi.encodeWithSignature("propose(bytes)", abi.encode(p.BATCH(), items)));
+        t[0] = _queueTx(address(p), abi.encode(p.BATCH(), items));
         uint256 at = vm.getBlockTimestamp();
         _exec(t);
-        _applyParams(address(p), p.BATCH());
+        _land(dir, "C1", "Core lines 0 -> first lines", address(p));
         for (uint256 i; i < cfg.ilks.length; ++i) require(p.storedRisk(cfg.ilks[i].ilk).line == cfg.launch.lines[i], "simulated: line");
         _write(dir, "C1", at, "Core lines 0 -> first lines (borrowing opens)", string.concat(
-            "Parameters.propose(BATCH of SET_RISK): ", what, " imdUSD. Written only once the stable module holds its seed minimum (",
-            vm.toString(cfg.launch.seedMin / 1e18), " imdUSD of liquid reserve). Anyone calls Parameters.applyPending(BATCH) 48 h after it executes."
+            "Timelock.queue(Parameters, BATCH of SET_RISK): ", what, " imdUSD. Written only once the stable module holds its seed minimum (",
+            vm.toString(cfg.launch.seedMin / 1e18), " imdUSD of liquid reserve). Timelock.queue: the Safe executes it 48 h later (file C1-X)."
         ), t);
     }
 
@@ -158,13 +155,13 @@ abstract contract SafeBatch is LaunchBase {
             items[i] = abi.encode(p.SET_RISK(), ilks[i], r);
         }
         Tx[] memory t = new Tx[](1);
-        t[0] = Tx(address(p), abi.encodeWithSignature("propose(bytes)", abi.encode(p.BATCH(), items)));
+        t[0] = _queueTx(address(p), abi.encode(p.BATCH(), items));
         uint256 at = vm.getBlockTimestamp();
         _exec(t);
-        _applyParams(address(p), p.BATCH());
+        _land(dir, "HL", "House lines: SIMD and SEAT", address(p));
         _write(dir, "HL", at, "House lines: SIMD and SEAT", string.concat(
-            "house Parameters.propose(BATCH of SET_RISK): SIMD ", vm.toString(uint256(HL_SIMD_LINE) / 1e18), ", SEAT ",
-            vm.toString(uint256(HL_SEAT_LINE) / 1e18), " imdUSD (the depth rule re-checks the SIMD line at apply). Written only after the legs were checked. Anyone applies 48 h after it executes."
+            "Timelock.queue(house Parameters, BATCH of SET_RISK): SIMD ", vm.toString(uint256(HL_SIMD_LINE) / 1e18), ", SEAT ",
+            vm.toString(uint256(HL_SEAT_LINE) / 1e18), " imdUSD (the depth rule re-checks the SIMD line at apply). Written only after the legs were checked. The Safe executes it 48 h later (file HL-X)."
         ), t);
     }
 
@@ -192,20 +189,14 @@ abstract contract SafeBatch is LaunchBase {
         Id id = Id.wrap(keccak256(abi.encode(mp)));
         require(IMorpho(StocksConfig.MORPHO).market(id).lastUpdate != 0, "ML: the market does not exist yet (07 3.4 step 1: seeder.create in a regular session)");
         Tx[] memory t = new Tx[](1);
-        t[0] = Tx(address(lender), abi.encodeWithSignature("propose(bytes)", abi.encode(uint8(1), mp, uint256(tk.cap))));
+        t[0] = _queueTx(address(lender), abi.encode(uint8(1), mp, uint256(tk.cap)));
         uint256 at = vm.getBlockTimestamp();
         _exec(t);
-        (, uint256 eta) = lender.pendingOf(1);
-        vm.warp(eta - 1);
-        (bool early,) = address(lender).call(abi.encodeWithSignature("applyPending(uint8)", uint8(1)));
-        require(!early, "simulated: applied before the timelock");
-        vm.warp(eta);
-        vm.prank(address(0xdead));
-        lender.applyPending(1);
+        _land(dir, string.concat("ML-", _s(tk.name)), string.concat("Morpho market approval: ", _s(tk.name)), address(lender));
         require(lender.indexOf(id) != 0, "simulated: market approved");
         _write(dir, string.concat("ML-", _s(tk.name)), at, string.concat("Morpho market approval: ", _s(tk.name)), string.concat(
-            "MorphoLender.propose(APPROVE, market ", vm.toString(Id.unwrap(id)), ", LLTV ", vm.toString(tk.lltv), ", cap ",
-            vm.toString(uint256(tk.cap) / 1e18), " imdUSD). LLTV and cap are governance's. Anyone calls applyPending(1) 48 h after it executes."
+            "Timelock.queue(MorphoLender, APPROVE, market ", vm.toString(Id.unwrap(id)), ", LLTV ", vm.toString(tk.lltv), ", cap ",
+            vm.toString(uint256(tk.cap) / 1e18), " imdUSD). LLTV and cap are governance's. The Safe executes it 48 h later (file ML-<ticker>-X)."
         ), t);
     }
 
@@ -233,25 +224,22 @@ abstract contract SafeBatch is LaunchBase {
         uint256 p = vm.envOr("LAUNCH_LEND_PRICE", uint256(0));
         require(p != 0 && p <= type(uint128).max, "FL: LAUNCH_LEND_PRICE=<0.4 x the trailing 30-day low of IMD, imdUSD per IMD, 18 decimals>");
         require(p <= f.lendPrice(), "FL: over the lend price in force (a raise is SET_LEND_PRICE, 48 h); pass min(current, 0.4 x low)");
-        // A review before wave 7: a SET_TERMS / SET_LIMITS that anyone applies in front would revert the whole file, the lower included.
-        require(FlGate.blocking(f.pendingKinds()) == 0, string.concat(
-            "FL: a SET_TERMS or SET_LIMITS is pending (anyone may apply it once matured, in front of this file, and revert it whole, ",
-            "the lower included). Apply it once matured (anyone) or cancel it (the Safe), then rebuild FL; a lower that cannot wait ",
-            "goes alone: lowerLendPrice(p) as its own Safe transaction"));
-        // Wave-7 panel 3 judge L2 (P6): ONE call, `lowerAndAffirm(p, h)`: the lower always lands; the affirm only if the numbers in
-        // force after it are the ones hashed here. A SET_TERMS / SET_LIMITS proposed while this file is being signed (FlGate is
-        // read at build only) and applied in front by anyone then skips the affirm (event AffirmSkipped) instead of reverting the
-        // lower with it. Never batch `applyPending` with an affirm (anyone applies; the Safe affirms what it read).
-        Tx[] memory t = new Tx[](1);
-        t[0] = Tx(address(f), abi.encodeCall(f.lowerAndAffirm, (uint128(p), keccak256(abi.encode(uint128(p), f.terms(), f.limits())))));
+        // The structure pass: the file is [lowerLendPrice(p), affirm(h)], h = the hash of (p, terms,
+        // limits) read here. Only the Safe executes a queued SET_TERMS / SET_LIMITS, so nothing changes the numbers between
+        // this build and the file unless the Safe itself executes one first: then the affirm reverts ConfigChanged and the
+        // file with it (rebuild FL after the execute, or put the execute in front of a file built against the new numbers).
+        // The FL gate (FlGate) and the one-call `lowerAndAffirm` existed for a stranger's apply in front: both are gone.
+        Tx[] memory t = new Tx[](2);
+        t[0] = Tx(address(f), abi.encodeCall(f.lowerLendPrice, (uint128(p))));
+        t[1] = Tx(address(f), abi.encodeCall(f.affirm, (keccak256(abi.encode(uint128(p), f.terms(), f.limits())))));
         uint256 at = vm.getBlockTimestamp();
         _exec(t);
-        require(f.lendPrice() == p && f.affirmedAt() == at && f.issuedSinceAffirm() == 0 && f.pendingKinds() & 2 == 0, "simulated: FL");
+        require(f.lendPrice() == p && f.affirmedAt() == at && f.issuedSinceAffirm() == 0, "simulated: FL");
         require(f.paused() || f.openRoom() != 0, "simulated: nothing could be borrowed after FL (bucket, surge or hub room)");
         _write(dir, "FL", at, "Fixed loans: lend price and affirm", string.concat(
-            "FixedLoans.lowerAndAffirm(", vm.toString(p), " = imdUSD per IMD, 18 decimals, always lowered, drops a pending raise; configHash ",
+            "FixedLoans.lowerLendPrice(", vm.toString(p), " = imdUSD per IMD, 18 decimals) then affirm(configHash ",
             vm.toString(keccak256(abi.encode(uint128(p), f.terms(), f.limits()))),
-            " = these numbers: if an applied change lands first the affirm is skipped (AffirmSkipped), rebuild an affirm). Instant. New loans stay open ",
+            " = these numbers: if the Safe executes a queued SET_TERMS / SET_LIMITS before this file, the file reverts as a whole; rebuild it). Instant. New loans stay open ",
             vm.toString(uint256(f.limits().affirmEvery) / 1 days), " days; issuable now ", vm.toString(f.openRoom() / 1e18), " imdUSD."
         ), t);
     }
@@ -292,19 +280,12 @@ abstract contract SafeBatch is LaunchBase {
     function _spokes(string memory dir, string memory n, string memory name, MinterHub.NewSpoke[] memory rows) internal {
         MinterHub h = _hub();
         for (uint256 i; i < rows.length; ++i) require(h.indexOf(rows[i].spoke) == 0, "already a spoke");
-        (, uint256 eta0) = h.pendingOf(h.ADD_SPOKE());
-        require(eta0 == 0, "a hub ADD_SPOKE is pending: apply or cancel it first");
+        require(_queuedKinds(address(h)) & (uint256(1) << h.ADD_SPOKE()) == 0, "a hub ADD_SPOKE is queued: execute or cancel it first");
         Tx[] memory t = new Tx[](1);
-        t[0] = Tx(address(h), abi.encodeWithSignature("propose(bytes)", abi.encode(h.ADD_SPOKE(), rows)));
+        t[0] = _queueTx(address(h), abi.encode(h.ADD_SPOKE(), rows));
         uint256 at = vm.getBlockTimestamp();
         _exec(t);
-        (, uint256 eta) = h.pendingOf(h.ADD_SPOKE());
-        vm.warp(eta - 1);
-        (bool early,) = address(h).call(abi.encodeWithSignature("applyPending(uint8)", h.ADD_SPOKE()));
-        require(!early, "simulated: applied before the timelock");
-        vm.warp(eta);
-        vm.prank(address(0xdead));
-        h.applyPending(h.ADD_SPOKE());
+        _land(dir, n, name, address(h));
         string memory what;
         for (uint256 i; i < rows.length; ++i) {
             require(h.indexOf(rows[i].spoke) != 0 && h.room(rows[i].spoke) == rows[i].cap, "simulated: row");
@@ -312,7 +293,7 @@ abstract contract SafeBatch is LaunchBase {
                 rows[i].exotic ? " exotic" : " blue-chip", " reserve share ", vm.toString(uint256(rows[i].reserveShareBps)), " bps");
         }
         _write(dir, n, at, name, string.concat(
-            "MinterHub.propose(ADD_SPOKE, [", what, "]). All rows or none, re-validated at apply. Anyone calls MinterHub.applyPending(0x10) 48 h after it executes."
+            "Timelock.queue(MinterHub, ADD_SPOKE, [", what, "]). All rows or none, re-validated at execute. The Safe executes it 48 h later (file ", n, "-X)."
         ), t);
     }
 
@@ -329,15 +310,71 @@ abstract contract SafeBatch is LaunchBase {
         }
     }
 
-    /// @dev 48 h later anyone applies; one second early is refused first.
-    function _applyParams(address p, uint8 kind) internal {
-        (, uint256 eta) = IHouseParams(p).pendingOf(kind);
+    // ---------------------------------------------------------------- the Timelock (the structure pass)
+    // A 48 h change is TWO Safe files: <n> queues it (Timelock.queue(target, payload)) and <n>-X executes it
+    // (Timelock.execute(id)), from the ETA for 7 days. Nobody but the Safe can execute: the Safe picks the moment.
+
+    function _timelockOf(address target) internal view returns (Timelock) {
+        return Timelock(Governed(target).timelock());
+    }
+
+    function _queueTx(address target, bytes memory payload) internal view returns (Tx memory) {
+        return Tx(address(_timelockOf(target)), abi.encodeCall(Timelock.queue, (target, payload)));
+    }
+
+    /// @dev Bit k set = a live operation of kind k (the payload's first word) is queued for `target`.
+    function _queuedKinds(address target) internal view returns (uint256 bits) {
+        Timelock tl = _timelockOf(target);
+        uint256[] memory ids = tl.liveOf(target);
+        for (uint256 i; i < ids.length; ++i) {
+            (, bytes memory payload,,) = tl.operation(ids[i]);
+            if (payload.length >= 32) {
+                uint256 k = abi.decode(payload, (uint256));
+                if (k < 256) bits |= uint256(1) << k;
+            }
+        }
+    }
+
+    /// @dev After the simulated queue (the newest operation): one second early is refused, a stranger is refused at the ETA,
+    /// then the Safe executes; and the execute file <n>-X is written for that id.
+    function _land(string memory dir, string memory n, string memory name, address target) internal returns (uint256 id) {
+        Timelock tl = _timelockOf(target);
+        id = tl.count();
+        (address tg,, uint256 eta, bool live) = tl.operation(id);
+        require(tg == target && live, "simulated: the queue did not land");
+        Tx[] memory x = new Tx[](1);
+        x[0] = Tx(address(tl), abi.encodeCall(Timelock.execute, (id)));
+        address safe = config().governor;
         vm.warp(eta - 1);
-        (bool early,) = p.call(abi.encodeWithSignature("applyPending(uint8)", kind));
-        require(!early, "simulated: applied before the timelock");
+        vm.prank(safe);
+        (bool early,) = x[0].to.call(x[0].data);
+        require(!early, "simulated: executed before the timelock");
         vm.warp(eta);
         vm.prank(address(0xdead));
-        IHouseParams(p).applyPending(kind);
+        (bool stranger,) = x[0].to.call(x[0].data);
+        require(!stranger, "simulated: a stranger executed");
+        _exec(x);
+        _write(dir, string.concat(n, "-X"), eta, string.concat(name, ": execute"), string.concat(
+            "Timelock.execute(", vm.toString(id), "): lands the change file ", n, " queued. Only the Safe can; valid from the ETA for 7 days, then it must be queued again. ",
+            "The id is the one file ", n, " gets if nothing else is queued on this Timelock before it: check its Queued event, and rebuild this file (x) if the id differs."
+        ), x);
+    }
+
+    /// @notice An execute file for an operation ALREADY queued on chain (LAUNCH_OP_ID): simulated at its ETA (or now, if later).
+    function x() external {
+        string memory dir = _dir();
+        uint256 id = vm.envUint("LAUNCH_OP_ID");
+        Timelock tl = _timelockOf(address(_hub()));
+        (address target, bytes memory payload, uint256 eta, bool live) = tl.operation(id);
+        require(live, "x: no live operation with this id (executed, cancelled or expired)");
+        if (vm.getBlockTimestamp() < eta) vm.warp(eta);
+        Tx[] memory t = new Tx[](1);
+        t[0] = Tx(address(tl), abi.encodeCall(Timelock.execute, (id)));
+        _exec(t);
+        _write(dir, string.concat("X-", vm.toString(id)), eta, string.concat("Execute queued change ", vm.toString(id)), string.concat(
+            "Timelock.execute(", vm.toString(id), ") on ", vm.toString(target), ", payload ", vm.toString(payload),
+            ". Only the Safe can; valid from the ETA for 7 days."
+        ), t);
     }
 
     function _s(bytes32 b) internal pure returns (string memory) {

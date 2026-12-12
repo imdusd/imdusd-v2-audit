@@ -8,8 +8,10 @@ import {FixedBase} from "../utils/FixedBase.sol";
 import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
 import {MinterHub} from "../../src/hub/MinterHub.sol";
 import {IMinterHub} from "../../src/hub/IMinterHub.sol";
-import {GovernedByKind} from "../../src/GovernedByKind.sol";
+import {Governed} from "../../src/Governed.sol";
 import {MockStakedImd} from "../utils/MockStakedImd.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 /// @notice Fixed loans: a named test per property P1-P12, the governance rules, and the two complete lists of the
 /// contract's header (what issues debt, what reopens issuance).
@@ -77,7 +79,7 @@ contract FixedLoansTest is FixedBase {
 
     function test_deploysUnableToLend() public {
         FixedLoans f =
-            new FixedLoans(IMinterHub(address(hub)), IERC20(address(simd)), treasury, governor, PRICE, _terms(), _limits());
+            new FixedLoans(IMinterHub(address(hub)), IERC20(address(simd)), treasury, Gov.tl(governor), PRICE, _terms(), _limits());
         assertEq(f.affirmedAt(), 0);
         assertEq(f.available(), 0, "the bucket starts empty");
         assertEq(f.openRoom(), 0);
@@ -108,23 +110,23 @@ contract FixedLoansTest is FixedBase {
         IERC20 c = IERC20(address(simd));
         FixedLoans.Terms memory t = _terms();
         FixedLoans.Limits memory x = _limits();
-        vm.expectRevert(GovernedByKind.ZeroAddress.selector);
-        new FixedLoans(IMinterHub(address(0)), c, treasury, governor, PRICE, t, x);
-        vm.expectRevert(GovernedByKind.ZeroAddress.selector);
-        new FixedLoans(h, c, address(0), governor, PRICE, t, x);
-        vm.expectRevert(GovernedByKind.ZeroAddress.selector);
-        new FixedLoans(h, c, treasury, address(0), PRICE, t, x);
+        vm.expectRevert(Governed.ZeroAddress.selector);
+        new FixedLoans(IMinterHub(address(0)), c, treasury, Gov.tl(governor), PRICE, t, x);
+        vm.expectRevert(Governed.ZeroAddress.selector);
+        new FixedLoans(h, c, address(0), Gov.tl(governor), PRICE, t, x);
+        vm.expectRevert(Governed.ZeroAddress.selector);
+        new FixedLoans(h, c, treasury, address(0), PRICE, t, x); // no Timelock
         vm.expectRevert(FixedLoans.BadConfig.selector);
-        new FixedLoans(h, IERC20(address(1234567)), treasury, governor, PRICE, t, x);
+        new FixedLoans(h, IERC20(address(1234567)), treasury, Gov.tl(governor), PRICE, t, x);
         vm.expectRevert(FixedLoans.BadConfig.selector);
-        new FixedLoans(h, c, treasury, governor, 0, t, x);
+        new FixedLoans(h, c, treasury, Gov.tl(governor), 0, t, x);
         x.minDebt = 0;
         vm.expectRevert(FixedLoans.BadConfig.selector);
-        new FixedLoans(h, c, treasury, governor, PRICE, t, x);
+        new FixedLoans(h, c, treasury, Gov.tl(governor), PRICE, t, x);
         x = _limits();
         t.term = 91 days;
         vm.expectRevert(FixedLoans.BadConfig.selector);
-        new FixedLoans(h, c, treasury, governor, PRICE, t, x);
+        new FixedLoans(h, c, treasury, Gov.tl(governor), PRICE, t, x);
     }
 
     // ------------------------------------------------------------------ P1 repay is always open
@@ -167,7 +169,7 @@ contract FixedLoansTest is FixedBase {
         if (k == 6) hub.lowerTotalCap(0);
         if (k == 7) hub.lowerExoticCap(0);
         if (k == 8) hub.markLoss(1, 10_000e18);
-        if (k == 9) fl.propose(abi.encode(uint8(2), _terms()));
+        if (k == 9) Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(2), _terms()));
         vm.stopPrank();
         if (k == 10) _pass(15 days); // stale affirm, past expiry and grace, not forfeited
         if (k == 11) {
@@ -400,7 +402,7 @@ contract FixedLoansTest is FixedBase {
         _pass(48 hours);
         assertEq(fl.available(), DAILY, "two days refill one day's limit");
         uint256 si = fl.issuedSinceAffirm();
-        fl.applyPending(3);
+        Gov.exec(address(fl), 3);
         assertEq(fl.available(), DAILY, "the raise adds nothing");
         assertEq(fl.issuedSinceAffirm(), si, "nor resets the surge count");
         _affirm(); // wave-6 swarm J2: an applied change lends only after the Safe affirms
@@ -410,7 +412,7 @@ contract FixedLoansTest is FixedBase {
         _pass(48 hours);
         uint256 a = fl.available();
         si = fl.issuedSinceAffirm();
-        fl.applyPending(1);
+        Gov.exec(address(fl), 1);
         assertEq(fl.available(), a);
         assertEq(fl.issuedSinceAffirm(), si);
         // 3 SET_TERMS
@@ -420,7 +422,7 @@ contract FixedLoansTest is FixedBase {
         _open(alice, 2_000e18);
         a = fl.available();
         si = fl.issuedSinceAffirm();
-        fl.applyPending(2);
+        Gov.exec(address(fl), 2);
         assertEq(fl.available(), a);
         assertEq(fl.issuedSinceAffirm(), si);
         // 4 pause + UNPAUSE
@@ -430,7 +432,7 @@ contract FixedLoansTest is FixedBase {
         _gov(abi.encode(uint8(4)));
         _pass(48 hours);
         a = fl.available();
-        fl.applyPending(4);
+        Gov.exec(address(fl), 4);
         assertEq(fl.available(), a, "unpause");
         assertEq(fl.issuedSinceAffirm(), si);
         // 5 hub: SET_CAP, SET_TOTAL_CAP, SET_EXOTIC_CAP, UNFREEZE
@@ -475,7 +477,7 @@ contract FixedLoansTest is FixedBase {
         _pass(48 hours);
         uint256 a = fl.available();
         uint256 si = fl.issuedSinceAffirm();
-        hub.applyPending(kind);
+        Gov.exec(address(hub), kind);
         assertEq(fl.available(), a);
         assertEq(fl.issuedSinceAffirm(), si);
     }
@@ -487,7 +489,7 @@ contract FixedLoansTest is FixedBase {
         FixedLoans.Limits memory x = _limits();
         _gov(abi.encode(uint8(3), x));
         _pass(48 hours);
-        fl.applyPending(3);
+        Gov.exec(address(fl), 3);
         assertEq(fl.available(), 300e18, "raised back: still what was there");
         _pass(1 days);
         assertEq(fl.available(), DAILY);
@@ -1034,33 +1036,33 @@ contract FixedLoansTest is FixedBase {
     function test_gov_raiseIs48h_atMost25PercentOfThePriceAtApply() public {
         vm.startPrank(governor);
         vm.expectRevert(FixedLoans.BadConfig.selector);
-        fl.propose(abi.encode(uint8(1), uint128(uint256(PRICE) * 125 / 100 + 1)));
+        Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(1), uint128(uint256(PRICE) * 125 / 100 + 1)));
         vm.expectRevert(FixedLoans.BadConfig.selector);
-        fl.propose(abi.encode(uint8(1), PRICE));
-        fl.propose(abi.encode(uint8(1), uint128(uint256(PRICE) * 125 / 100)));
+        Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(1), PRICE));
+        Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(1), uint128(uint256(PRICE) * 125 / 100)));
         vm.stopPrank();
         vm.prank(stranger);
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
-        fl.propose(abi.encode(uint8(1), uint128(0.71e18)));
+        vm.expectRevert(Governed.NotGovernor.selector);
+        Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(1), uint128(0.71e18)));
         _pass(48 hours - 1);
         vm.expectRevert();
-        fl.applyPending(1);
+        Gov.exec(address(fl), 1);
         _pass(1);
-        vm.prank(stranger);
-        fl.applyPending(1);
+        Gov.execNotBy(stranger, address(fl), 1);
         assertEq(fl.lendPrice(), 0.875e18);
     }
 
     function test_gov_aRaiseIsRevalidatedAgainstThePriceInForce() public {
         _gov(abi.encode(uint8(1), uint128(0.875e18)));
         _gov(abi.encode(uint8(2), _terms()));
+        Gov.drop(address(fl), 1); // the Safe's batch: [timelock.cancel(the raise), lowerLendPrice]
         vm.prank(governor);
-        fl.lowerLendPrice(0.5e18); // drops it
+        fl.lowerLendPrice(0.5e18);
         _pass(48 hours);
-        vm.expectRevert(GovernedByKind.NothingPending.selector);
-        fl.applyPending(1);
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Gov.exec(address(fl), 1);
         assertEq(fl.lendPrice(), 0.5e18);
-        fl.applyPending(2); // another number's proposal is untouched
+        Gov.exec(address(fl), 2); // another number's proposal is untouched
     }
 
     /// (e) A raise that MATURED before an instant act, applied just before it or tried just after it, changes nothing.
@@ -1075,11 +1077,15 @@ contract FixedLoansTest is FixedBase {
             _pass(48 hours);
             bool front = k >= 4; // a stranger applies in front of the Safe
             if (front) {
-                fl.applyPending(1);
-                fl.applyPending(3);
+                Gov.exec(address(fl), 1);
+                Gov.exec(address(fl), 3);
             }
-            vm.startPrank(governor);
+            // the Safe's incident batch: [timelock.cancel(what would undo it) or cancelAll, the instant act]
             uint256 j = k % 4;
+            if (j == 0) Gov.drop(address(fl), 1);
+            if (j == 1 || j == 2) Gov.drop(address(fl), 3);
+            if (j == 3) Gov.clear(address(fl));
+            vm.startPrank(governor);
             if (j == 0) fl.lowerLendPrice(0.6e18);
             if (j == 1) fl.lowerDailyLimit(500e18);
             if (j == 2) fl.lowerSurgeLimit(500e18);
@@ -1100,15 +1106,17 @@ contract FixedLoansTest is FixedBase {
             if (j == 3) {
                 assertTrue(fl.paused());
                 for (uint8 q = 1; q <= 4; ++q) _dead(q);
-                assertEq(fl.pendingKinds(), 0);
+                assertEq(Gov.kinds(address(fl)), 0);
             }
             vm.revertToState(snap);
         }
         // a matured UNPAUSE does not outlive a second pause
+        Gov.clear(address(fl));
         vm.prank(governor);
         fl.pause();
         _gov(abi.encode(uint8(4)));
         _pass(48 hours);
+        Gov.clear(address(fl));
         vm.prank(governor);
         fl.pause();
         _dead(4);
@@ -1116,9 +1124,8 @@ contract FixedLoansTest is FixedBase {
     }
 
     function _dead(uint8 kind) internal {
-        vm.prank(stranger);
-        vm.expectRevert(GovernedByKind.NothingPending.selector);
-        fl.applyPending(kind);
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Gov.exec(address(fl), kind);
     }
 
     function test_gov_instantTighteningNeverReverts_andNeverLoosens() public {
@@ -1127,11 +1134,11 @@ contract FixedLoansTest is FixedBase {
             fl.lowerLendPrice(type(uint128).max);
             fl.lowerDailyLimit(type(uint128).max);
             fl.lowerSurgeLimit(type(uint128).max);
-            fl.cancel(1);
-            fl.cancel(2);
-            fl.cancel(3);
-            fl.cancel(4);
-            fl.cancel();
+            Gov.cancel(address(fl), 1);
+            Gov.cancel(address(fl), 2);
+            Gov.cancel(address(fl), 3);
+            Gov.cancel(address(fl), 4);
+            Gov.cancel(address(fl));
             assertEq(fl.lendPrice(), PRICE);
             assertEq(fl.limits().dailyLimit, DAILY);
             assertEq(fl.limits().surgeLimit, SURGE);
@@ -1147,13 +1154,13 @@ contract FixedLoansTest is FixedBase {
         fl.lowerSurgeLimit(0);
         fl.lowerSurgeLimit(0);
         vm.expectRevert(FixedLoans.BadConfig.selector); // 0 is final
-        fl.propose(abi.encode(uint8(1), uint128(1)));
+        Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(1), uint128(1)));
         vm.stopPrank();
     }
 
     function test_gov_onlyTheSafe() public {
         vm.startPrank(stranger);
-        bytes4 e = GovernedByKind.NotGovernor.selector;
+        bytes4 e = Governed.NotGovernor.selector;
         vm.expectRevert(e);
         fl.lowerLendPrice(0);
         vm.expectRevert(e);
@@ -1168,7 +1175,7 @@ contract FixedLoansTest is FixedBase {
             fl.affirm(h_);
         }
         vm.expectRevert(e);
-        fl.cancel(1);
+        Gov.cancel(address(fl), 1);
         vm.stopPrank();
     }
 
@@ -1194,7 +1201,7 @@ contract FixedLoansTest is FixedBase {
             if (k == 16) (t.halfLife, t.saleLength, t.startMultipleBps, t.floorBps) = (7 days, 3 days, 10_000, 10_000);
             vm.prank(governor);
             vm.expectRevert(FixedLoans.BadConfig.selector);
-            fl.propose(abi.encode(uint8(2), t));
+            Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(2), t));
         }
         for (uint256 k; k < 6; ++k) {
             FixedLoans.Limits memory x = _limits();
@@ -1206,13 +1213,13 @@ contract FixedLoansTest is FixedBase {
             if (k == 5) x.surgeLimit = SURGE - 1;
             vm.prank(governor);
             vm.expectRevert(FixedLoans.BadConfig.selector);
-            fl.propose(abi.encode(uint8(3), x));
+            Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(3), x));
         }
         vm.startPrank(governor);
         vm.expectRevert(FixedLoans.BadConfig.selector);
-        fl.propose(abi.encode(uint8(4))); // not paused
+        Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(4))); // not paused
         vm.expectRevert(FixedLoans.BadConfig.selector);
-        fl.propose(abi.encode(uint8(5)));
+        Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(5)));
         vm.stopPrank();
     }
 

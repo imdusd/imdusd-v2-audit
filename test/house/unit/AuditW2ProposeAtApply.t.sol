@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {ParametersCommon} from "src/common/ParametersCommon.sol";
 import {Modules} from "test/house/utils/Modules.sol";
 import "forge-std/Test.sol";
 import {Parameters} from "src/house/Parameters.sol";
 import {ParametersBase} from "src/house/ParametersBase.sol";
 import {ImdDepth} from "src/house/feeds/ImdDepth.sol";
-import {IFeed} from "src/house/interfaces/IFeed.sol";
+import {IFeed} from "src/interfaces/IFeed.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 contract PaStub {}
 
@@ -79,8 +81,8 @@ contract AuditW2ProposeAtApplyTest is Test {
     function test_addListedSamplerRefusedAtPropose() public {
         bytes memory p = abi.encode(params.ADD_DEPTH_SAMPLER(), sampler);
         vm.prank(gov);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector); // (p is built before: no call between)
-        params.propose(p);
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector); // (p is built before: no call between)
+        Gov.tlOf(address(params)).queue(address(params), p);
     }
 
     /// A BATCH adding the same new type twice: the second item fails only because of the first, so the batch is refused.
@@ -90,12 +92,12 @@ contract AuditW2ProposeAtApplyTest is Test {
         (items[0], items[1]) = (add, add);
         uint8 b = params.BATCH();
         vm.prank(gov);
-        vm.expectRevert(ParametersBase.BadConfig.selector);
-        params.propose(abi.encode(b, items));
+        vm.expectRevert(ParametersCommon.BadConfig.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(b, items));
         // One of them alone is fine.
         bytes[] memory one = new bytes[](1);
         one[0] = add;
         vm.prank(gov);
-        params.propose(abi.encode(b, one));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(b, one));
     }
 }

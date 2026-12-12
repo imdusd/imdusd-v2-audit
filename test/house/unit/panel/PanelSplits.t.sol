@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {SettlementCommon} from "../../../../src/common/SettlementCommon.sol";
+import {LedgerCommon} from "../../../../src/common/LedgerCommon.sol";
+import {ParametersRulesCommon} from "../../../../src/common/ParametersRulesCommon.sol";
+import {ParametersCommon} from "../../../../src/common/ParametersCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {System} from "../../utils/System.sol";
 import {MockERC20, MockFeed} from "../../utils/Mocks.sol";
 import {ParametersBase} from "../../../../src/house/ParametersBase.sol";
 import {ParametersRules} from "../../../../src/house/ParametersRules.sol";
-import {GovernedByKind} from "../../../../src/GovernedByKind.sol";
+import {Governed} from "../../../../src/Governed.sol";
 import {LedgerBase} from "../../../../src/house/LedgerBase.sol";
 import {LedgerSettlement} from "../../../../src/house/LedgerSettlement.sol";
-import {IFeed} from "../../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../../../src/house/interfaces/IPositions.sol";
+import {Gov} from "../../../utils/Gov.sol";
 
 /// @notice A collateral token with a sender hook (ERC777 tokensToSend-style): calls the sender before moving funds.
 contract HookToken is ERC20 {
@@ -118,16 +123,16 @@ contract PanelSplitsRegressionTest is System {
 
     function test_directCallsRevert() public {
         LedgerSettlement s = LedgerSettlement(ledger.settlement());
-        vm.expectRevert(LedgerSettlement.DirectCall.selector);
+        vm.expectRevert(SettlementCommon.DirectCall.selector);
         s.lift(1);
-        vm.expectRevert(LedgerSettlement.DirectCall.selector);
+        vm.expectRevert(SettlementCommon.DirectCall.selector);
         s.liquidatePosition(1, 1, address(this), address(this), false);
-        vm.expectRevert(LedgerSettlement.DirectCall.selector);
+        vm.expectRevert(SettlementCommon.DirectCall.selector);
         s.writeOff(1);
         ParametersRules r = params.rules();
-        vm.expectRevert(ParametersRules.NotDelegated.selector);
+        vm.expectRevert(ParametersRulesCommon.NotDelegated.selector);
         r.validateKind(abi.encode(uint8(14), uint256(1)));
-        vm.expectRevert(ParametersRules.NotDelegated.selector);
+        vm.expectRevert(ParametersRulesCommon.NotDelegated.selector);
         r.applyKind(abi.encode(uint8(14), uint256(1)));
     }
 
@@ -135,20 +140,20 @@ contract PanelSplitsRegressionTest is System {
     function test_rulesOwnGovernanceIsIsolated() public {
         ParametersRules r = params.rules();
         vm.prank(governor);
-        r.propose(abi.encode(uint8(20), uint64(777))); // SET_MAX_LULL (kinds 14 and 19 are refused in the house since an internal review / wave 6)
+        Gov.tlOf(address(r)).queue(address(r), abi.encode(uint8(20), uint64(777))); // SET_MAX_LULL (kinds 14 and 19 are refused in the house since an internal review / wave 6)
         vm.warp(block.timestamp + 48 hours);
-        r.applyPending(20);
+        Gov.exec(address(r), 20);
         assertEq(r.maxLull(), 777);
         assertTrue(params.maxLull() != 777);
-        assertEq(params.pendingKinds(), 0);
+        assertEq(Gov.kinds(address(params)), 0);
     }
 
     function test_revertBubblesAndReturnData() public {
-        vm.expectRevert(LedgerBase.UnknownPosition.selector);
+        vm.expectRevert(LedgerCommon.UnknownPosition.selector);
         ledger.lift(1); // HOUSE: the module's lift bubbles its error (there is no redeemPosition)
-        vm.expectRevert(LedgerBase.Unauthorized.selector);
+        vm.expectRevert(LedgerCommon.Unauthorized.selector);
         ledger.liquidatePosition(1, 1, address(this), address(this), false);
-        vm.expectRevert(LedgerBase.UnknownPosition.selector);
+        vm.expectRevert(LedgerCommon.UnknownPosition.selector);
         ledger.writeOff(1);
         // value is refused by the Ledger's non-payable dispatcher
         vm.deal(address(this), 1 ether);
@@ -156,11 +161,11 @@ contract PanelSplitsRegressionTest is System {
         assertFalse(ok);
         // Parameters: a validate failure bubbles the module's error unchanged
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(uint8(20), uint64(type(uint64).max))); // SET_MAX_LULL above MAX
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(20), uint64(type(uint64).max))); // SET_MAX_LULL above MAX
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.UnknownKind.selector);
-        params.propose(abi.encode(uint8(99)));
+        vm.expectRevert(ParametersCommon.UnknownKind.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(99)));
     }
 
     /// Same hole through the Liquidator (on a NON-redeemable type: on a redeemable one `_relist` reverts NotListed): after the hooked liquidation the victim's full debt is written back (at rate 0) on a
@@ -205,7 +210,7 @@ contract PanelSplitsRegressionTest is System {
         // the brake now refuses any new debt, on any type
         uint256 wid = _id(ETH, whale);
         vm.prank(whale);
-        vm.expectPartialRevert(LedgerBase.Braked.selector);
+        vm.expectPartialRevert(LedgerCommon.Braked.selector);
         ledger.adjust(wid, Adjust(0, 1_000e18, 0, 0, 0, false, type(uint256).max, address(0)));
     }
 

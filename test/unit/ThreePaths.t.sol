@@ -8,6 +8,7 @@ import {SendParam} from "layerzero-v2/oft/interfaces/IOFT.sol";
 import {LzChains, LzPaths} from "../../script/LzPaths.sol";
 import {MockLzEndpoint, MockMessageLib} from "../utils/MockLzEndpoint.sol";
 import {GatedTok} from "../utils/W5Bridge.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice The star with two spokes: Ethereum's ONE ImdBridge with two live paths (4663 and Base), opened with the real launch
 /// payloads (LzPaths) on the mock endpoint (EndpointV2's channel semantics).
@@ -29,7 +30,7 @@ abstract contract ThreeChains is Test {
         for (uint256 i; i < 3; ++i) {
             ep[i] = new MockLzEndpoint(c[i].eid);
             tok[i] = new GatedTok();
-            br[i] = new ImdBridge(ILayerZeroEndpointV2(address(ep[i])), IMintableBurnable(address(tok[i])), safe, makeAddr("treasury"));
+            br[i] = new ImdBridge(ILayerZeroEndpointV2(address(ep[i])), IMintableBurnable(address(tok[i])), Gov.tl(safe), makeAddr("treasury"));
             tok[i].setBridge(address(br[i]));
             vm.etch(c[i].sendUln, address(new MockMessageLib()).code);
             vm.etch(c[i].receiveUln, address(new MockMessageLib()).code);
@@ -46,9 +47,9 @@ abstract contract ThreeChains is Test {
 
     function _apply(ImdBridge b, bytes memory p) internal {
         vm.prank(safe);
-        b.propose(p);
+        Gov.tlOf(address(b)).queue(address(b), p);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        b.applyPending();
+        Gov.exec(address(b));
     }
 
     function _openSpoke(uint256 i) internal {
@@ -133,11 +134,11 @@ contract ThreePathsTest is ThreeChains {
         _send(RH, 1_000e18);
         bytes32 before = _pathDigest(RH);
         vm.prank(safe);
-        br[0].propose(LzPaths.launchBatch(1, LzChains.BASE, _b32(address(br[2]))));
+        Gov.tlOf(address(br[0])).queue(address(br[0]), LzPaths.launchBatch(1, LzChains.BASE, _b32(address(br[2]))));
         uint256 t = vm.getBlockTimestamp();
         vm.warp(t + 48 hours);
         bytes32 alone = _pathDigest(RH); // what 48 h alone do to the path (its meters decay)
-        br[0].applyPending();
+        Gov.exec(address(br[0]));
         assertEq(_pathDigest(RH), alone, "applying the new path changed the live one");
         assertTrue(before != alone, "the digest reads the meters");
         assertTrue(_send(RH, 1_000e18), "and it carries on");
@@ -148,8 +149,8 @@ contract ThreePathsTest is ThreeChains {
     function _pathDigest(uint32 eid) internal view returns (bytes32 h) {
         h = keccak256(abi.encode(br[0].peers(eid), br[0].enforcedOptions(eid), br[0].paused(eid), br[0].feeBps(eid), br[0].sendLibrary(eid), br[0].receiveLibrary(eid)));
         h = keccak256(abi.encode(h, br[0].availableOut(eid), br[0].availableIn(eid), br[0].availableInstant(eid), br[0].breakerBuckets(eid)));
-        (uint40 day, uint32 trips, bool tripped, uint64 b, uint32 d, uint40 cut, uint32 ver) = br[0].breakers(eid);
-        h = keccak256(abi.encode(h, day, trips, tripped, b, d, cut, ver));
+        (uint40 day, bool tripped, uint64 b, uint32 d, uint40 cut) = br[0].breakers(eid);
+        h = keccak256(abi.encode(h, day, tripped, b, d, cut));
         // the receive grace (internal): mappings at slots 14 and 15 (forge inspect ImdBridge storageLayout)
         h = keccak256(abi.encode(h, vm.load(address(br[0]), keccak256(abi.encode(uint256(eid), uint256(14)))), vm.load(address(br[0]), keccak256(abi.encode(uint256(eid), uint256(15))))));
     }
@@ -231,7 +232,7 @@ contract ThreePathsTest is ThreeChains {
             if (r >> 11 & 3 == 0) {
                 vm.startPrank(safe);
                 br[0].voidPayload(ph);
-                br[0].hold(eid, uint64(1 + (r >> 13) % 20));
+                br[0].refuse(eid, _b32(address(br[a])), uint64(1 + (r >> 13) % 20), ph);
                 vm.stopPrank();
             }
             (bool c,) = address(br[0]).call(abi.encodeCall(ImdBridge.claim, (eid, k)));
@@ -249,9 +250,9 @@ contract ThreePathsTest is ThreeChains {
             br[0].tighten(eid, (r >> 8) % 5_000e18 / 1e12 * 1e12, 1 hours + (r >> 40) % 7 days, 0, uint40(vm.getBlockTimestamp() - 1 hours));
         } else if (op == 5) {
             vm.prank(safe); // a governance proposal on A pending (its slot is shared: see the liveness test)
-            try br[0].propose(abi.encode(uint8(7), eid, uint256(10))) {} catch {}
+            try Gov.tlOf(address(br[0])).queue(address(br[0]), abi.encode(uint8(7), eid, uint256(10))) {} catch {}
         } else if (op == 6) {
-            try br[0].applyPending() {} catch {}
+            Gov.asGov(address(br[0])); try Gov.tlOf(address(br[0])).execute(Gov.idOf(address(br[0]))) {} catch {}
         }
     }
 
@@ -289,9 +290,9 @@ contract ThreePathsTest is ThreeChains {
 
     /// (1) The void is by payload hash on every path. A compromised DVN set on ONE path can replay an honest packet of the OTHER
     /// (same guid and message, its own nonce): voiding that hash refuses the honest one too. The answer is the same as for a
-    /// replay on one path (a review before wave 5b): hold + RELEASE(0) the forged nonce, never a void. The watcher compares a suspect hash with
+    /// replay on one path: refuse it at the forged nonce, never a void. The watcher compares a suspect hash with
     /// EVERY peer's Sent before it advises a void.
-    function test_crossPathReplayIsDroppedNotVoided() public {
+    function test_crossPathReplayIsRefusedNotVoided() public {
         // an honest Base packet waits (the path is paused for a moment), its bytes are replayed on 4663's path
         vm.prank(safe);
         br[0].pause(BS);
@@ -308,10 +309,9 @@ contract ThreePathsTest is ThreeChains {
         _apply(br[0], abi.encode(uint8(5), BS));
         assertFalse(ep[2].deliver(h), "the honest Base packet is refused by a void aimed at its 4663 replay");
         vm.revertToState(snap);
-        // DROP: hold 4663's nonce, RELEASE it with hash 0; the honest Base packet runs, the replay never does
+        // refused at 4663's nonce (instant): the honest Base packet runs, the replay never does
         vm.prank(safe);
-        br[0].hold(RH, 1);
-        _apply(br[0], abi.encode(uint8(12), RH, _b32(address(br[1])), uint64(1), bytes32(0)));
+        br[0].refuse(RH, _b32(address(br[1])), 1, hash);
         try ep[0].lzReceive(_origin(1, 1), address(br[0]), guid, message, "") {
             assertTrue(false, "the replay ran on 4663's path");
         } catch {}
@@ -327,20 +327,20 @@ contract ThreePathsTest is ThreeChains {
     /// acts need no slot, and a cancel frees it at once.
     function test_oneSlotBothPathsButBatchCarriesBoth() public {
         vm.startPrank(safe);
+        Gov.clear(address(br[0]));
         br[0].pause(RH);
+        Gov.clear(address(br[0]));
         br[0].pause(BS);
-        br[0].propose(abi.encode(uint8(5), RH));
-        vm.expectRevert();
-        br[0].propose(abi.encode(uint8(5), BS));
-        br[0].cancel();
+        // the structure pass: the bridge holds no slot (two lone UNPAUSEs could be queued side by side); a BATCH still
+        // carries both paths in one operation.
         bytes[] memory items = new bytes[](2);
         items[0] = abi.encode(uint8(5), RH);
         items[1] = abi.encode(uint8(5), BS);
-        br[0].propose(abi.encode(uint8(6), items));
-        br[0].voidPayload(keccak256("x")); // instant acts run meanwhile (a pause of RH or BS would drop it: an internal review)
+        Gov.tlOf(address(br[0])).queue(address(br[0]), abi.encode(uint8(6), items));
+        br[0].voidPayload(keccak256("x")); // instant acts run meanwhile and touch nothing queued
         vm.stopPrank();
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        br[0].applyPending();
+        Gov.exec(address(br[0]));
         assertFalse(br[0].paused(RH) || br[0].paused(BS));
     }
 

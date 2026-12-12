@@ -8,15 +8,12 @@ import {Parameters} from "../../../src/house/Parameters.sol";
 import {Pricer} from "../../../src/house/Pricer.sol";
 import {Treasury} from "../../../src/house/Treasury.sol";
 import {Ledger} from "../../../src/house/Ledger.sol";
-import {Pulse} from "../../../src/house/Pulse.sol";
 import {Liquidator} from "../../../src/house/Liquidator.sol";
-import {Migrator} from "../../../src/Migrator.sol";
 import {MinterHub} from "../../../src/hub/MinterHub.sol";
-import {Join} from "../../../src/house/Join.sol";
-import {SavingsVault} from "../../../src/house/SavingsVault.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {Join} from "../../../src/Join.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {RateFeed} from "../../../src/house/feeds/RateFeed.sol";
-import {ChainlinkFeed} from "../../../src/house/feeds/ChainlinkFeed.sol";
+import {ChainlinkFeed} from "../../../src/feeds/ChainlinkFeed.sol";
 import {ProductFeed} from "../../../src/house/feeds/ProductFeed.sol";
 import {LivePoolPrice} from "../../../src/house/feeds/LivePoolPrice.sol";
 import {ProvenPoolPrice} from "../../../src/house/feeds/ProvenPoolPrice.sol";
@@ -24,42 +21,21 @@ import {ImdDepth} from "../../../src/house/feeds/ImdDepth.sol";
 import {DepthSampler} from "../../../src/house/feeds/DepthSampler.sol";
 import {Backstop} from "../../../src/house/backstop/Backstop.sol";
 import {PricerOracle} from "../../../src/house/backstop/PricerOracle.sol";
-import {Allocator} from "../../../src/house/peg/Allocator.sol";
 import {PoolId} from "v4-core/src/types/PoolId.sol";
-import {PoolKey} from "v4-core/src/types/PoolKey.sol";
-import {Hooks} from "v4-core/src/libraries/Hooks.sol";
-import {PegHook} from "../../../src/house/peg/PegHook.sol";
-import {FeeNotes} from "../../../src/house/peg/FeeNotes.sol";
-import {PegLPVault} from "../../../src/house/earn/PegLPVault.sol";
-import {LoopVault} from "../../../src/house/earn/LoopVault.sol";
 import {SeatJoin} from "../../../src/house/seats/SeatJoin.sol";
 import {SwarmFeed} from "../../../src/house/feeds/SwarmFeed.sol";
-import {FeedTraits} from "../../../src/house/feeds/FeedTraits.sol";
+import {FeedTraits} from "../../../src/feeds/FeedTraits.sol";
 import {SwarmQuestions} from "../../../src/house/feeds/SwarmFeeds.sol";
 import {SeatFeed, SeatSpotLeg} from "../../../src/house/feeds/SeatFeed.sol";
-import {CompoundHook} from "../../../src/house/dex/CompoundHook.sol";
-import {CompoundLens} from "../../../src/house/dex/CompoundLens.sol";
-import {ImdBridge} from "../../../src/bridge/ImdBridge.sol";
 import {DeployTypes} from "../DeployConfig.sol";
-import {PegShareFeed} from "../../../src/house/earn/PegShareFeed.sol";
-import {PegCollateral} from "../../../src/house/earn/PegCollateral.sol";
-import {PegPositionZap} from "../../../src/house/earn/PegPositionZap.sol";
-import {MarketCalendar} from "../../../src/house/feeds/MarketCalendar.sol";
-import {MarketHoursFeed} from "../../../src/house/feeds/MarketHoursFeed.sol";
-import {StockVault} from "../../../src/house/stocks/StockVault.sol";
-import {StockJoin} from "../../../src/house/stocks/StockJoin.sol";
+import {Timelock} from "../../../src/gov/Timelock.sol";
 
-/// @notice What every deploy stage shares: the `Deployed` record, the per-transaction gas log and the CREATE2 mining.
-/// It names contract TYPES only and holds no creation code, so a stage that inherits it embeds (and, for the DEX,
-/// links) nothing it does not deploy itself. script/Deploy.s.sol is every stage in order (one run); the launch scripts
-/// (not included in this snapshot) are one stage each.
-///
-/// Every stage function can be re-run: a contract already in `d` with code and the checked wiring is kept, one with no
-/// code is deployed, and one with code but other wiring stops the run (`Mismatch`) for a person to decide. Each step
-/// checks the fields it names, not every property of the contract. A fresh `Deployed` (all zero) therefore runs every
-/// step exactly as the single-run deploy always did.
+/// @notice What the house's deploy stages share (StageFeeds, StageTypes, StageDepth, StageHouse): the `Deployed` record and
+/// the per-transaction gas log. It names contract TYPES only and holds no creation code.
 abstract contract DeployBase is Script {
     struct Deployed {
+        // the structure pass: the chain\'s one Timelock (the core\'s; a standalone house run deploys its own first)
+        Timelock timelock;
         ImdUSD usd;
         Parameters params;
         Pricer pricer;
@@ -67,46 +43,17 @@ abstract contract DeployBase is Script {
         Ledger ledger;
         Liquidator liquidator;
         MinterHub hub;
-        Migrator migrator;
-        SavingsVault savings;
-        FeeNotes notes;
-        PegHook hook;
-        PoolKey pegKey;
         IFeed[] feeds;
         Join[] joins;
-        // optional modules (zero when switched off)
-        PegLPVault pegLP;
-        LoopVault loop;
         SeatJoin seatJoin;
         SeatFeed seatFeed;
         SeatSpotLeg seatSpot;
-        CompoundHook dexHook;
-        CompoundLens dexLens;
-        PoolKey dexKey;
-        address curveLib;
-        address oracleLib;
-        // chain-specific: zero on mainnet
-        Pulse pulse;
-        ImdBridge bridge;
-        // stock tokens: Robinhood only, one entry per StocksSpec.types
-        MarketCalendar calendar;
-        StockVault[] stockVaults;
-        StockJoin[] stockJoins;
-        MarketHoursFeed[] stockFeeds; // the session-gated Chainlink leg
-        RateFeed[] stockPrices; // the type's price: vault share rate x stockFeeds[i]
-        // The measured IMD depth (mainnet; zero/empty elsewhere)
+        // the measured IMD depth
         ImdDepth imdDepth;
         DepthSampler[] samplers;
-        // The standing bid (zero when the config has no backstop)
+        // the edge sleeve
         PricerOracle backstopOracle;
-        Backstop blue;
         Backstop edge;
-        Allocator allocator;
-        // Peg positions (zero when off)
-        PegShareFeed pegFeed;
-        Join pegJoin;
-        PegPositionZap pegZap;
-        PegCollateral pegCollateral;
     }
 
     /// @notice One broadcast transaction's gas, estimated from inside the simulation: the gas the call or create used
@@ -119,16 +66,8 @@ abstract contract DeployBase is Script {
 
     GasRow[] internal _gasLog;
 
-    /// @notice The CREATE2 salts the mining found (recorded so a verifier can re-derive each hook's address).
-    bytes32 internal _pegHookSalt;
-    bytes32 internal _dexHookSalt;
-
     function gasLog() external view returns (GasRow[] memory) {
         return _gasLog;
-    }
-
-    function pegHookSalt() external view returns (bytes32) {
-        return _pegHookSalt;
     }
 
     function _rec(string memory label, uint256 g0, uint256 dataLen) internal {
@@ -138,13 +77,6 @@ abstract contract DeployBase is Script {
 
     uint256 internal constant CALL_DATA = 400; // calldata bound for a plain call (wire, register, initialize)
 
-    error ModuleNeeds(string module, string what);
-    error WrongChain(uint256 expected, uint256 actual);
-    /// @notice A deploy on chain 4663 whose governor has no code (zero until the 4663 Safe exists).
-    error NoSafe(uint256 chainId, address governor);
-    error LibraryMissing(address lib);
-    error BadDexPrice(uint160 sqrtPriceX96);
-    error HookNotDeployed();
     error BadNode(uint256 index);
     /// @notice An EXISTING feed that does not prove a capped stale allowance.
     error UncappedExistingFeed(uint256 index, address feed);
@@ -276,58 +208,5 @@ abstract contract DeployBase is Script {
             redeemable: s.redeemable,
             auction: false
         });
-    }
-
-    // ---- chain parts. Built only by script/DeployChain.s.sol (DeployRobinhood), so the mainnet entries stay small
-    // enough to be deployed in a mainnet-fork test (their runtime embeds every module's creation code).
-    error NeedsDeployChain();
-
-    function _newPulse(uint64, uint64) internal virtual returns (Pulse) {
-        revert NeedsDeployChain();
-    }
-
-    function _newBridge(address, address, address, address) internal virtual returns (ImdBridge) {
-        revert NeedsDeployChain();
-    }
-
-    function _deployStocks(DeployTypes.Config memory, Deployed memory, address) internal virtual {
-        revert NeedsDeployChain();
-    }
-
-    // ---- CREATE2 through the deterministic deployer (both v4 hooks)
-
-    /// @dev Foundry's deterministic CREATE2 deployer (present on mainnet and on every fork).
-    address internal constant CREATE2_DEPLOYER = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
-
-    /// @dev Mine a salt whose CREATE2 address carries exactly `flags` as its permission bits and has no code, then
-    /// deploy through the deterministic deployer (so the address is the same whoever broadcasts).
-    function _create2Mined(bytes memory init, uint160 flags, string memory label)
-        internal
-        returns (address a, bytes32 salt_)
-    {
-        bytes32 initHash = keccak256(init);
-        for (uint256 salt;; ++salt) {
-            a = _create2Address(bytes32(salt), initHash);
-            if (uint160(a) & Hooks.ALL_HOOK_MASK != flags || a.code.length != 0) continue;
-            uint256 g = gasleft();
-            (bool ok,) = CREATE2_DEPLOYER.call(abi.encodePacked(bytes32(salt), init));
-            _rec(label, g, init.length + 32);
-            if (!ok || a.code.length == 0) revert HookNotDeployed();
-            return (a, bytes32(salt));
-        }
-    }
-
-    /// @dev CREATE2 address through the deterministic deployer, in scratch memory: a mining loop of ~16k tries must
-    /// not grow memory per iteration (it ran out of gas on memory expansion when each try allocated).
-    function _create2Address(bytes32 salt, bytes32 initHash) internal pure returns (address a) {
-        address deployer = CREATE2_DEPLOYER;
-        assembly ("memory-safe") {
-            let p := mload(0x40)
-            mstore8(p, 0xff)
-            mstore(add(p, 1), shl(96, deployer))
-            mstore(add(p, 21), salt)
-            mstore(add(p, 53), initHash)
-            a := and(keccak256(p, 85), 0xffffffffffffffffffffffffffffffffffffffff)
-        }
     }
 }

@@ -6,16 +6,16 @@ import {Origin} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol"
 
 /// @notice A review before wave 5b: the reopening CLASS. The wave-5 fixes restarted the instant meter on a
 /// list of acts (UNPAUSE, a cap raise, a peer change or inbound raise); every other act that lets a blocked packet run
-/// (UNVOID, RELEASE, a hold's expiry, a SET_PATH that only shortens the inbound window) let it run into the full standing
+/// (UNVOID, a lifted nonce refusal, a SET_PATH that only shortens the inbound window) let it run into the full standing
 /// allowance: C at once.
 /// The class, by lzReceive's revert reasons and what removes each:
 ///   path level:    OnlyPeer (SET_PATH), PathPaused (UNPAUSE), RateLimited at a closed/shortened limit (SET_PATH),
 ///                  instant cap 0 (SET_DELAY): every timelocked act on the path restarts the meter empty;
-///   payload level: PayloadVoided (UNVOID), OnHold (RELEASE, expiry): a payload the Safe blocked QUEUES when it runs.
+///   payload level: PayloadVoided (UNVOID), PayloadRefused (UNREFUSE): a payload the Safe refused QUEUES when it runs.
 ///   (Unconfigured cannot return after launch; ZeroAmount/BelowMinimum never; RateLimited at an unchanged limit is the
 ///   limiter's own refill: the instant cap's normal rate, C per day, applies.)
 /// PROPERTY: after any state change after which a packet that reverted can execute, what mints at once is at most
-/// C x (time since that change) / 1 day; a payload the Safe held or voided never mints at once (it waits D as a claim).
+/// C x (time since that change) / 1 day; a payload the Safe refused never mints at once (it waits D as a claim).
 contract AuditW5BridgeUnblockClassTest is W5Bridge {
     function setUp() public {
         _setUpW5();
@@ -40,27 +40,17 @@ contract AuditW5BridgeUnblockClassTest is W5Bridge {
         assertEq(rh.queued(), 20_000e18);
     }
 
-    /// RELEASE with the held hash (48 h, inside the hold): queued, not minted.
-    function test_releasedPayloadQueues() public {
-        uint256 f = _forge(20_000e18);
+    /// UNREFUSE of a payload refused at its nonce (one that fits the cap): queued, not minted.
+    function test_unrefusedPayloadQueues() public {
+        uint256 f = _forge(8_000e18);
         (uint64 n,) = _origin(f);
+        bytes32 h = _hash(f);
         vm.prank(safe);
-        rh.hold(HOME, n);
-        _governRh(abi.encode(uint8(12), HOME, _b32(address(home)), n, _hash(f)));
+        rh.refuse(HOME, _b32(address(home)), n, h);
+        _governRh(abi.encode(uint8(12), HOME, _b32(address(home)), n, h));
         assertTrue(homeEp.deliver(f));
-        assertEq(rhTok.balanceOf(attacker), 0, "a released payload minted at once");
-    }
-
-    /// A hold's expiry (72 h, no human act): queued, not minted.
-    function test_expiredHoldQueues() public {
-        uint256 f = _forge(20_000e18);
-        (uint64 n,) = _origin(f);
-        vm.prank(safe);
-        rh.hold(HOME, n);
-        _warp(72 hours);
-        assertTrue(homeEp.deliver(f));
-        assertEq(rhTok.balanceOf(attacker), 0, "an auto-released hold minted at once");
-        assertEq(rh.queued(), 20_000e18);
+        assertEq(rhTok.balanceOf(attacker), 0, "an unrefused payload minted at once");
+        assertEq(rh.queued(), 8_000e18);
     }
 
     /// A SET_PATH that only shortens the inbound window: packets held back by RateLimited run at once into a full meter.
@@ -90,16 +80,19 @@ contract AuditW5BridgeUnblockClassTest is W5Bridge {
             rh.voidPayload(h);
             assertFalse(homeEp.deliver(f));
             _governRh(abi.encode(uint8(11), _hash(f)));
-        } else if (route == 1) {
+        } else if (route <= 2) {
             vm.prank(safe);
-            rh.hold(HOME, n);
+            rh.refuse(HOME, _b32(address(home)), n, h);
+            if (route == 2) { // both refusals
+                vm.prank(safe);
+                rh.voidPayload(h);
+            }
             assertFalse(homeEp.deliver(f));
-            _governRh(abi.encode(uint8(12), HOME, _b32(address(home)), n, _hash(f)));
-        } else if (route == 2) {
-            vm.prank(safe);
-            rh.hold(HOME, n);
-            assertFalse(homeEp.deliver(f));
-            _warp(72 hours);
+            _governRh(abi.encode(uint8(12), HOME, _b32(address(home)), n, h));
+            if (route == 2) {
+                assertFalse(homeEp.deliver(f));
+                _governRh(abi.encode(uint8(11), h));
+            }
         } else if (route == 3) {
             vm.prank(safe);
             rh.pause(HOME);
@@ -121,7 +114,8 @@ contract AuditW5BridgeUnblockClassTest is W5Bridge {
             _governRh(_path(HOME, _b32(address(home)), LIM, LIM));
         }
         _warp(t);
-        homeEp.deliver(f);
+        bool ran = homeEp.deliver(f);
+        if (route <= 2) assertTrue(ran, "a lifted payload runs (as a claim)");
         uint256 cap = route <= 2 ? 0 : (t >= 1 days ? C : C * t / 1 days);
         assertLe(rhTok.balanceOf(attacker), cap, "a blocked packet minted at once above C x t / 1 day");
     }

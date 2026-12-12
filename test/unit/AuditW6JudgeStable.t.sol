@@ -8,6 +8,7 @@ import {TransientReentrancyGuard} from "../../src/TransientReentrancyGuard.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC4626} from "@openzeppelin/contracts/interfaces/IERC4626.sol";
 import {ERC4626Adapter} from "../../src/peg/ERC4626Adapter.sol";
+import {Gov} from "../utils/Gov.sol";
 
 using StableViews for StableModule;
 
@@ -103,47 +104,37 @@ contract AuditW6JudgeStableTest is StableBase {
 
     // ------------------------------------------------------------------ J0 (medium)
 
-    /// PROPERTY (C1, P7): a vault refusal met by an exit halts the leg and drops a pending REOPEN, and the halt stands
-    /// whatever the exit then does (an exit sized from maxRedeem, past what idle can serve, used to revert and undo it).
-    function test_J0_aRefusalMetByAnExitHaltsTheLegForGood() public {
+    /// History: J0 (C1, P7): a vault refusal met by an exit halted the leg, and an exit that then reverted for its size or
+    /// price undid that halt; the fix made such an exit return 0 with nothing moved so the halt stood.
+    /// THE STRUCTURE PASS: there is no halt to keep. PROPERTY now: an exit the vault will not serve reverts WHOLE, in every
+    /// shape (past idle; sized from maxRedeem; with a minOut it would miss), and nothing is written: the leg is not marked,
+    /// what is queued is untouched, and an exit idle can serve is still served. CONVERTED from
+    /// test_J0_aRefusalMetByAnExitHaltsTheLegForGood, test_J0_maxRedeemExitMakesTheHaltStick,
+    /// test_J0_slippedExitAfterARefusalKeepsTheHalt.
+    function test_J0_anExitTheVaultRefusesRevertsWholeInEveryShape() public {
         _mint(alice, USDS, 40_000e18);
         mod.rebalance(USDS); // idle 10,000, vault 30,000
-        _propose(abi.encode(REOPEN | 1)); // a pending REOPEN, to see it dropped
+        _propose(abi.encode(REOPEN | 1)); // something queued, to see it untouched
         vault.setStuck(true); // withdraw reverts while maxWithdraw / previewRedeem still answer
+        bytes32 leg0 = keccak256(abi.encode(_leg(1)));
         uint256 bal = usd.balanceOf(alice);
-        vm.prank(alice);
-        try mod.redeem(USDS, 20_000e18, 0, alice) returns (uint256 out) {
-            assertEq(out, 0, "an exit idle cannot serve as asked returns 0");
-        } catch {}
+        uint256[3] memory amounts = [uint256(20_000e18), mod.maxRedeem(USDS), 12_000e18];
+        uint256[3] memory minOuts = [uint256(0), 0, 12_000e18];
+        for (uint256 i; i < 3; ++i) {
+            vm.prank(alice);
+            vm.expectRevert(bytes("stuck"));
+            mod.redeem(USDS, amounts[i], minOuts[i], alice);
+        }
         assertEq(usd.balanceOf(alice), bal, "nothing moved");
-        assertTrue(_leg(1).halted, "the leg is not halted after its vault refused a withdrawal");
-        assertFalse(mod.mintOpen(USDS));
-        (, uint256 eta) = mod.pendingOf(REOPEN | 1);
-        assertEq(eta, 0, "the refusal dropped the pending REOPEN");
-    }
-
-    /// J0, second specialist's case: redeem(maxRedeem()) against an 80% vault that refuses.
-    function test_J0_maxRedeemExitMakesTheHaltStick() public {
-        _mint(alice, USDS, 40_000e18);
-        mod.rebalance(USDS);
-        vault.setStuck(true);
-        uint256 m = mod.maxRedeem(USDS);
-        vm.prank(alice);
-        try mod.redeem(USDS, m, 0, alice) {} catch {}
-        assertTrue(_leg(1).halted, "C1: a vault that broke its word halts the leg");
+        assertEq(keccak256(abi.encode(_leg(1))), leg0, "a refused exit wrote to the leg");
+        assertFalse(_leg(1).halted);
+        assertEq(Gov.countOf(address(mod)), 1, "what is queued is untouched");
         // An exit idle can serve is still served (P10: a stuck vault never blocks the idle buffer).
-        uint256 got = _redeem(alice, USDS, 5_000e18);
-        assertGt(got, 4_900e18);
-    }
-
-    /// J0: an exit inside what idle serves but with a minOut it misses (Slippage) keeps the halt too.
-    function test_J0_slippedExitAfterARefusalKeepsTheHalt() public {
-        _mint(alice, USDS, 40_000e18);
-        mod.rebalance(USDS); // idle 10,000
-        vault.setStuck(true);
+        assertGt(_redeem(alice, USDS, 5_000e18), 4_900e18);
+        // and one inside idle with a minOut it misses is the caller's own Slippage, as ever
         vm.prank(alice);
-        assertEq(mod.redeem(USDS, 10_010e18, 10_010e18, alice), 0, "nothing moved");
-        assertTrue(_leg(1).halted, "the halt stands after a slipped exit");
+        vm.expectRevert();
+        mod.redeem(USDS, 1_000e18, 1_000e18, alice);
     }
 
     // ------------------------------------------------------------------ J1 (medium)
@@ -160,12 +151,16 @@ contract AuditW6JudgeStableTest is StableBase {
         assertEq(usds.balanceOf(address(mod)), idle0, "P1: a module call moved idle into a vault that reads short");
     }
 
-    /// The halted variant: a loss poked (reported, the leg halted); a stranger's rebalance adds nothing to that vault.
+    /// The closed variant: a real vault loss, reported by the Safe (the structure pass: `poke` reports no loss from a vault's
+    /// read; the leg closes with the Safe's report); a stranger's rebalance adds nothing to that vault.
     function test_J1_rebalanceNeverFeedsTheVaultOfAHaltedLeg() public {
         _mint(alice, USDS, 48_000e18);
         mod.rebalance(USDS); // idle 12,000, vault 36,000
         vault.lose(IERC20(USDS).balanceOf(address(vault)) / 2); // a real loss: every share is worth half
-        mod.poke(USDS); // the shortfall is reported, the leg halts (minted now equals the reserve)
+        mod.poke(USDS);
+        assertFalse(_leg(1).halted, "poke writes nothing from the vault's read");
+        vm.prank(governor);
+        mod.reportLoss(1, 18_000e18); // the Safe reports it: the leg closes (minted now about equals the reserve)
         assertTrue(_leg(1).halted);
         usds.mint(address(mod), 1e18); // a little owned value (a fee), so the vault's rounding on a deposit opens no shortfall
         uint256 idle0 = usds.balanceOf(address(mod));
@@ -233,21 +228,32 @@ contract AuditW6JudgeStableTest is StableBase {
 
     // ------------------------------------------------------------------ J4
 
-    /// PROPERTY (C1 reentry): nothing re-enters the module while applyPending(SET_YIELD) runs the old vault; the whole vault
-    /// comes back to idle and no reserve is stranded in the delisted adapter.
-    function test_J4_noReentryWhileSetYieldEmptiesTheOldVault() public {
+    /// History: J4 (C1 reentry): the old vault, called by SET_YIELD's apply to empty it, re-entered the module.
+    /// THE STRUCTURE PASS: SET_YIELD never calls the old vault, so there is nothing to re-enter from; the vault is brought home
+    /// by anyone's `rebalance` (a guarded call: the hook's re-entry is refused there). CONVERTED from
+    /// test_J4_noReentryWhileSetYieldEmptiesTheOldVault.
+    function test_J4_setYieldNeverCallsTheOldVault_andRebalanceIsGuarded() public {
         HookAdapter h = new HookAdapter(USDS, address(mod));
         _list(address(h));
         _mint(alice, USDS, 40_000e18);
         mod.rebalance(USDS); // 30,000 into h
         assertEq(h.books(), 30_000e18);
+        vm.prank(governor);
+        mod.lowerYield(1, 0);
         _propose(abi.encode(SET_YIELD | 1, address(0), uint16(0), uint16(2_500), uint128(10_000e18), uint16(0)));
         _pass(48 hours);
-        vm.prank(stranger);
-        mod.applyPending(SET_YIELD | 1);
-        assertFalse(h.reentered(), "re-entered rebalance inside applyPending");
+        uint256 s = vm.snapshotState();
+        Gov.execNotBy(stranger, address(mod), SET_YIELD | 1); // the drop, with the vault still full
+        assertEq(h.books(), 30_000e18, "the drop called the old vault");
+        assertFalse(h.reentered());
+        assertEq(usds.balanceOf(address(mod)), 10_000e18);
+        vm.revertToState(s);
+        mod.rebalance(USDS); // the honest order: anyone brings it home first
+        assertFalse(h.reentered(), "re-entered rebalance inside the vault's withdraw");
         assertEq(usds.balanceOf(address(mod)), 40_000e18, "the whole vault came back to idle");
-        assertEq(h.books(), 0, "left in the delisted adapter");
+        assertEq(h.books(), 0);
+        Gov.exec(address(mod), SET_YIELD | 1);
+        assertEq(_leg(1).adapter, address(0));
     }
 
     // ------------------------------------------------------------------ J5
@@ -269,7 +275,7 @@ contract AuditW6JudgeStableTest is StableBase {
         _propose(abi.encode(REOPEN | 2));
         _pass(48 hours);
         vm.expectRevert(StableModule.Impaired.selector);
-        mod.applyPending(REOPEN | 2); // still owed: refused
+        Gov.exec(address(mod), REOPEN | 2); // still owed: refused
     }
 
     // ------------------------------------------------------------------ J6
@@ -283,25 +289,25 @@ contract AuditW6JudgeStableTest is StableBase {
         _propose(abi.encode(SET_CAPS | 0, uint128(1), uint128(1))); // proposed while leg 0 is still the live leg
         _govern(abi.encode(ADD_LEG, _legUsdc()));
         vm.expectRevert(StableModule.UnknownKind.selector);
-        mod.applyPending(SET_CAPS | 0);
+        Gov.exec(address(mod), SET_CAPS | 0);
         vm.prank(governor);
         vm.expectRevert(StableModule.UnknownKind.selector);
-        mod.propose(abi.encode(SET_YIELD | 0, address(0), uint16(0), uint16(2_500), uint128(10_000e18), uint16(0)));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_YIELD | 0, address(0), uint16(0), uint16(2_500), uint128(10_000e18), uint16(0)));
     }
 
-    /// The reviewer's chain: SET_YIELD on the dead index listing the live leg's adapter, then abandonVault(dead) to open
-    /// recover() on the live vault. The first step is refused, so the live vault is untouched.
+    /// The reviewer's chain: SET_YIELD on the dead index listing the live leg's adapter (then, before the structure pass,
+    /// abandonVault(dead) to open recover() on the live vault). The first step is refused, so the live vault is untouched.
     function test_J6_deadIndexCannotListTheLiveAdapter() public {
         _mint(alice, USDS, 40_000e18);
         mod.rebalance(USDS);
-        _abandon(1);
+        _dropVault(1); // the structure pass: the leg leaves its vault by SET_YIELD to no adapter (was abandonVault)
         vm.prank(governor);
         mod.reportLoss(1, type(uint256).max);
         ERC4626Adapter a2 = new ERC4626Adapter(address(mod), IERC4626(address(vault)));
         _govern(abi.encode(ADD_LEG, _legUsds(address(a2))));
         vm.prank(governor);
         vm.expectRevert(StableModule.UnknownKind.selector);
-        mod.propose(abi.encode(SET_YIELD | 1, address(a2), uint16(7_500), uint16(2_500), uint128(10_000e18), uint16(2_000)));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_YIELD | 1, address(a2), uint16(7_500), uint16(2_500), uint128(10_000e18), uint16(2_000)));
     }
 
     // ------------------------------------------------------------------ J7

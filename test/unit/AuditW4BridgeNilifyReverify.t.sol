@@ -4,12 +4,13 @@ pragma solidity 0.8.38;
 import {LzPaths} from "../../script/LzPaths.sol";
 
 import {W4Bridge} from "../utils/W4Bridge.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Wave 4 MEDIUM (audit 34e546c2): nilify does not kill a forged payload on EndpointV2: a NIL nonce stays
 /// verifiable, the still-configured compromised DVNs verify it again, and it executes once the path is unpaused.
 /// PROPERTY (P2): a voided forged payload never executes; only a timelocked UNVOID brings one back.
 /// Since 2026-11-15 (no guardian, bridge-local holds) the instant void is the Safe's `voidPayload`, which leaves the endpoint
-/// untouched; the timelocked ENDPOINT_NILIFY still records the void too.
+/// untouched.
 contract AuditW4BridgeNilifyReverifyTest is W4Bridge {
     function setUp() public {
         _setUpW4();
@@ -34,24 +35,12 @@ contract AuditW4BridgeNilifyReverifyTest is W4Bridge {
         assertEq(rhTok.balanceOf(attacker), 0);
     }
 
-    /// The timelocked endpoint nilify voids too: re-verified by the same DVNs, it still never executes.
-    function test_endpointNilifyAlsoVoids() public {
-        uint256 f = _forge(5_000e18);
-        (uint64 n, bytes32 sender) = _origin(f);
-        vm.prank(safe);
-        rh.pause(HOME);
-        _govern(rh, abi.encode(uint8(9), HOME, sender, n, homeEp.payloadHashOf(f)));
-        assertTrue(homeEp.reverify(f));
-        _govern(rh, abi.encode(uint8(5), HOME));
-        assertFalse(homeEp.deliver(f), "nilified forged payload executed");
-    }
-
     /// UNPAUSE in the same BATCH as the config change would let a payload verified just before it run at once.
     function test_unpauseCannotShareABatchWithAConfigChange() public {
         _kelpStart();
         vm.prank(safe);
         vm.expectRevert();
-        rh.propose(_b(_recvCfg(rhRecvLib, HOME, 0x5000), abi.encode(uint8(5), HOME)));
+        Gov.tlOf(address(rh)).queue(address(rh), _b(_recvCfg(rhRecvLib, HOME, 0x5000), abi.encode(uint8(5), HOME)));
     }
 
     /// An honest payload voided by mistake: delayed, then brought back by the timelock (UNVOID), never lost, and with no

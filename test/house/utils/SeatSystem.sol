@@ -5,7 +5,7 @@ import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {System} from "./System.sol";
 import {ParametersBase} from "../../../src/house/ParametersBase.sol";
 import {Parameters} from "../../../src/house/Parameters.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {SeatFeed, SeatSpotLeg} from "../../../src/house/feeds/SeatFeed.sol";
 import {SeatJoin} from "../../../src/house/seats/SeatJoin.sol";
 import {IImdAgentAdapter} from "../../../src/house/seats/SeatAccount.sol";

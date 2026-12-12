@@ -6,6 +6,7 @@ import "forge-std/Test.sol";
 import {Parameters} from "src/Parameters.sol";
 import {ParametersBase} from "src/ParametersBase.sol";
 import {IFeed} from "src/interfaces/IFeed.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract GcStub {}
 
@@ -84,7 +85,7 @@ contract ProofBatchGasCapTest is Test {
         bytes memory batch = abi.encode(params.BATCH(), items);
         vm.prank(gov);
         uint256 g = gasleft();
-        params.propose(batch);
+        Gov.tlOf(address(params)).queue(address(params), batch);
         uint256 used = g - gasleft();
         emit log_named_uint("gas propose (7 ADD_ILK + 1 waiting item)", used);
         assertLe(used, EIP_7825_TX_GAS_CAP, "a legitimate full batch cannot be proposed in one transaction");

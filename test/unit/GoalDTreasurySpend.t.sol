@@ -4,10 +4,12 @@ pragma solidity 0.8.38;
 // spent the bad-debt cover), passes after: the payout reverts BadDebtOutstanding while bad debt is booked.
 // Verifier port of CBS-1 (the item ran on a pragma-0.8.30 copy): the REAL src/Treasury.sol at ff1c192, Ledger and notes mocked
 // exactly as the item's mocks (test/scratch/p/test/Mocks.sol).
+import {TreasuryCommon} from "src/common/TreasuryCommon.sol";
 import {Test} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Treasury, ICoverable} from "src/Treasury.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract TreasurySpendTest is Test {
     Tok usd;
@@ -22,7 +24,7 @@ contract TreasurySpendTest is Test {
         usd = new Tok("imdUSD");
         ledger = new LedgerT(usd);
         notes = new Notes();
-        t = new Treasury(gov, IERC20(address(usd)), address(this));
+        t = new Treasury(Gov.tl(gov), IERC20(address(usd)), address(this));
         t.wire(ICoverable(address(ledger)));
         t.wireNotes(address(notes));
     }
@@ -35,14 +37,13 @@ contract TreasurySpendTest is Test {
         usd.mint(address(t), bal);
         notes.set(bal); // all of it is notes' face
         vm.prank(gov);
-        t.propose(abi.encode(address(usd), gov, uint256(bal))); // Safe's routine payout, no bad debt at propose
+        Gov.tlOf(address(t)).queue(address(t), abi.encode(address(usd), gov, uint256(bal))); // Safe's routine payout, no bad debt at propose
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         ledger.book(bad); // a liquidation books bad debt (its own-tx cover found nothing or was starved)
         // property: Treasury imdUSD never leaves (other than to cover) while core bad debt is booked (goal-2 TGE-1: an imdUSD
         // payout is the governor's to apply, so the guard is checked as the Safe applies it)
-        vm.prank(gov);
-        vm.expectRevert(Treasury.BadDebtOutstanding.selector);
-        t.applyPending();
+        vm.expectRevert(TreasuryCommon.BadDebtOutstanding.selector);
+        Gov.exec(address(t));
     }
 
     /// CBS-1, the notes leg: with no bad debt the payout lands only while the notes' outstanding face stays (NotesShort past it),
@@ -54,14 +55,14 @@ contract TreasurySpendTest is Test {
         usd.mint(address(t), bal);
         notes.set(face);
         vm.prank(gov);
-        t.propose(abi.encode(address(usd), gov, uint256(amt)));
+        Gov.tlOf(address(t)).queue(address(t), abi.encode(address(usd), gov, uint256(amt)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         vm.prank(gov); // goal-2 TGE-1: governor-applied
         if (uint256(amt) + face > bal) {
-            vm.expectRevert(Treasury.NotesShort.selector);
-            t.applyPending();
+            vm.expectRevert(TreasuryCommon.NotesShort.selector);
+            Gov.exec(address(t));
         } else {
-            t.applyPending();
+            Gov.exec(address(t));
             assertGe(usd.balanceOf(address(t)), face, "the notes' face stays");
         }
     }
@@ -71,9 +72,9 @@ contract TreasurySpendTest is Test {
         other.mint(address(t), 10e18);
         ledger.book(1e18);
         vm.prank(gov);
-        t.propose(abi.encode(address(other), gov, uint256(10e18)));
+        Gov.tlOf(address(t)).queue(address(t), abi.encode(address(other), gov, uint256(10e18)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        t.applyPending();
+        Gov.exec(address(t));
         assertEq(other.balanceOf(gov), 10e18);
     }
 }

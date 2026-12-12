@@ -4,7 +4,7 @@ pragma solidity 0.8.38;
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {PoolId} from "v4-core/src/types/PoolId.sol";
 import {StateLibrary} from "v4-core/src/libraries/StateLibrary.sol";
-import {IFeed} from "../interfaces/IFeed.sol";
+import {IFeed} from "../../interfaces/IFeed.sol";
 import {RLPReader} from "../vendor/optimism/RLPReader.sol";
 import {SecureMerkleTrie} from "../vendor/optimism/SecureMerkleTrie.sol";
 

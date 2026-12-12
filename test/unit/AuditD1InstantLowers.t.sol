@@ -4,6 +4,7 @@ pragma solidity 0.8.38;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// Found by an internal review. Core Parameters.
 /// PROPERTY: an instant lower never reverts because the value already stands at or below it, whatever ran
@@ -43,10 +44,9 @@ contract AuditD1InstantLowersTest is System {
     function testFuzz_brakeAfterAStrangersTightening(uint64 planned, uint64 asked) public {
         planned = uint64(bound(planned, 0, 0.01e18));
         vm.prank(governor);
-        params.propose(abi.encode(uint8(19), planned));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(19), planned));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.prank(makeAddr("stranger"));
-        params.applyPending(19);
+        Gov.execNotBy(makeAddr("stranger"), address(params), 19);
         vm.prank(governor);
         params.lowerUnbackedBrake(asked);
         assertEq(params.unbackedBrake(), asked < planned ? asked : planned);

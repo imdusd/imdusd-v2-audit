@@ -13,6 +13,7 @@ import {DeployTypes, BaseConfig, BetaConfig, MainnetConfig} from "../../script/D
 import {Deploy} from "../../script/Deploy.s.sol";
 import {BaseFork} from "./Base.t.sol";
 import {ForkSetter, IEndpointFull, IReceiveUln302, Uln} from "./AuditW4BridgeEndpoint.t.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice One chain's ImdBridge on that chain's REAL EndpointV2 / ReceiveUln302 with a REAL ImdUSD, opened with the real launch
 /// payloads of LzPaths. The DVNs are LzChains' own (the packet is signed as them); the far bridges are addresses.
@@ -29,7 +30,7 @@ abstract contract RealPaths is Test {
         fs = new ForkSetter(safe, makeAddr("treasury"));
         usd = new ImdUSD(address(this), 0, local.endpoint);
         usd.wire(address(fs), address(fs), address(fs));
-        bridge = new ImdBridge(ILayerZeroEndpointV2(local.endpoint), IMintableBurnable(address(usd)), safe, makeAddr("treasury"));
+        bridge = new ImdBridge(ILayerZeroEndpointV2(local.endpoint), IMintableBurnable(address(usd)), Gov.tl(safe), makeAddr("treasury"));
         if (preSupply != 0) fs.mint(usd, makeAddr("holder"), preSupply);
         fs.setBridge(usd, address(bridge)); // ImdUSD.checkBridge against the real endpoint
     }
@@ -40,9 +41,9 @@ abstract contract RealPaths is Test {
 
     function _openPath(uint256 remote) internal {
         vm.prank(safe);
-        bridge.propose(LzPaths.launchBatch(local.chainId, remote, _peer(remote)));
+        Gov.tlOf(address(bridge)).queue(address(bridge), LzPaths.launchBatch(local.chainId, remote, _peer(remote)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        bridge.applyPending();
+        Gov.exec(address(bridge));
     }
 
     struct Pkt {
@@ -121,7 +122,7 @@ abstract contract RealPaths is Test {
         fs = new ForkSetter(safe, makeAddr("treasury"));
         usd = new ImdUSD(address(this), 0, local.endpoint);
         usd.wire(address(fs), address(fs), address(fs));
-        bridge = new ImdBridge(ILayerZeroEndpointV2(local.endpoint), IMintableBurnable(address(usd)), safe, makeAddr("treasury"));
+        bridge = new ImdBridge(ILayerZeroEndpointV2(local.endpoint), IMintableBurnable(address(usd)), Gov.tl(safe), makeAddr("treasury"));
         _openPath(remote);
         vm.warp(vm.getBlockTimestamp() + 1 days);
         fs.setBridge(usd, address(bridge));
@@ -285,29 +286,30 @@ contract BaseMainnetRoundTripTest is BaseFork {
         vm.pauseGasMetering();
         DeployTypes.Config memory c = BetaConfig.get();
         m = new Deploy().deployAs(c, deployer);
-        m.bridge = new ImdBridge(ILayerZeroEndpointV2(EP), IMintableBurnable(address(m.usd)), MainnetConfig.GOVERNANCE_SAFE, address(m.treasury));
+        Gov.register(address(m.timelock));
+        m.bridge = new ImdBridge(ILayerZeroEndpointV2(EP), IMintableBurnable(address(m.usd)), Gov.tl(MainnetConfig.GOVERNANCE_SAFE), address(m.treasury));
         vm.resumeGasMetering();
         address mSafe = MainnetConfig.GOVERNANCE_SAFE;
         vm.prank(mSafe);
-        m.params.propose(abi.encode(uint8(4), address(m.bridge)));
+        Gov.tlOf(address(m.params)).queue(address(m.params), abi.encode(uint8(4), address(m.bridge)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        m.params.applyPending();
+        Gov.exec(address(m.params));
         bytes memory batch = LzPaths.launchBatch(LzChains.ETHEREUM, LzChains.BASE, _b32(address(d.bridge)));
         vm.prank(mSafe);
-        m.bridge.propose(batch);
+        Gov.tlOf(address(m.bridge)).queue(address(m.bridge), batch);
         vm.warp(vm.getBlockTimestamp() + 3 days);
-        m.bridge.applyPending();
+        Gov.exec(address(m.bridge));
         vm.warp(vm.getBlockTimestamp() + 1 days);
         vm.selectFork(baseFork);
         vm.prank(safe);
-        d.params.propose(abi.encode(uint8(4), address(d.bridge)));
+        Gov.tlOf(address(d.params)).queue(address(d.params), abi.encode(uint8(4), address(d.bridge)));
         _keepAlive(48 hours);
-        d.params.applyPending();
+        Gov.exec(address(d.params));
         batch = LzPaths.launchBatch(LzChains.BASE, LzChains.ETHEREUM, _b32(address(m.bridge)));
         vm.prank(safe);
-        d.bridge.propose(batch);
+        Gov.tlOf(address(d.bridge)).queue(address(d.bridge), batch);
         _keepAlive(48 hours);
-        d.bridge.applyPending();
+        Gov.exec(address(d.bridge));
         _keepAlive(1 days + 1 minutes);
         deal(BaseConfig.WETH, alice, 100e18);
         vm.deal(alice, 1 ether);

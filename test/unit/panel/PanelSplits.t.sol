@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {SettlementCommon} from "../../../src/common/SettlementCommon.sol";
+import {LedgerCommon} from "../../../src/common/LedgerCommon.sol";
+import {ParametersRulesCommon} from "../../../src/common/ParametersRulesCommon.sol";
+import {ParametersCommon} from "../../../src/common/ParametersCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {System} from "../../utils/System.sol";
 import {MockERC20, MockFeed} from "../../utils/Mocks.sol";
 import {ParametersBase} from "../../../src/ParametersBase.sol";
 import {ParametersRules} from "../../../src/ParametersRules.sol";
-import {GovernedByKind} from "../../../src/GovernedByKind.sol";
+import {Governed} from "../../../src/Governed.sol";
 import {LedgerBase} from "../../../src/LedgerBase.sol";
 import {LedgerSettlement} from "../../../src/LedgerSettlement.sol";
 import {Redeemer} from "../../../src/Redeemer.sol";
 import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../../src/interfaces/IPositions.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 /// @notice A collateral token with a sender hook (ERC777 tokensToSend-style): calls the sender before moving funds.
 contract HookToken is ERC20 {
@@ -147,14 +152,14 @@ contract PanelSplitsRegressionTest is System {
 
     function test_directCallsRevert() public {
         LedgerSettlement s = LedgerSettlement(ledger.settlement());
-        vm.expectRevert(LedgerSettlement.DirectCall.selector);
+        vm.expectRevert(SettlementCommon.DirectCall.selector);
         s.redeemPosition(1, 1, 1, 0, address(this));
-        vm.expectRevert(LedgerSettlement.DirectCall.selector);
+        vm.expectRevert(SettlementCommon.DirectCall.selector);
         s.liquidatePosition(1, 1, address(this), address(this));
         ParametersRules r = params.rules();
-        vm.expectRevert(ParametersRules.NotDelegated.selector);
+        vm.expectRevert(ParametersRulesCommon.NotDelegated.selector);
         r.validateKind(abi.encode(uint8(19), uint64(1)));
-        vm.expectRevert(ParametersRules.NotDelegated.selector);
+        vm.expectRevert(ParametersRulesCommon.NotDelegated.selector);
         r.applyKind(abi.encode(uint8(19), uint64(1)));
     }
 
@@ -163,18 +168,18 @@ contract PanelSplitsRegressionTest is System {
         ParametersRules r = params.rules();
         uint64 before = params.unbackedBrake();
         vm.prank(governor);
-        r.propose(abi.encode(uint8(19), uint64(777))); // SET_UNBACKED_BRAKE (day 1: kinds 3 and 14 are retired)
+        Gov.tlOf(address(r)).queue(address(r), abi.encode(uint8(19), uint64(777))); // SET_UNBACKED_BRAKE (day 1: kinds 3 and 14 are retired)
         vm.warp(block.timestamp + 48 hours);
-        r.applyPending(19);
+        Gov.exec(address(r), 19);
         assertEq(r.unbackedBrake(), 777);
         assertEq(params.unbackedBrake(), before);
-        assertEq(params.pendingKinds(), 0);
+        assertEq(Gov.kinds(address(params)), 0);
     }
 
     function test_revertBubblesAndReturnData() public {
-        vm.expectRevert(LedgerBase.Unauthorized.selector);
+        vm.expectRevert(LedgerCommon.Unauthorized.selector);
         ledger.redeemPosition(1, 1, 1, 0, address(this));
-        vm.expectRevert(LedgerBase.Unauthorized.selector);
+        vm.expectRevert(LedgerCommon.Unauthorized.selector);
         ledger.liquidatePosition(1, 1, address(this), address(this));
         // value is refused by the Ledger's non-payable dispatcher
         vm.deal(address(this), 1 ether);
@@ -182,11 +187,11 @@ contract PanelSplitsRegressionTest is System {
         assertFalse(ok);
         // Parameters: a validate failure bubbles the module's error unchanged
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(uint8(19), uint64(1e18))); // SET_UNBACKED_BRAKE above MAX
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(19), uint64(1e18))); // SET_UNBACKED_BRAKE above MAX
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.UnknownKind.selector);
-        params.propose(abi.encode(uint8(99)));
+        vm.expectRevert(ParametersCommon.UnknownKind.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(99)));
     }
 
     /// Return data of the redeem path reaches the Redeemer intact (redeemed == debt change).
@@ -308,7 +313,7 @@ contract PanelSplitsRegressionTest is System {
         // the brake now refuses any new debt, on any type
         uint256 wid = _id(ETH, whale);
         vm.prank(whale);
-        vm.expectPartialRevert(LedgerBase.Braked.selector);
+        vm.expectPartialRevert(LedgerCommon.Braked.selector);
         ledger.adjust(wid, Adjust(0, 1_000e18, 0, 0, 0, false, type(uint256).max, address(0)));
     }
 

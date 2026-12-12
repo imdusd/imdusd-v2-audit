@@ -7,6 +7,7 @@ import {W4Bridge} from "../utils/W4Bridge.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
 import {Governed} from "../../src/Governed.sol";
 import {Origin} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice The inbound delay: claims, cancels, pause and UNCANCEL.
 ///  D2 Nothing queued mints before receipt + DELAY; after it ANYONE mints it to the recipient, forever (no expiry).
@@ -56,7 +57,7 @@ contract BridgeInboundDelayTest is W4Bridge {
     function test_constants() public view {
         assertEq(LzPaths.INSTANT_CAP, 10_000e18, "5,000 from 2026-11-17; halved per path 2026-11-25; 10,000 2026-11-30");
         assertEq(LzPaths.CLAIM_DELAY, 12 hours, "12 h");
-        assertLt(LzPaths.CLAIM_DELAY, rh.TIMELOCK(), "an early release would never beat waiting");
+        assertLt(LzPaths.CLAIM_DELAY, (48 hours), "an early release would never beat waiting");
     }
 
     /// D2 + events: Queued at receipt (before anything is spendable), Claimed by a stranger after DELAY.
@@ -166,7 +167,7 @@ contract BridgeInboundDelayTest is W4Bridge {
         assertTrue(homeEp.deliver(f));
         assertTrue(homeEp.deliver(h));
         assertLe(rh.queued(), LzPaths.QUEUE_BREAKER);
-        (,, bool tripped,,,,) = rh.breakers(HOME);
+        (, bool tripped,,,) = rh.breakers(HOME);
         assertFalse(tripped);
         vm.prank(safe);
         rh.pause(HOME);
@@ -201,27 +202,27 @@ contract BridgeInboundDelayTest is W4Bridge {
         bytes memory p = abi.encode(uint8(13), HOME, k);
         vm.prank(safe);
         vm.expectRevert(ImdBridge.BadPayload.selector); // no such claim
-        rh.propose(abi.encode(uint8(13), HOME, keccak256("no claim")));
+        Gov.tlOf(address(rh)).queue(address(rh), abi.encode(uint8(13), HOME, keccak256("no claim")));
         vm.prank(safe);
         rh.cancelClaim(HOME, k); // a mistake
         vm.prank(safe);
-        rh.propose(p);
+        Gov.tlOf(address(rh)).queue(address(rh), p);
         vm.warp(vm.getBlockTimestamp() + 48 hours - 1);
         vm.expectRevert();
-        rh.applyPending();
+        Gov.exec(address(rh));
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.expectEmit(address(rh));
         emit ClaimRestored(k, HOME);
-        rh.applyPending();
+        Gov.exec(address(rh));
         assertEq(rh.queued(), big);
         _claimAs(makeAddr("anyone"), i);
         assertEq(rhTok.balanceOf(alice), big);
         // wave-7 judge L3: an UNCANCEL of an existing claim that is not cancelled is accepted and applies as a no-op (so a
         // stranger's apply in front cannot revert the Safe's incident batch): it restores nothing
         vm.prank(safe);
-        rh.propose(p);
+        Gov.tlOf(address(rh)).queue(address(rh), p);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        rh.applyPending();
+        Gov.exec(address(rh));
         assertEq(rh.queued(), 0, "nothing restored");
         assertEq(rhTok.balanceOf(alice), big, "nothing minted twice");
     }
@@ -281,21 +282,6 @@ contract BridgeInboundDelayTest is W4Bridge {
         assertEq(to, alice, "the honest claim sits at its own key");
     }
 
-    /// Hold + delay: a held large message waits HOLD_TIME, then executes for anyone and queues like any other.
-    function test_heldThenQueued() public {
-        uint256 i = _send(alice, big);
-        (uint64 n,) = _origin(i);
-        vm.prank(safe);
-        rh.hold(HOME, n);
-        assertFalse(homeEp.deliver(i));
-        vm.warp(vm.getBlockTimestamp() + 72 hours);
-        assertTrue(homeEp.deliver(i));
-        assertEq(rh.queued(), big);
-        vm.warp(vm.getBlockTimestamp() + D);
-        _claimAs(makeAddr("anyone"), i);
-        assertEq(rhTok.balanceOf(alice), big);
-    }
-
     /// A voided payload never reaches the queue (P2 unchanged).
     function test_voidedNeverQueues() public {
         uint256 f = _forge(big);
@@ -333,13 +319,13 @@ contract BridgeInboundDelayTest is W4Bridge {
         }
         vm.warp(vm.getBlockTimestamp() + D);
         // B2: past QUEUE_BREAKER the path tripped; the timelocked reset of that trip resumes every claim
-        (, uint32 trips, bool tripped,,,,) = rh.breakers(HOME);
+        (, bool tripped,,,) = rh.breakers(HOME);
         if (tripped) {
             // audit wave 5: the reset is accepted on a paused path; UNPAUSE in the same BATCH
             vm.prank(safe);
             rh.pause(HOME);
             bytes[] memory items = new bytes[](2);
-            (items[0], items[1]) = (abi.encode(uint8(14), HOME, uint256(trips)), abi.encode(uint8(5), HOME));
+            (items[0], items[1]) = (abi.encode(uint8(14), HOME), abi.encode(uint8(5), HOME));
             _govern(rh, abi.encode(uint8(6), items));
         }
         for (uint256 k; k < 8; ++k) {

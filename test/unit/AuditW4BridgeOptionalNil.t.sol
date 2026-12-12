@@ -3,6 +3,7 @@ pragma solidity 0.8.38;
 
 import {W4Bridge} from "../utils/W4Bridge.sol";
 import {SetConfigParam} from "layerzero-v2/protocol/interfaces/IMessageLibManager.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Wave 4 LOW (audit 34e546c2): _checkUln refuses optionalDVNCount = NIL (255), so every config this bridge can set
 /// (optional count 0) inherits LayerZero's default optional DVNs (ULN302 merges them on 0; fork proof).
@@ -26,6 +27,6 @@ contract AuditW4BridgeOptionalNilTest is W4Bridge {
     function test_optionalZeroMeaningDefaultRefused() public {
         vm.prank(safe);
         vm.expectRevert();
-        rh.propose(_cfg(0));
+        Gov.tlOf(address(rh)).queue(address(rh), _cfg(0));
     }
 }

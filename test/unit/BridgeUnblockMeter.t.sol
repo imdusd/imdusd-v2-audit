@@ -7,11 +7,11 @@ import {W4Bridge} from "../utils/W4Bridge.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
 
 /// @notice The sequence the BridgeAttackInvariants counterexample replayed (invariant_unblockedPacketWithinTheRate), against
-/// ImdBridge alone (no handler): honest send, hold it, forge a packet that fits the instant cap, pause + SET_PATH closing the
-/// inbound limit, UNPAUSE, SET_PATH reopening the inbound limit on a 1 h window, RELEASE the hold, execute the forgery.
+/// ImdBridge alone (no handler): honest send, refuse it (by mistake), forge a packet that fits the instant cap, pause + SET_PATH closing the
+/// inbound limit, UNPAUSE, SET_PATH reopening the inbound limit on a 1 h window, UNREFUSE the honest one, execute the forgery.
 /// The forgery was blocked (PathPaused, then RateLimited at a CLOSED limit) until the reopening SET_PATH applied; that act
 /// restarts the instant allowance EMPTY, so at that moment nothing mints at once (and the limiter, restarted full, refuses
-/// it too); 48 h later (the RELEASE's timelock) it mints at once at most C x 48 h / 1 day: the documented rate, counted
+/// it too); 48 h later (the UNREFUSE's timelock) it mints at once at most C x 48 h / 1 day: the documented rate, counted
 /// from the act that unblocked it. The invariant's failure was its ghost dating the unblock to the limiter's refill.
 contract BridgeUnblockMeterTest is W4Bridge {
     uint256 constant LIM = 50_000e18;
@@ -28,8 +28,9 @@ contract BridgeUnblockMeterTest is W4Bridge {
     function _run(uint256 forged) internal returns (uint256 tUnblock, uint256 mintedAtOnce) {
         uint256 honest = _send(alice, 100e18);
         (uint64 n,) = _origin(honest);
+        bytes32 hh = homeEp.payloadHashOf(honest);
         vm.prank(safe);
-        rh.hold(HOME, n);
+        rh.refuse(HOME, _b32(address(home)), n, hh);
         uint256 f = _forge(forged);
 
         // pause, then SET_PATH closing the inbound side (limit 0, on the paused path)
@@ -55,8 +56,8 @@ contract BridgeUnblockMeterTest is W4Bridge {
         }
         vm.revertToState(s);
 
-        // RELEASE the honest hold (48 h later), then execute the forgery
-        _govern(rh, abi.encode(uint8(12), HOME, _b32(address(home)), n, rhEp.inboundPayloadHash(address(rh), HOME, _b32(address(home)), n)));
+        // UNREFUSE the honest packet (48 h later), then execute the forgery
+        _govern(rh, abi.encode(uint8(12), HOME, _b32(address(home)), n, hh));
         b0 = rhTok.balanceOf(attacker);
         assertTrue(homeEp.deliver(f), "forgery not executable");
         mintedAtOnce = rhTok.balanceOf(attacker) - b0;

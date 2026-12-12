@@ -3,6 +3,7 @@ pragma solidity 0.8.38;
 
 import {W5Bridge} from "../utils/W5Bridge.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Wave-5 audit 74838ad4, LOW 3 (judge, new): RESET_BREAKER zeroed the window while what queued during the trip stayed
 /// pending; a forger who queued in the block the (permissionless) reset applied, after the Safe's last cancelClaim, had it
@@ -32,7 +33,7 @@ contract AuditW5BridgeResetBreakerTest is W5Bridge {
         rh.cancelClaim(HOME, _claimKey(homeEp, n1));
         rh.cancelClaim(HOME, _claimKey(homeEp, n2));
         vm.expectRevert(abi.encodeWithSelector(ImdBridge.PathOpen.selector, HOME));
-        rh.propose(abi.encode(uint8(14), HOME, uint256(1)));
+        Gov.tlOf(address(rh)).queue(address(rh), abi.encode(uint8(14), HOME));
         vm.stopPrank();
     }
 
@@ -48,11 +49,11 @@ contract AuditW5BridgeResetBreakerTest is W5Bridge {
         vm.stopPrank();
         uint256 stock = _forge(B); // verified, waiting for the reopening
         bytes[] memory items = new bytes[](2);
-        (items[0], items[1]) = (abi.encode(uint8(14), HOME, uint256(1)), abi.encode(uint8(5), HOME));
+        (items[0], items[1]) = (abi.encode(uint8(14), HOME), abi.encode(uint8(5), HOME));
         _proposeRh(_batch(items));
         _warp(48 hours);
         assertFalse(homeEp.deliver(stock), "nothing queues while paused");
-        rh.applyPending();
+        Gov.exec(address(rh));
         uint256 resetAt = vm.getBlockTimestamp();
         assertFalse(_tripped());
         assertTrue(homeEp.deliver(stock)); // queues into the fresh window: B, no trip
@@ -73,7 +74,7 @@ contract AuditW5BridgeResetBreakerTest is W5Bridge {
         _tripWith(B, 40_000e18);
         vm.prank(safe);
         rh.pause(HOME);
-        _governRh(abi.encode(uint8(14), HOME, uint256(1)));
+        _governRh(abi.encode(uint8(14), HOME));
         assertFalse(_tripped());
         assertTrue(rh.paused(HOME), "the reset alone does not reopen");
     }

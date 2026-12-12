@@ -7,6 +7,7 @@ import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
 import {IMinterHub} from "../../src/hub/IMinterHub.sol";
 import {TransientReentrancyGuard} from "../../src/TransientReentrancyGuard.sol";
 import {CoarseShare, HookedToken, StubHub} from "../utils/FixedMocks.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Reentrancy from a hostile token on every external call, and exits against a hub that refuses
 /// everything but `burn` and `reportLoss`.
@@ -25,7 +26,7 @@ contract FixedLoansHostileTest is Test {
         coll = new HookedToken("COLL");
         hub = new StubHub(usd);
         fl = new FixedLoans(
-            IMinterHub(address(hub)), IERC20(address(coll)), treasury, governor, 0.7e18,
+            IMinterHub(address(hub)), IERC20(address(coll)), treasury, Gov.tl(governor), 0.7e18,
             FixedLoans.Terms(14 days, 24 hours, 100, 3, 80_000, 6 hours, 72 hours, 5_000),
             FixedLoans.Limits(1_000_000e18, 1_000_000e18, 50e18, 7 days)
         );
@@ -197,7 +198,7 @@ contract FixedLoansHostileTest is Test {
     function test_P8_dustDebtBelowOneSharesPriceGetsOneShare() public {
         CoarseShare c = new CoarseShare();
         FixedLoans g = new FixedLoans(
-            IMinterHub(address(hub)), IERC20(address(c)), treasury, governor, 0.7e18,
+            IMinterHub(address(hub)), IERC20(address(c)), treasury, Gov.tl(governor), 0.7e18,
             FixedLoans.Terms(14 days, 24 hours, 100, 3, 80_000, 6 hours, 72 hours, 5_000),
             FixedLoans.Limits(1_000_000e18, 1_000_000e18, 50e18, 7 days)
         );

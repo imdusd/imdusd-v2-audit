@@ -4,7 +4,7 @@ pragma solidity 0.8.38;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
-import {GovernedByKind} from "../GovernedByKind.sol";
+import {Governed} from "../Governed.sol";
 import {TransientReentrancyGuard} from "../TransientReentrancyGuard.sol";
 import {IMinterHub} from "../hub/IMinterHub.sol";
 
@@ -63,14 +63,14 @@ interface IShareRate {
 ///    SET_LEND_PRICE, SET_TERMS here; SET_CAP, SET_TOTAL_CAP, SET_EXOTIC_CAP, UNFREEZE, a burn or `cover` at the hub. None of
 ///    them adds to the bucket (time alone does, up to dailyLimit) and only `affirm` resets the surge count.
 ///
-/// Governance (`governor` = the Safe; GovernedByKind, 48 h, anyone applies): SET_LEND_PRICE (a raise, at most +25% of the
-/// price in force at apply), SET_TERMS, SET_LIMITS (raises), UNPAUSE. Instant, tightening, never reverting: `lowerLendPrice`,
-/// `lowerDailyLimit`, `lowerSurgeLimit`, `pause`; each first drops the pending proposal that would loosen the same number
-/// (`pause` drops all four), so no stranger's `applyPending` undoes it. `affirm` is the one instant act that keeps risk open.
+/// Governance (`governor` = the Safe; src/Governed.sol: queued in the chain's Timelock, 48 h, executed by the Safe only):
+/// SET_LEND_PRICE (a raise, at most +25% of the price in force at execute), SET_TERMS, SET_LIMITS (raises), UNPAUSE. Instant,
+/// tightening, never reverting: `lowerLendPrice`, `lowerDailyLimit`, `lowerSurgeLimit`, `pause`; they read nothing queued
+/// (the Safe's batch is [timelock.cancelAll(fixedLoans), the act]). `affirm` is the one instant act that keeps risk open.
 /// A lend price lowered to 0 is final (a +25% step cannot leave 0): use `pause` to stop for a while.
 ///
 /// It deploys unable to lend: `affirmedAt` = 0 is stale, the bucket is empty, and the hub has no row for it.
-contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
+contract FixedLoans is Governed, TransientReentrancyGuard {
     using SafeERC20 for IERC20;
 
     uint8 public constant SET_LEND_PRICE = 0x01; // (uint8, uint128 price), a raise of at most +25%
@@ -196,18 +196,17 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
     event TermsSet(Terms terms);
     event LimitsSet(Limits limits);
     event Affirmed();
-    event AffirmSkipped(bytes32 signed, bytes32 inForce);
     event PausedSet(bool paused);
 
     constructor(
         IMinterHub hub_,
         IERC20 collateral_,
         address treasury_,
-        address governor_,
+        address timelock_,
         uint128 lendPrice_,
         Terms memory terms_,
         Limits memory limits_
-    ) GovernedByKind(governor_) {
+    ) Governed(timelock_) {
         if (address(hub_) == address(0) || treasury_ == address(0)) revert ZeroAddress();
         if (address(collateral_).code.length == 0 || lendPrice_ == 0) revert BadConfig();
         _checkTerms(terms_);
@@ -514,43 +513,35 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
 
     // ---------------------------------------------------------------- the Safe: instant
 
-    /// @notice Lower the lend price at once to min(current, `p`), dropping a pending raise. 0 is final.
+    /// @notice Lower the lend price at once to min(current, `p`). 0 is final. A raise still queued is withdrawn by the Safe's
+    /// `timelock.cancelAll(this)` in the same batch. The FL Safe file is [lowerLendPrice(p), affirm(h)] (the structure pass: no
+    /// stranger can land a queued change between the two, so the one-call form `lowerAndAffirm` is gone).
     function lowerLendPrice(uint128 p) external onlyGovernor {
-        _lower(p);
-    }
-
-    function _lower(uint128 p) internal {
-        _clear(SET_LEND_PRICE);
         if (p < lendPrice) {
             lendPrice = p;
             emit LendPriceSet(p);
         }
     }
 
-    /// @notice Lower the daily limit at once (the bucket never holds more than it), dropping a pending SET_LIMITS.
+    /// @notice Lower the daily limit at once (the bucket never holds more than it). Drops nothing queued.
     function lowerDailyLimit(uint128 x) external onlyGovernor {
-        _clear(SET_LIMITS);
         if (x < _limits.dailyLimit) {
             _limits.dailyLimit = x;
             emit LimitsSet(_limits);
         }
     }
 
-    /// @notice Lower the surge limit at once, dropping a pending SET_LIMITS.
+    /// @notice Lower the surge limit at once. Drops nothing queued.
     function lowerSurgeLimit(uint128 x) external onlyGovernor {
-        _clear(SET_LIMITS);
         if (x < _limits.surgeLimit) {
             _limits.surgeLimit = x;
             emit LimitsSet(_limits);
         }
     }
 
-    /// @notice Stop new loans and extensions at once, dropping every pending proposal. Exits are untouched. UNPAUSE is 48 h.
+    /// @notice Stop new loans and extensions at once. Exits are untouched. UNPAUSE is 48 h. Drops nothing queued: the incident
+    /// batch is [timelock.cancelAll(this), pause].
     function pause() external onlyGovernor {
-        _clear(UNPAUSE);
-        _clear(SET_LEND_PRICE);
-        _clear(SET_LIMITS);
-        _clear(SET_TERMS);
         if (!paused) {
             paused = true;
             emit PausedSet(true);
@@ -560,36 +551,17 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
     /// @notice The Safe looked at the lending numbers: new loans stay open for another `affirmEvery`, with a new surge period.
     /// Changes no price, no limit and nothing in the bucket.
     /// A review before wave 7: `h` must be `configHash()` as the Safe read it (the lend price, terms and limits in force): an affirm
-    /// signed for other numbers reverts ConfigChanged, so a matured change a stranger applies in front of it is never
-    /// affirmed unread. The Safe never batches `applyPending` with it: apply is anyone's (a signer's EOA, the keeper), and
-    /// an affirm built for the numbers AFTER the apply passes whoever applied first, so no stranger's apply can revert it.
+    /// signed for other numbers reverts ConfigChanged, so numbers the signers did not read are never affirmed.
+    /// The structure pass: only the Safe executes a queued change, so the Safe may batch
+    /// [timelock.execute(id), affirm(hash of the numbers after it)]; the hash still binds what the signers read.
     function affirm(bytes32 h) external onlyGovernor {
         if (h != configHash()) revert ConfigChanged();
-        _affirm();
-    }
-
-    function _affirm() internal {
         (affirmedAt, issuedSinceAffirm) = (uint40(block.timestamp), 0);
         // the extension rule: what extensions keep using through applies until the next affirm
         (_affirmedPrice, _affirmedMinDebt, _affirmedEvery) = (lendPrice, _limits.minDebt, _limits.affirmEvery);
         _affirmedLast = uint40(block.timestamp);
         _affirmedTerms = _terms;
         emit Affirmed();
-    }
-
-    /// @notice The FL Safe file in one call (wave-7 panel 3 judge L2, P6): lower the lend price as `lowerLendPrice(p)` does
-    /// (always), then affirm only if `h == configHash()` after the lower. A SET_TERMS / SET_LIMITS that matured while the file
-    /// was being signed and that a stranger applies in front no longer reverts the lower with the affirm: the lower lands, the
-    /// affirm is skipped (`AffirmSkipped`; new loans stay closed until the Safe affirms what is in force).
-    function lowerAndAffirm(uint128 p, bytes32 h) external onlyGovernor returns (bool affirmed) {
-        _lower(p);
-        bytes32 now_ = configHash();
-        if (h != now_) {
-            emit AffirmSkipped(h, now_);
-            return false;
-        }
-        _affirm();
-        return true;
     }
 
     /// @notice What `affirm` binds: keccak256(abi.encode(lendPrice, terms, limits)) in force now.
@@ -619,10 +591,11 @@ contract FixedLoans is GovernedByKind, TransientReentrancyGuard {
         }
     }
 
-    /// Wave-6 fixed J2/J3/J4: every applied change (anyone may apply it once matured) closes NEW lending until the Safe affirms
+    /// Wave-6 fixed J2/J3/J4 (written when anyone could apply a matured change; since the structure pass only the Safe executes,
+    /// and the affirm rule stays as the Safe's own second look): every applied change closes NEW lending until the Safe affirms
     /// again (a review before wave 7: `affirm(configHash())`, which binds the numbers in force, so the affirm is of the numbers the
-    /// Safe read): a raised price, new terms or new limits lend only once the Safe has looked at them, and a stranger's apply in
-    /// front of an `open` makes it revert PriceStale instead of binding the caller to terms she was not quoted. The extension rule:
+    /// Safe read): a raised price, new terms or new limits lend only once the Safe has looked at them, and an apply in front of
+    /// an `open` makes it revert PriceStale instead of binding the caller to terms they were not quoted. The extension rule:
     /// `extend` does not read `affirmedAt`; it keeps the last affirmed numbers where they are more conservative and their term
     /// (P13, P14), so an apply never closes it and an apply alone never lets two extensions be bought in one transaction.
     /// KNOWN (wave-7 panel 3 judge info, C5): the Safe's signed AFFIRM of a widened term, executed by the borrower between two

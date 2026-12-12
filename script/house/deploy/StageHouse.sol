@@ -7,20 +7,21 @@ import {MinterHub} from "../../../src/hub/MinterHub.sol";
 import {Parameters} from "../../../src/house/Parameters.sol";
 import {ParametersRules} from "../../../src/house/ParametersRules.sol";
 import {LedgerSettlement} from "../../../src/house/LedgerSettlement.sol";
-import {SortedPositions} from "../../../src/house/SortedPositions.sol";
+import {SortedPositions} from "../../../src/SortedPositions.sol";
 import {Pricer} from "../../../src/house/Pricer.sol";
 import {Treasury, ICoverable} from "../../../src/house/Treasury.sol";
 import {Ledger, IPulse} from "../../../src/house/Ledger.sol";
-import {PositionNFT} from "../../../src/house/PositionNFT.sol";
+import {PositionNFT} from "../../../src/PositionNFT.sol";
 import {Liquidator} from "../../../src/house/Liquidator.sol";
 import {Backstop} from "../../../src/house/backstop/Backstop.sol";
 import {IBackstopOracle, ILedgerCover} from "../../../src/house/backstop/IBackstop.sol";
 import {PricerOracle} from "../../../src/house/backstop/PricerOracle.sol";
 import {DeployTypes, HouseConfig} from "../DeployConfig.sol";
+import {Timelock} from "../../../src/gov/Timelock.sol";
 import {DeployBase} from "./DeployBase.sol";
 import {StageFeeds} from "./StageFeeds.sol";
 import {StageTypes} from "./StageTypes.sol";
-import {StageGenesis} from "./StageGenesis.sol";
+import {StageDepth} from "./StageDepth.sol";
 
 /// @notice Stage 5 on Ethereum: the IMD house, against the CORE token and hub. A PURE PLAN:
 /// it starts from an empty `Deployed`, so the house stage helpers it reuses (`_stageFeeds`, `_stageTypes`, `_deploySeats`,
@@ -33,7 +34,7 @@ import {StageGenesis} from "./StageGenesis.sol";
 ///   genesis: ImdDepth + samplers, the depth rule, the edge sleeve (PricerOracle mapped + sealed, Backstop edge wired with no
 ///         seller, SIMD listed, sealed), setGenesisBackstops(0, edge, premium), the edge type, then the seal.
 /// Called by the Ethereum plan (script/launch/Plan.s.sol) with the core's addresses; it broadcasts as `me` itself.
-contract StageHouse is DeployBase, StageFeeds, StageTypes, StageGenesis {
+contract StageHouse is DeployBase, StageFeeds, StageTypes, StageDepth {
     function config() public pure returns (DeployTypes.Config memory) {
         return HouseConfig.get();
     }
@@ -57,17 +58,20 @@ contract StageHouse is DeployBase, StageFeeds, StageTypes, StageGenesis {
     }
 
     function _houseCore(DeployTypes.Config memory cfg, Deployed memory d, address me) internal {
+        // The house is governed through the CHAIN's Timelock: the one the core hub was built with (no transaction).
+        d.timelock = Timelock(d.hub.timelock());
+        require(d.timelock.governor() == cfg.governor, "house: the hub's Timelock serves another governor");
         uint256 g = gasleft();
-        ParametersRules rules_ = new ParametersRules(cfg.governor);
+        ParametersRules rules_ = new ParametersRules(address(d.timelock));
         _rec("house ParametersRules", g, type(ParametersRules).creationCode.length + 32);
         g = gasleft();
-        d.params = new Parameters(cfg.governor, me, rules_);
+        d.params = new Parameters(address(d.timelock), me, rules_);
         _rec("house Parameters", g, type(Parameters).creationCode.length + 96);
         g = gasleft();
         d.pricer = new Pricer(d.params);
         _rec("house Pricer", g, type(Pricer).creationCode.length + 32);
         g = gasleft();
-        d.treasury = new Treasury(cfg.governor, IERC20(address(d.usd)), me);
+        d.treasury = new Treasury(address(d.timelock), IERC20(address(d.usd)), me);
         _rec("house Treasury", g, type(Treasury).creationCode.length + 96);
         g = gasleft();
         PositionNFT nft_ = new PositionNFT(me);

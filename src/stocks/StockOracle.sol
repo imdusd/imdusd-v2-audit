@@ -40,11 +40,11 @@ interface IPulseGrace {
 /// "A round" is one the feed prints: on a 0.5% deviation or the 24 h heartbeat,
 /// both in open-market time.
 ///  - F1 one wrong LOW round within JUMP of the round before it prices until the SECOND round after it (min keeps it through
-///    the corrective round): the round after the corrective one needs another 0.5% move or the heartbeat, so on the feeds that
-///    print about daily (SPY, AAPL, SGOV) a single wrong low can price for up to about a trading day. One further than JUMP
-///    from the round before is refused itself but can still price as the PREVIOUS round once the next round lands within JUMP
-///    of it (100, 94 wrong, 98 -> 94). Either way the price is never below the adjacent honest round x (1 - JUMP): a borrower
-///    within JUMP of the line can be liquidated wrongly; the lender loses nothing (LIQUIDATION AT THE ORACLE PRICE below).
+///    the corrective round; the next needs another 0.5% move or the heartbeat: on SPY, AAPL, SGOV up to about a trading day).
+///    One further than JUMP is refused but can price as the PREVIOUS round once the next lands within JUMP (100, 94, 98 -> 94).
+///    The price is never below the adjacent honest round x (1 - JUMP): a borrower within JUMP of the line can be liquidated
+///    wrongly. The lender loses nothing on one HEALTHY at the honest round; one past LLTV yet solvent there (after a gap, a
+///    Jump wait, a Pulse grace) leaves Morpho bad debt (LLTV 62.5%: 122 on 7,267 of collateral; LIQUIDATION AT ... below).
 ///  - F2 never above the latest answer, and never above the round before it: a single wrong HIGH round never prices; raising
 ///    the price needs two consecutive wrong rounds within JUMP of each other.
 ///  - F3 on a market with SESSION_ROUNDS off, a LOWER pre-market print within JUMP of the round before it can set the opening
@@ -71,7 +71,7 @@ interface IPulseGrace {
 /// more than the collateral is worth at that answer. A borrower at the LLTV under ONE wrong-low round (F1) is liquidated
 /// against collateral worth at most 1 / (1 - JUMP) x the price; the config rule (StocksConfigRules R1b, and MorphoLender's
 /// APPROVE) requires LLTV x LIF / (1 - JUMP) < 1 per market, so even then Morpho's incentive is paid from collateral and no
-/// bad debt follows. Two wrong rounds (F7) are not bounded by it.
+/// bad debt follows (not for one already past LLTV at the honest round: F1). Two wrong rounds (F7) are not bounded by it.
 /// It NEVER returns 0 (in Morpho a zero price lets anyone seize collateral for nothing): every failure reverts, and a
 /// revert makes Morpho refuse `borrow`, `liquidate` and `withdrawCollateral` with debt, while `repay`, `supply`,
 /// `withdraw`, `supplyCollateral` and a debt-free `withdrawCollateral` never read the oracle.

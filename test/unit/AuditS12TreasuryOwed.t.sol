@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
@@ -11,6 +12,7 @@ import {PricerOracle} from "../../src/backstop/PricerOracle.sol";
 import {LedgerBase} from "../../src/LedgerBase.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// An internal review (the owed rule), the regression of the review's proof inverted.
 /// PROPERTY: no liquidation or redemption of a type waits on the Treasury's standing with the collateral's issuer. A Treasury
@@ -155,16 +157,16 @@ contract AuditS12TreasuryOwedTest is System {
         ledger.payOwed(join, stranger, owed);
         assertEq(ledger.owedToTreasury(join), owed, "unchanged");
         vm.prank(governor);
-        treasury.propose(abi.encode(join, safeDest, owed + 1));
+        Gov.tlOf(address(treasury)).queue(address(treasury), abi.encode(join, safeDest, owed + 1));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.expectRevert(LedgerBase.ExcessRepayment.selector);
-        treasury.applyPending();
+        vm.expectRevert(LedgerCommon.ExcessRepayment.selector);
+        Gov.exec(address(treasury));
         vm.prank(governor);
-        treasury.cancel();
+        Gov.cancel(address(treasury));
         vm.prank(governor);
-        treasury.propose(abi.encode(join, safeDest, owed));
+        Gov.tlOf(address(treasury)).queue(address(treasury), abi.encode(join, safeDest, owed));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        treasury.applyPending();
+        Gov.exec(address(treasury));
         assertEq(cbbtc.balanceOf(safeDest), owed, "paid where the Safe chose");
         assertEq(ledger.owedToTreasury(join), 0);
         _custodyHolds();
@@ -172,10 +174,9 @@ contract AuditS12TreasuryOwedTest is System {
         vm.prank(carol);
         usd.transfer(address(treasury), 5e18);
         vm.prank(governor);
-        treasury.propose(abi.encode(address(usd), safeDest, 5e18));
+        Gov.tlOf(address(treasury)).queue(address(treasury), abi.encode(address(usd), safeDest, 5e18));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.prank(governor); // goal-2 TGE-1: an imdUSD payout is governor-applied
-        treasury.applyPending();
+        Gov.execNotBy(governor, address(treasury));
         assertEq(usd.balanceOf(safeDest), 5e18);
     }
 

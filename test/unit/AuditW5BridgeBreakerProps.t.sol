@@ -9,7 +9,7 @@ import {RobinhoodConfig} from "../../script/DeployConfig.sol";
 /// @notice The queue circuit breaker's no-action bound, written
 /// against the delay's surface only (deliver, claim, balances), so it compiles and FAILS on the bridge without a breaker:
 /// there a forger who queues under the 50,000/day limit claims everything 12 h later.
-///  B1 With no human action, what a forged stream makes spendable on a path in any 72 h (HOLD_TIME, the weekend the Safe may
+///  B1 With no human action, what a forged stream makes spendable on a path in any 72 h (the weekend the Safe may
 ///     take) is at most the instant part, C x (1 + 72 h / 1 day) = 4C, plus QUEUE_BREAKER: however the forger splits, times
 ///     and claims. With QUEUE_BREAKER 100,000 that is 140,000, above the 4663 line by decision.
 ///  B4 With the Safe acting within DELAY (cancelling every queued forgery), what is spendable is the instant part only,

@@ -15,6 +15,7 @@ import {PricerOracle} from "../../src/backstop/PricerOracle.sol";
 import {IFeed} from "../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice The standing bid wired into the core: the standing bid in `Liquidator.bite`, partial liquidation to a target,
 /// the edge premium, the SUMMED edge capacity bound and the Treasury's waterfall (sleeve first).
@@ -97,10 +98,10 @@ contract StandingBidTest is System {
     function _setTarget(bytes32 ilk, uint64 buffer) internal {
         uint8 kind = params.SET_TARGET();
         vm.prank(governor);
-        params.propose(abi.encode(kind, ilk, buffer));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(kind, ilk, buffer));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         _refresh();
-        params.applyPending();
+        Gov.exec(address(params));
     }
 
     // ------------------------------------------------------------ standing bid

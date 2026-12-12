@@ -9,7 +9,7 @@ import {DeployTypes, BaseConfig, EthConfig, RobinhoodConfig} from "../../script/
 /// once: what a chain is exposed to is the SUM over its inbound paths, not the worst one. Per path (ImdBridge, pinned by the
 /// delay / breaker suites): at once C (1 + t / 1 day); through claims nothing before D, at most B in any 72 h. So
 ///   within D (the Safe acts inside the claim delay):   C (1 + D / 1 day)
-///   over HOLD_TIME (72 h, nobody acts):                C (1 + 3) + B
+///   over a 72 h weekend (nobody acts):                 C (1 + 3) + B
 /// RULES: (A) within D, the sum into each chain stays under that chain's hard exit at launch (the stable module's seed minimum) and
 /// under its chain line where it has one. (B) The no-action sums are the numbers governance accepted or must: they are pinned, so a
 /// raised number or an added path fails here until someone decides it.

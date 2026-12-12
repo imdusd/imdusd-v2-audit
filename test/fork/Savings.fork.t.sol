@@ -10,6 +10,7 @@ import {DeployTypes, MainnetConfig} from "../../script/DeployConfig.sol";
 import {Mainnet} from "./MainnetAddresses.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
 
 interface IAgg {
     function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);
@@ -37,6 +38,7 @@ contract SavingsForkTest is Test {
         ilk = c.ilks[0].ilk;
         share = c.savingsShare;
         d = new Deploy().deployAs(c, deployer);
+        Gov.register(address(d.timelock));
         // The fork's Chainlink round may be minutes old: read it as if updated now.
         (uint80 id, int256 answer,,, uint80 ans) = IAgg(Mainnet.CL_ETH_USD).latestRoundData();
         vm.mockCall(

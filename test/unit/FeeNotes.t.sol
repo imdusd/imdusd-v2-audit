@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {ParametersCommon} from "../../src/common/ParametersCommon.sol";
+import {TreasuryCommon} from "../../src/common/TreasuryCommon.sol";
 import {Modules} from "test/utils/Modules.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
@@ -14,6 +16,8 @@ import {FeeNotes, ITreasuryNotes} from "../../src/peg/FeeNotes.sol";
 import {IFeed} from "../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 /// @notice Fee notes: series only through the timelock, exact pricing, the revenue cap and its 90-day
 /// meter, non-transferability, redemption at maturity that fails closed on a short Treasury.
@@ -69,10 +73,10 @@ contract FeeNotesTest is System {
     function _open(uint64 tenor, uint32 d, uint128 cap) internal returns (uint256 id) {
         bytes memory payload = abi.encode(params.OPEN_NOTE_SERIES(), tenor, d, cap);
         vm.prank(governor);
-        params.propose(payload);
+        Gov.tlOf(address(params)).queue(address(params), payload);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         ethFeed.set(ethFeed.value());
-        params.applyPending();
+        Gov.exec(address(params));
         id = notes.count();
     }
 
@@ -107,15 +111,15 @@ contract FeeNotesTest is System {
         // Only the governor proposes.
         bytes memory p = abi.encode(params.OPEN_NOTE_SERIES(), uint64(30 days), uint32(500), uint128(1_000e18));
         vm.expectRevert(Governed.NotGovernor.selector);
-        params.propose(p);
+        Gov.tlOf(address(params)).queue(address(params), p);
         vm.prank(governor);
-        params.propose(p);
+        Gov.tlOf(address(params)).queue(address(params), p);
         assertEq(notes.count(), 0, "nothing opened yet");
         vm.warp(vm.getBlockTimestamp() + 48 hours - 1);
-        vm.expectRevert(abi.encodeWithSelector(Governed.TooEarly.selector, vm.getBlockTimestamp() + 1));
-        params.applyPending();
+        vm.expectRevert(abi.encodeWithSelector(Timelock.TooEarly.selector, vm.getBlockTimestamp() + 1));
+        Gov.exec(address(params));
         vm.warp(vm.getBlockTimestamp() + 1);
-        params.applyPending();
+        Gov.exec(address(params));
         assertEq(notes.count(), 1);
         FeeNotes.Series memory s = notes.series(1);
         assertEq(s.saleEnd, vm.getBlockTimestamp() + 7 days);
@@ -124,41 +128,41 @@ contract FeeNotesTest is System {
         assertEq(s.cap, 1_000e18);
         assertEq(s.sold, 0);
         // The genesis setter is spent.
-        vm.expectRevert(ParametersBase.Sealed.selector);
+        vm.expectRevert(ParametersCommon.Sealed.selector);
         params.setGenesisNotes(address(notes));
-        vm.expectRevert(Treasury.AlreadyWired.selector);
+        vm.expectRevert(TreasuryCommon.AlreadyWired.selector);
         treasury.wireNotes(address(notes));
     }
 
     function test_seriesBounds() public {
         uint8 k = params.OPEN_NOTE_SERIES();
         vm.startPrank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, uint64(45 days), uint32(500), uint128(1_000e18)));
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, uint64(30 days), uint32(0), uint128(1_000e18)));
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, uint64(30 days), uint32(1001), uint128(1_000e18)));
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, uint64(30 days), uint32(500), uint128(0)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, uint64(45 days), uint32(500), uint128(1_000e18)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, uint64(30 days), uint32(0), uint128(1_000e18)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, uint64(30 days), uint32(1001), uint128(1_000e18)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, uint64(30 days), uint32(500), uint128(0)));
         // Every allowed tenor and the largest discount pass validation.
-        params.propose(abi.encode(k, uint64(90 days), uint32(1000), uint128(1)));
-        params.cancel();
-        params.propose(abi.encode(k, uint64(180 days), uint32(1), uint128(type(uint128).max)));
-        params.cancel();
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, uint64(90 days), uint32(1000), uint128(1)));
+        Gov.cancel(address(params));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, uint64(180 days), uint32(1), uint128(type(uint128).max)));
+        Gov.cancel(address(params));
         vm.stopPrank();
     }
 
     function test_genesisNotesChecks() public {
         // A fresh Parameters refuses a notes contract bound to another Parameters / token.
         Parameters other = Modules.newParameters(governor, address(this));
-        vm.expectRevert(ParametersBase.BadConfig.selector);
+        vm.expectRevert(ParametersCommon.BadConfig.selector);
         other.setGenesisNotes(address(notes)); // token not wired yet
         MockERC20 tok = new MockERC20("x", 18);
         other.wire(address(ledger), address(tok));
-        vm.expectRevert(ParametersBase.BadConfig.selector);
+        vm.expectRevert(ParametersCommon.BadConfig.selector);
         other.setGenesisNotes(address(notes)); // notes.token() != tok
-        vm.expectRevert(ParametersBase.BadConfig.selector);
+        vm.expectRevert(ParametersCommon.BadConfig.selector);
         other.setGenesisNotes(alice); // no code
         // Wrong decimals order or zero addresses are refused at construction.
         vm.expectRevert(FeeNotes.OddDecimals.selector);
@@ -256,7 +260,7 @@ contract FeeNotesTest is System {
     /// @dev A Treasury fed directly (this contract as its "ledger"): after every write and after every silent
     /// warp, the meter equals the sum over the last 90 days of a reference log.
     function testFuzz_meterRollsOver90Days(uint32[24] memory gaps, uint96[24] memory amounts, uint32 silent) public {
-        Treasury t = new Treasury(governor, IERC20(address(usd)), address(this));
+        Treasury t = new Treasury(Gov.tl(governor), IERC20(address(usd)), address(this));
         t.wire(ICoverable(address(this)));
         uint256[24] memory days_;
         for (uint256 i; i < 24; ++i) {
@@ -292,10 +296,10 @@ contract FeeNotesTest is System {
         usd.transfer(address(treasury), 1_000e18);
         assertEq(treasury.trailingRevenue() + 1_000e18, usd.balanceOf(address(treasury)));
         // Only the Ledger may report.
-        vm.expectRevert(Treasury.Unauthorized.selector);
+        vm.expectRevert(TreasuryCommon.Unauthorized.selector);
         treasury.noteRevenue(bytes32("ETH"), 1);
         vm.prank(governor);
-        vm.expectRevert(Treasury.Unauthorized.selector);
+        vm.expectRevert(TreasuryCommon.Unauthorized.selector);
         treasury.noteRevenue(bytes32("ETH"), 1);
     }
 
@@ -396,10 +400,10 @@ contract FeeNotesTest is System {
 
     function test_treasuryPaysNotesOnlyForTheNotesContract() public {
         _earnRevenue();
-        vm.expectRevert(Treasury.Unauthorized.selector);
+        vm.expectRevert(TreasuryCommon.Unauthorized.selector);
         treasury.payNote(bob, 1);
         vm.prank(governor);
-        vm.expectRevert(Treasury.Unauthorized.selector);
+        vm.expectRevert(TreasuryCommon.Unauthorized.selector);
         treasury.payNote(bob, 1);
     }
 

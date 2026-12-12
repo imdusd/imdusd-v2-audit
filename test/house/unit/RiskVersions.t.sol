@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../../src/common/LedgerCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
@@ -10,14 +11,15 @@ import {MockERC20, MockFeed, MockSeatFeed} from "../utils/Mocks.sol";
 import {MockSeatNFT, MockAgentAdapter} from "../utils/SeatMocks.sol";
 import {ParametersBase} from "../../../src/house/ParametersBase.sol";
 import {Parameters} from "../../../src/house/Parameters.sol";
-import {GovernedByKind} from "../../../src/GovernedByKind.sol";
+import {Governed} from "../../../src/Governed.sol";
 import {Ledger, Adjust} from "../../../src/house/Ledger.sol";
 import {LedgerBase} from "../../../src/house/LedgerBase.sol";
 import {LedgerBase} from "../../../src/house/LedgerBase.sol";
 import {_pid} from "../utils/Pid.sol";
 import {Pricer} from "../../../src/house/Pricer.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {IImdAgentAdapter} from "../../../src/house/seats/SeatAccount.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 /// @notice Versioned liquidation risk. A position stays on the mat/chop it last took risk under until a
 /// newer version binds (at once if kinder, after RISK_GRACE if stricter).
@@ -88,7 +90,7 @@ contract RiskVersionsTest is System {
 
     function _propose(bytes memory payload) internal {
         vm.prank(governor);
-        params.propose(payload);
+        Gov.tlOf(address(params)).queue(address(params), payload);
     }
 
     function _ethTo(uint256 p) internal {
@@ -99,7 +101,7 @@ contract RiskVersionsTest is System {
     function _setRisk(bytes32 ilk, ParametersBase.Risk memory r) internal {
         _propose(abi.encode(params.SET_RISK(), ilk, r));
         _skip(48 hours);
-        params.applyPending();
+        Gov.exec(address(params));
         _refresh();
     }
 
@@ -128,12 +130,12 @@ contract RiskVersionsTest is System {
         (uint256 m,) = params.liqRisk(ETH, 0);
         assertEq(m, 1.4e18);
         // A newcomer is measured at the newest version.
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         _adjust(bob, ETH, 10e18, 13_500e18, 0.05e18);
         // Alice taking on more risk rebinds her to v1, where she is unhealthy: refused.
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         _adjust(alice, ETH, 0, 100e18, 0.05e18);
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         _adjust(alice, ETH, -0.1e18, 0, 0.05e18);
         // Adding collateral is not risk: she keeps v0.
         _adjust(alice, ETH, 0.1e18, 0, 0.05e18);

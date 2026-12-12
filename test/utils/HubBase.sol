@@ -9,6 +9,7 @@ import {HubHandler} from "./HubHandler.sol";
 import {MinterHub} from "../../src/hub/MinterHub.sol";
 import {IFeed} from "../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
+import {Gov} from "./Gov.sol";
 
 /// @notice The whole system with a hub at explicit numbers and four rows, added by ONE 48 h ADD_SPOKE:
 /// 0 `mod` (not exotic, 300k: a stable-module stand-in), 1 `house` (exotic, 100k, honest), 2 `evil` (exotic, 100k,
@@ -73,7 +74,7 @@ abstract contract HubBase is System {
 
     function _gov(bytes memory payload) internal {
         vm.prank(governor);
-        hub.propose(payload);
+        Gov.tlOf(address(hub)).queue(address(hub), payload);
     }
 
     function _pass(uint256 dt) internal {
@@ -83,8 +84,7 @@ abstract contract HubBase is System {
     }
 
     function _apply(uint8 kind) internal {
-        vm.prank(stranger);
-        hub.applyPending(kind);
+        Gov.execNotBy(stranger, address(hub), kind);
     }
 
     function _r(uint256 i) internal view returns (MinterHub.Spoke memory s) {

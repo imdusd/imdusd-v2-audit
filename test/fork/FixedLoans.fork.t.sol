@@ -10,6 +10,7 @@ import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
 import {IERC4626Min} from "../../src/interfaces/IERC4626Min.sol";
 import {TestSpoke} from "../utils/HubKit.sol";
 import {EthConfig} from "../../script/DeployConfig.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract Code {}
 
@@ -42,10 +43,10 @@ contract FixedLoansForkTest is Test {
         vm.createSelectFork(vm.envString("MAINNET_RPC_URL"));
         imd = IERC20(simd.asset());
         usd = new ImdUSD(address(this), 0, address(0));
-        hub = new MinterHub(usd, governor, treasury, 2_000_000e18, 100_000e18, 100_000e18, 3);
+        hub = new MinterHub(usd, Gov.tl(governor), treasury, 2_000_000e18, 100_000e18, 100_000e18, 3);
         usd.wire(address(new Code()), address(hub), address(new Code()));
         fl = new FixedLoans(
-            IMinterHub(address(hub)), IERC20(address(simd)), treasury, governor, EthConfig.get().fixedLoans.lendPrice,
+            IMinterHub(address(hub)), IERC20(address(simd)), treasury, Gov.tl(governor), EthConfig.get().fixedLoans.lendPrice,
             EthConfig.get().fixedLoans.terms, EthConfig.get().fixedLoans.limits
         );
         faucet = new TestSpoke(hub);
@@ -53,9 +54,9 @@ contract FixedLoansForkTest is Test {
         list[0] = MinterHub.NewSpoke(address(faucet), 1_000_000e18, false, 0);
         list[1] = MinterHub.NewSpoke(address(fl), EthConfig.get().launch.fixedCap, true, EthConfig.get().launch.fixedReserveBps);
         vm.prank(governor);
-        hub.propose(abi.encode(uint8(0x10), list));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), list));
         _pass(48 hours);
-        hub.applyPending(0x10);
+        Gov.exec(address(hub), 0x10);
         {
             bytes32 h_ = fl.configHash();
             vm.prank(governor);

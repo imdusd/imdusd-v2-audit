@@ -5,6 +5,7 @@ import "forge-std/Test.sol";
 import {ImdUSD} from "../../src/ImdUSD.sol";
 import {MinterHub} from "../../src/hub/MinterHub.sol";
 import {W6Spoke, W6Stub} from "./AuditW6JudgeHub.t.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// A review before wave 7 (hub + core brake). Behaviour the review found untested or stated wrongly:
 ///  R1a  regression: the SECOND of the two reserve kinds pending keeps the low-water mark the first started (the mutant
@@ -30,7 +31,7 @@ contract FramingR1HubBrakeTest is Test {
     function setUp() public {
         vm.warp(1_800_000_000);
         usd = new ImdUSD(address(this), 1_000_000e18, address(0));
-        hub = new MinterHub(usd, gov, treasury, 1_000_000e18, FLOOR, FLOOR, MULT);
+        hub = new MinterHub(usd, Gov.tl(gov), treasury, 1_000_000e18, FLOOR, FLOOR, MULT);
         usd.wire(address(new W6Stub()), address(hub), address(new W6Stub()));
         stable = new W6Spoke(hub);
         exotic = new W6Spoke(hub);
@@ -38,9 +39,9 @@ contract FramingR1HubBrakeTest is Test {
         rows[0] = MinterHub.NewSpoke(address(stable), 300_000e18, false, 0);
         rows[1] = MinterHub.NewSpoke(address(exotic), 100_000e18, true, 0);
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x10), rows));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), rows));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        hub.applyPending(0x10);
+        Gov.exec(address(hub), 0x10);
     }
 
     /// The hub's part of the core brake (LedgerBase._checkBrake, src/LedgerBase.sol) at margin MARGIN.
@@ -57,16 +58,16 @@ contract FramingR1HubBrakeTest is Test {
         stable.mint(address(stable), 200_000e18);
         stable.pay(50_000e18);
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x01), uint128(250_000e18)));
+        uint256 raiseId = Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x01), uint128(250_000e18)));
         stable.report(30_000e18); // the reserve covers it: 20k
-        assertEq(hub.reserveLow(), 20_000e18);
+        assertEq(hub.reserveLowOf(raiseId), 20_000e18);
         stable.pay(30_000e18); // refilled to 50k
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x03), uint256(1e18))); // RELEASE_RESERVE 1: legal at propose
-        assertEq(hub.reserveLow(), 20_000e18, "the second reserve kind restarted the mark");
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x03), uint256(1e18))); // RELEASE_RESERVE 1: legal at propose
+        assertEq(hub.reserveLowOf(raiseId), 20_000e18, "the second reserve kind restarted the mark");
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.applyPending(0x01);
+        Gov.exec(address(hub), 0x01);
     }
 
     /// R1b (known). A NON-exotic loss of 12k brakes in full. The exotic spoke mints 12k from its own room, pays it into the

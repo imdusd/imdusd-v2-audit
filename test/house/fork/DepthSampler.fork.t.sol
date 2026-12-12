@@ -13,7 +13,7 @@ import {Currency} from "v4-core/src/types/Currency.sol";
 import {StateLibrary} from "v4-core/src/libraries/StateLibrary.sol";
 import {MockFeed} from "../utils/Mocks.sol";
 import {DepthSampler} from "../../../src/house/feeds/DepthSampler.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {Mainnet as A} from "./MainnetAddresses.sol";
 
 interface IAggregatorV3 {

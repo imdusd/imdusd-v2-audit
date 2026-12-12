@@ -6,6 +6,7 @@ import {MockERC20} from "../utils/Mocks.sol";
 import {MockStockOracle} from "../utils/MockMorpho.sol";
 import {MarketParams} from "../../src/vendor/morpho/IMorpho.sol";
 import {MorphoLender} from "../../src/morpho/MorphoLender.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// An internal review: MorphoLender's APPROVE binds the oracle's governor (who alone can force-release a split freeze),
 /// its calendar (the chain's) and the config rule LLTV x LIF / (1 - JUMP) < 1 for the market's own LLTV. On the code before the fix each of the
@@ -26,7 +27,7 @@ contract AuditS12LenderApproveTest is LenderBase {
     function _refused(MarketParams memory p) internal {
         vm.prank(governor);
         vm.expectRevert(MorphoLender.BadMarket.selector);
-        lender.propose(abi.encode(APPROVE, p, uint128(1_000e18)));
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(APPROVE, p, uint128(1_000e18)));
     }
 
     function test_approveBindsGovernorCalendarAndTheJumpRule() public {
@@ -60,6 +61,6 @@ contract AuditS12LenderApproveTest is LenderBase {
         MarketParams memory p = _market(o, lltv);
         vm.prank(governor);
         if (!clean) vm.expectRevert(MorphoLender.BadMarket.selector);
-        lender.propose(abi.encode(APPROVE, p, uint128(1_000e18)));
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(APPROVE, p, uint128(1_000e18)));
     }
 }

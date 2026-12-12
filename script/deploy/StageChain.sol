@@ -41,7 +41,7 @@ abstract contract StageChain is DeployBase {
         uint256 g;
         (uint32[] memory closed, uint32[] memory early) = RobinhoodConfig.nyse2026to2028();
         g = gasleft();
-        d.calendar = new MarketCalendar2(cfg.governor, closed, early);
+        d.calendar = new MarketCalendar2(address(d.timelock), closed, early);
         _rec("MarketCalendar2", g, type(MarketCalendar2).creationCode.length + 32 * (closed.length + early.length + 6));
         StocksConfig.Ticker[] memory t = StocksConfig.tickers();
         d.stockOracles = new StockOracle[](t.length);
@@ -67,7 +67,7 @@ abstract contract StageChain is DeployBase {
         }
         g = gasleft();
         d.lender = new MorphoLender(
-            IMorpho(StocksConfig.MORPHO), IMinterHub(address(d.hub)), address(d.treasury), cfg.governor, StocksConfig.IRM,
+            IMorpho(StocksConfig.MORPHO), IMinterHub(address(d.hub)), address(d.treasury), address(d.timelock), StocksConfig.IRM,
             StocksConfig.ALLOCATOR, address(d.calendar), // the chain's calendar: STOCK_ORACLES on
             address(d.pulse) // the chain's Pulse: every approved oracle reads it (goal audit 2 SO-2)
         );
@@ -88,7 +88,7 @@ abstract contract StageChain is DeployBase {
     function _stageBlueLender(DeployTypes.Config memory cfg, Deployed memory d) internal {
         uint256 g = gasleft();
         d.lender = new MorphoLender(
-            IMorpho(BaseConfig.MORPHO), IMinterHub(address(d.hub)), address(d.treasury), cfg.governor, BaseConfig.IRM,
+            IMorpho(BaseConfig.MORPHO), IMinterHub(address(d.hub)), address(d.treasury), address(d.timelock), BaseConfig.IRM,
             BaseConfig.LENDER_ALLOCATOR, address(0), address(0) // no calendar, no Pulse: a blue-chip lender (STOCK_ORACLES off)
         );
         _rec("MorphoLender", g, type(MorphoLender).creationCode.length + 224);

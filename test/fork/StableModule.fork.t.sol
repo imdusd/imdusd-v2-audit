@@ -13,6 +13,7 @@ import {IStableModule} from "../../src/peg/IStableModule.sol";
 import {ERC4626Adapter} from "../../src/peg/ERC4626Adapter.sol";
 import {IMinterHub} from "../../src/hub/IMinterHub.sol";
 import {StableViews} from "../utils/StableKit.sol";
+import {Gov} from "../utils/Gov.sol";
 
 using StableViews for StableModule;
 
@@ -81,7 +82,7 @@ contract StableModuleMainnetForkTest is StableForkBase {
         IStableModule.LegConfig[] memory legs = new IStableModule.LegConfig[](2);
         legs[0] = _leg(Mainnet.USDC, Mainnet.CL_USDC_USD, IUsdcAdmin.isBlacklisted.selector, address(0));
         legs[1] = _leg(Mainnet.USDS, Mainnet.CL_USDS_USD, bytes4(0), address(adapter));
-        mod = new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), governor, legs);
+        mod = new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), Gov.tl(governor), legs);
         _addSpoke(address(mod), 1_000_000e18, false);
         vm.prank(USDC_WHALE);
         USDC.transfer(alice, 200_000e6);
@@ -260,7 +261,7 @@ contract StableModuleRobinhoodForkTest is StableForkBase {
         _core();
         IStableModule.LegConfig[] memory legs = new IStableModule.LegConfig[](1);
         legs[0] = _leg(USDG, CL_USDG_USD, bytes4(keccak256("isFrozen(address)")), address(0));
-        mod = new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), governor, legs);
+        mod = new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), Gov.tl(governor), legs);
         _addSpoke(address(mod), 1_000_000e18, false);
         deal(USDG, alice, 100_000e6);
         _approve(alice, USDG);

@@ -18,6 +18,7 @@ import {Liquidator} from "src/Liquidator.sol";
 import {Join} from "src/Join.sol";
 import {IFeed} from "src/interfaces/IFeed.sol";
 import {Adjust} from "src/interfaces/IPositions.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract PbTok is ERC20 {
     constructor() ERC20("WETH", "WETH") {}
@@ -53,7 +54,7 @@ contract ProofFeeBaseBundleTest is Test {
         usd = new ImdUSD(address(this), 100_000e18, address(0));
         Parameters params = Modules.newParameters(makeAddr("gov"), address(this));
         Pricer pricer = new Pricer(params);
-        Treasury treasury = new Treasury(makeAddr("gov"), IERC20(address(usd)), address(this));
+        Treasury treasury = new Treasury(Gov.tl(makeAddr("gov")), IERC20(address(usd)), address(this));
         PositionNFT nft = new PositionNFT(address(this));
         ledger = Modules.newLedger(usd, params, pricer, address(treasury), address(this), IPulse(address(0)), nft);
         nft.bind(address(ledger));

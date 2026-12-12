@@ -4,6 +4,7 @@ pragma solidity 0.8.38;
 import "forge-std/Test.sol";
 import {ImdBridge, IMintableBurnable, UlnConfig} from "../../src/bridge/ImdBridge.sol";
 import {ILayerZeroEndpointV2} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
+import {Gov} from "../utils/Gov.sol";
 
 struct W6B0CfgParam {
     uint32 eid;
@@ -77,7 +78,7 @@ contract W6B0RaiseTripsTest is Test {
         vm.warp(20_000 days);
         ep = new W6B0EpMock();
         tok = new W6B0TokMock();
-        br = new ImdBridge(ILayerZeroEndpointV2(address(ep)), IMintableBurnable(address(tok)), safe, address(0x7EA));
+        br = new ImdBridge(ILayerZeroEndpointV2(address(ep)), IMintableBurnable(address(tok)), Gov.tl(safe), address(0x7EA));
         tok.setBridge(address(br));
         sendLib = address(new W6B0Lib());
         recvLib = address(new W6B0Lib());
@@ -102,13 +103,13 @@ contract W6B0RaiseTripsTest is Test {
 
     function _govern(bytes memory p) internal {
         vm.prank(safe);
-        br.propose(p);
+        Gov.tlOf(address(br)).queue(address(br), p);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        br.applyPending();
+        Gov.exec(address(br));
     }
 
     function _tripped() internal view returns (bool t) {
-        (,, t,,,,) = br.breakers(BASE);
+        (, t,,,) = br.breakers(BASE);
     }
 
     /// @dev Everything the inbound limit admits right now, as one message (refused by the limiter otherwise).
@@ -142,11 +143,11 @@ contract W6B0RaiseTripsTest is Test {
         // the Safe proposes the raise (public, 48 h); it applies at 23:00 of the window's fourth UTC day
         vm.warp(day0 + 3 days + 23 hours - 48 hours);
         vm.prank(safe);
-        br.propose(_path(l2, w2));
+        Gov.tlOf(address(br)).queue(address(br), _path(l2, w2));
         vm.warp(day0 + 3 days + 23 hours);
         total += _inboundAll(); // what refilled at 12,500 a day
         assertFalse(_tripped(), "not tripped before the SET_PATH");
-        br.applyPending();
+        Gov.exec(address(br));
         total += _inboundAll(); // the raise's headroom, at once
         vm.warp(day0 + 4 days - 1);
         total += _inboundAll();
@@ -162,9 +163,9 @@ contract W6B0RaiseTripsTest is Test {
         uint256 total = _inboundAll();
         vm.warp(day0 + 3 days - 48 hours);
         vm.prank(safe);
-        br.propose(_path(60_000e18, 6 days));
+        Gov.tlOf(address(br)).queue(address(br), _path(60_000e18, 6 days));
         vm.warp(day0 + 3 days);
-        br.applyPending();
+        Gov.exec(address(br));
         total += _inboundAll();
         vm.warp(day0 + 4 days - 1);
         total += _inboundAll();
@@ -187,11 +188,11 @@ contract W6B0RaiseTripsTest is Test {
         uint256 total = _inboundAll();
         vm.warp(day0 + s - 48 hours);
         vm.prank(safe);
-        br.propose(_path(l2, w2));
+        Gov.tlOf(address(br)).queue(address(br), _path(l2, w2));
         vm.warp(day0 + s - 1);
         total += _inboundAll();
         vm.warp(day0 + s);
-        br.applyPending();
+        Gov.exec(address(br));
         total += _inboundAll();
         vm.warp(day0 + s + bound(tSeed, 1, 4 days - 1 - s));
         total += _inboundAll();
@@ -216,15 +217,15 @@ contract W6B4FirstSettingsTest is Test {
         vm.warp(20_000 days);
         ep = new W6B0EpMock();
         tok = new W6B0TokMock();
-        br = new ImdBridge(ILayerZeroEndpointV2(address(ep)), IMintableBurnable(address(tok)), safe, address(0x7EA));
+        br = new ImdBridge(ILayerZeroEndpointV2(address(ep)), IMintableBurnable(address(tok)), Gov.tl(safe), address(0x7EA));
         tok.setBridge(address(br)); // the token has accepted the bridge
     }
 
     function _govern(bytes memory p) internal {
         vm.prank(safe);
-        br.propose(p);
+        Gov.tlOf(address(br)).queue(address(br), p);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        br.applyPending();
+        Gov.exec(address(br));
     }
 
     function _launch() internal returns (bytes memory) {

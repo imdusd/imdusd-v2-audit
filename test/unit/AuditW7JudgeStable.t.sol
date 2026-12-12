@@ -11,10 +11,24 @@ import {IStableModule} from "../../src/peg/IStableModule.sol";
 import {ERC4626Adapter} from "../../src/peg/ERC4626Adapter.sol";
 import {IMinterHub} from "../../src/hub/IMinterHub.sol";
 import {StableBase, StableViews, TroubleVault} from "../utils/StableKit.sol";
-import {FixReviewD2StableGasTest} from "./FixReviewD2StableGas.t.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
-/// Wave-7 swarm audit, panel 2 (stable module exit path), judge job dcd31c11-b5c5-4adc-b2ab-4faaa50f4e1b. Each regression
-/// fails before the fix and passes after the fix; `test_known_*` pin a stated bound (pass on both).
+/// Wave-7 swarm audit, panel 2 (stable module exit path), judge job dcd31c11-b5c5-4adc-b2ab-4faaa50f4e1b.
+/// THE STRUCTURE PASS (the vault path is stateless) changed what several findings are about:
+///  M1, L7, L8, the info test: unchanged (the deposit guards, the harvest clock, the raw view read are kept).
+///  M2 (abandonVault names its vault): abandonVault is removed. CONVERTED to the same property on its replacement, the
+///      SET_YIELD drop: test_M2_aDropMeantForTheOldVaultNeverDropsTheSuccessor.
+///  L6 (a refused exit charged the leg on every repeat; the fix cut the share to 0): a vault that pays short now reverts the
+///      exit, so there is nothing to repeat and no cut. CONVERTED: test_L6_refusedExitNeverChargesTheLeg,
+///      test_L6_aVaultThatPaysAgainNeedsNoAct, testFuzz_L6_noRefusalEverChargesOrMarksTheLeg. DELETED:
+///      test_FR_L6_pendingSetYieldRestoresTheCutShare, test_FR_L6_automaticCutEmitsYieldSet (no automatic cut exists).
+///  L4 (KNOWN: a vault's own lock read as a refusal halted the leg): no longer a known issue; CONVERTED:
+///      test_L4_lockedVaultWritesNothing.
+///  L5 (PULL_GAS measured two levels down): the gas floor is removed. DELETED AuditW7JudgeStableGasTest (2 tests); the
+///      property that replaces it (no gas limit changes an outcome) is FixReviewD2StableGas.t.sol.
+///  L3 (the issuer's pause must not be written as a refusal): nothing is written for any failed pull. CONVERTED in
+///      AuditW7JudgeStablePauseTest; its control (a real refusal still halts) now asserts a real refusal writes nothing.
 contract AuditW7JudgeStableTest is StableBase {
     using StableViews for StableModule;
 
@@ -85,11 +99,12 @@ contract AuditW7JudgeStableTest is StableBase {
         assertLe(adapter.assets(), 1, "the withdraw branch emptied the short vault");
     }
 
-    // ------------------------------------------------------------------ M2: abandonVault names the vault it drops
+    // ------------------------------------------------------------------ M2: a drop never takes the successor
 
-    /// C13 (judge M2): a matured SET_YIELD applied by a stranger in front of the Safe's abandonVault must not make the Safe
-    /// abandon the sound successor. Tries the new form abandonVault(index, adapter) first (the call names the old vault).
-    function test_M2_abandonVaultMeantForTheOldVaultNeverDropsTheSuccessor() public {
+    /// C13 (judge M2), on the SET_YIELD drop: a drop the Safe queued for the OLD vault, executed after its own switch to a
+    /// successor that already holds reserve, is refused (the successor's share is not 0, and its position is not dust); the
+    /// successor stays listed and nothing is written off.
+    function test_M2_aDropMeantForTheOldVaultNeverDropsTheSuccessor() public {
         _mint(alice, address(usds), 40_000e18);
         mod.rebalance(address(usds)); // vault 1 holds 30,000
         TroubleVault v2 = new TroubleVault(IERC20(address(usds)));
@@ -97,137 +112,94 @@ contract AuditW7JudgeStableTest is StableBase {
         usds.approve(address(v2), type(uint256).max);
         v2.deposit(100_000_000e18, address(0xbeef));
         ERC4626Adapter a2 = new ERC4626Adapter(address(mod), IERC4626(address(v2)));
-        _propose(abi.encode(SET_YIELD | 1, address(a2), uint16(7_500), uint16(2_500), uint128(10_000e18), uint16(2_000)));
-        _pass(48 hours + 1);
-        // In front of the Safe's transaction: anyone applies the matured switch and rebalances into the new vault.
-        vm.startPrank(stranger);
-        mod.applyPending(SET_YIELD | 1);
-        mod.rebalance(address(usds));
+        vm.startPrank(governor);
+        mod.lowerYield(1, 0);
+        uint256 drop = Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_YIELD | 1, address(0), uint16(0), uint16(2_500), uint128(10_000e18), uint16(0)));
+        uint256 sw = Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_YIELD | 1, address(a2), uint16(7_500), uint16(2_500), uint128(10_000e18), uint16(2_000)));
         vm.stopPrank();
+        _pass(48 hours + 1);
+        mod.rebalance(address(usds)); // the old vault pays after all: everything home
+        Gov.execId(address(mod), sw); // the Safe switches instead of dropping
+        vm.prank(stranger);
+        mod.rebalance(address(usds)); // into the successor
         uint256 minted = mod.mintedOf(address(usds));
         assertGt(a2.assets(), 29_000e18, "setup: the successor holds the reserve");
-        vm.prank(governor);
-        (bool ok,) = address(mod).call(abi.encodeWithSignature("abandonVault(uint256,address)", 1, address(adapter)));
-        if (!ok) {
-            vm.prank(governor);
-            (ok,) = address(mod).call(abi.encodeWithSignature("abandonVault(uint256)", 1)); // the form before the fix
-            assertTrue(ok);
-        }
-        assertEq(mod.strandedOf(address(a2)), 0, "the sound successor was abandoned");
+        vm.expectRevert(StableModule.Impaired.selector);
+        Gov.execId(address(mod), drop); // the stale drop
         assertEq(mod.leg(1).adapter, address(a2), "the successor stays listed");
+        assertGt(mod.leg(1).booked, 29_000e18, "nothing written off");
         assertFalse(mod.leg(1).halted, "the leg stays open");
         assertEq(mod.mintedOf(address(usds)), minted, "no loss reported to the hub");
     }
 
-    // ------------------------------------------------------------------ L6: a refused vault is not pulled again by exits
+    // ------------------------------------------------------------------ L6: a refusal never charges the leg
 
-    /// C3 / P1 (judge L6): against a short-paying vault the refused exit (returns 0) cannot be repeated by a stranger with no
-    /// imdUSD: the leg pays the vault's shortfall at most once.
-    function test_L6_refusedExitCannotBeRepeatedAgainstAShortPayingVault() public {
+    /// C3 / P1 (judge L6): against a short-paying vault an exit that needs the vault reverts; a stranger with no imdUSD can
+    /// repeat it at will and the leg never pays the vault's shortfall, nor is anything marked.
+    function test_L6_refusedExitNeverChargesTheLeg() public {
         _mint(alice, address(usds), 40_000e18);
         usds.mint(address(mod), 10e18);
         mod.rebalance(address(usds)); // idle 10,010, vault 30,000
         vault.setShortBy(100e18);
         assertEq(usd.balanceOf(stranger), 0);
-        vm.prank(stranger);
-        assertEq(mod.redeem{gas: 8_000_000}(address(usds), 35_000e18, type(uint256).max, stranger), 0);
-        uint256 r1 = mod.reserve(address(usds));
-        assertTrue(mod.leg(1).halted, "the short pay halted the leg");
-        for (uint256 i; i < 4; ++i) {
+        uint256 r0 = mod.reserve(address(usds));
+        uint256 inVault = adapter.assets();
+        bytes32 leg0 = keccak256(abi.encode(mod.leg(1)));
+        for (uint256 i; i < 5; ++i) {
             vm.prank(stranger);
-            try mod.redeem{gas: 8_000_000}(address(usds), 35_000e18, type(uint256).max, stranger) returns (uint256 o) {
-                assertEq(o, 0);
-            } catch {}
+            vm.expectRevert(StableModule.VaultStuck.selector);
+            mod.redeem{gas: 8_000_000}(address(usds), 35_000e18, type(uint256).max, stranger);
         }
-        assertEq(mod.reserve(address(usds)), r1, "each repeat paid the vault's shortfall again");
+        assertEq(mod.reserve(address(usds)), r0, "a refused exit paid the vault's shortfall");
+        assertEq(keccak256(abi.encode(mod.leg(1))), leg0, "a refused exit wrote to the leg");
+        assertEq(adapter.assets(), inVault, "no share was burned for a short payment");
     }
 
-    /// The vault's reserve still comes home: lowerYield(0) + anyone's rebalance (one pull); REOPEN lets exits pull again.
-    function test_L6_aRefusedVaultStillComesHomeAndReopenClearsIt() public {
+    /// P4: a vault that refused and pays again is used again at once: no halt to lift, no share to restore, no REOPEN.
+    function test_L6_aVaultThatPaysAgainNeedsNoAct() public {
         _mint(alice, address(usds), 40_000e18);
         mod.rebalance(address(usds));
         vault.setStuck(true);
-        vm.prank(stranger);
-        assertEq(mod.redeem{gas: 8_000_000}(address(usds), 35_000e18, type(uint256).max, stranger), 0);
-        assertTrue(mod.leg(1).halted);
-        vault.setStuck(false);
-        // an exit idle can serve is served from idle; the vault is not called
-        uint256 got = _redeem(alice, address(usds), 5_000e18);
-        assertGt(got, 4_900e18);
-        vm.prank(governor);
-        mod.lowerYield(1, 0);
-        mod.rebalance(address(usds));
-        assertEq(mod.leg(1).booked, 0, "everything came home in one pull");
-        _govern(abi.encode(REOPEN | 1));
+        vm.prank(alice);
+        vm.expectRevert(bytes("stuck"));
+        mod.redeem(address(usds), 35_000e18, 0, alice);
         assertFalse(mod.leg(1).halted);
+        assertEq(mod.leg(1).yieldBps, 7_500);
+        // an exit idle can serve is served from idle; the vault is not called
+        assertGt(_redeem(alice, address(usds), 5_000e18), 4_900e18);
+        vault.setStuck(false);
+        assertGt(_redeem(alice, address(usds), 30_000e18), 29_800e18, "the same exit lands once the vault pays");
+        assertTrue(mod.mintOpen(address(usds)));
+        assertEq(Gov.countOf(address(mod)), 0, "no governance act was needed");
     }
 
-    /// A REVIEW, FR3 (L6): the automatic cut to 0 did not drop a pending SET_YIELD of the leg (every instant tightening drops
-    /// the change that would undo it; `_report` drops only REOPEN). A SET_YIELD proposed before the refusal (here: a rate
-    /// change for the same vault), applied by a stranger after it, restored the share: the free repeat came back once per
-    /// apply. Fixed: the cut drops it (as `lowerYield(i, 0)`), so the stranger's apply finds nothing pending.
-    function test_FR_L6_pendingSetYieldRestoresTheCutShare() public {
-        _mint(alice, address(usds), 40_000e18);
-        usds.mint(address(mod), 10e18);
-        mod.rebalance(address(usds));
-        _propose(abi.encode(SET_YIELD | 1, address(adapter), uint16(7_500), uint16(2_500), uint128(10_000e18), uint16(2_500)));
-        vault.setShortBy(100e18);
-        vm.prank(stranger);
-        assertEq(mod.redeem{gas: 8_000_000}(address(usds), 35_000e18, type(uint256).max, stranger), 0);
-        assertEq(mod.leg(1).yieldBps, 0, "cut to 0");
-        uint256 r1 = mod.reserve(address(usds));
-        _pass(48 hours);
-        (, uint256 eta) = mod.pendingOf(SET_YIELD | 1);
-        assertEq(eta, 0, "the cut dropped the pending SET_YIELD");
-        assertEq(mod.leg(1).yieldBps, 0);
-        vm.prank(stranger);
-        try mod.applyPending(SET_YIELD | 1) {} catch {}
-        vm.prank(stranger);
-        try mod.redeem{gas: 8_000_000}(address(usds), 35_000e18, type(uint256).max, stranger) returns (uint256) {} catch {}
-        assertEq(mod.reserve(address(usds)), r1, "a stranger's apply of the pending SET_YIELD restored the share: the leg paid the shortfall again");
-    }
-
-    /// FR3: the automatic cut is announced as YieldSet (share 0, the leg's other fields unchanged), like `lowerYield`.
-    function test_FR_L6_automaticCutEmitsYieldSet() public {
-        _mint(alice, address(usds), 40_000e18);
-        mod.rebalance(address(usds));
-        vault.setStuck(true);
-        StableModule.Leg memory l = mod.leg(1);
-        vm.expectEmit(true, false, false, true, address(mod));
-        emit StableModule.YieldSet(1, l.adapter, 0, l.idleBps, l.idleFloor, l.maxYieldBps);
-        vm.prank(stranger);
-        assertEq(mod.redeem{gas: 8_000_000}(address(usds), 35_000e18, type(uint256).max, stranger), 0);
-    }
-
-    /// Fuzz FR3: whatever SET_YIELD for the leg was pending at the refusal (any share, any rate, the same vault),
-    /// a short pay or a refusal, and whoever applies whatever is pending at any time after: the cut share stays 0 and the
-    /// refused exit, repeated, never charges the leg again, until the Safe proposes anew after the cut.
-    function testFuzz_FR_L6_noPendingChangeRestoresTheCut(uint16 y, uint16 rate, bool short_, uint32 wait, bool reopenToo) public {
+    /// Fuzz (lesson 14): whatever SET_YIELD or REOPEN is queued, a short pay or a refusal, any wait, a stranger trying to land
+    /// what is queued (refused): the refused exit, repeated, never charges the leg and never marks it; the share stands.
+    function testFuzz_L6_noRefusalEverChargesOrMarksTheLeg(uint16 y, uint16 rate, bool short_, uint32 wait, bool reopenToo) public {
         _mint(alice, address(usds), 40_000e18);
         usds.mint(address(mod), 10e18);
         mod.rebalance(address(usds));
         y = uint16(bound(y, 1, 8_000));
         rate = uint16(bound(rate, 0, 2_500));
         _propose(abi.encode(SET_YIELD | 1, address(adapter), y, uint16(2_500), uint128(10_000e18), rate));
+        if (reopenToo) _propose(abi.encode(REOPEN | 1));
         if (short_) vault.setShortBy(100e18);
         else vault.setStuck(true);
-        vm.prank(stranger);
-        assertEq(mod.redeem{gas: 8_000_000}(address(usds), 35_000e18, type(uint256).max, stranger), 0);
-        assertEq(mod.leg(1).yieldBps, 0);
         uint256 r1 = mod.reserve(address(usds));
-        if (reopenToo) {
-            // the Safe's REOPEN alone does not restore the share (refused while the short pay left a shortfall)
-            vm.prank(governor);
-            try mod.propose(abi.encode(REOPEN | 1)) {} catch {}
-        }
+        bytes32 leg0 = keccak256(abi.encode(mod.leg(1)));
+        vm.prank(stranger);
+        (bool ok,) = address(mod).call{gas: 8_000_000}(abi.encodeCall(StableModule.redeem, (address(usds), 35_000e18, type(uint256).max, stranger)));
+        assertFalse(ok, "an exit the vault would not pay did not revert");
         _pass(bound(wait, 0, 10 days));
         vm.startPrank(stranger);
-        try mod.applyPending(SET_YIELD | 1) {} catch {}
-        try mod.applyPending(REOPEN | 1) {} catch {}
-        try mod.redeem{gas: 8_000_000}(address(usds), 35_000e18, type(uint256).max, stranger) returns (uint256) {} catch {}
+        (bool landedY,) = address(Gov.tlOf(address(mod))).call(abi.encodeCall(Timelock.execute, (Gov.idOf(address(mod), SET_YIELD | 1))));
+        (bool landedR,) = address(Gov.tlOf(address(mod))).call(abi.encodeCall(Timelock.execute, (Gov.idOf(address(mod), REOPEN | 1))));
+        assertFalse(landedY || landedR, "a stranger executed a queued change");
+        (ok,) = address(mod).call{gas: 8_000_000}(abi.encodeCall(StableModule.redeem, (address(usds), 35_000e18, type(uint256).max, stranger)));
+        assertFalse(ok);
         vm.stopPrank();
-        assertEq(mod.leg(1).yieldBps, 0, "a change pending at the refusal restored the share");
-        assertEq(mod.reserve(address(usds)), r1, "the refused exit charged the leg again");
+        assertEq(keccak256(abi.encode(mod.leg(1))), leg0, "a refusal marked the leg");
+        assertEq(mod.reserve(address(usds)), r1, "the refused exit charged the leg");
     }
 
     // ------------------------------------------------------------------ L7: a rate change closes the stretch at the old rate
@@ -238,16 +210,17 @@ contract AuditW7JudgeStableTest is StableBase {
         usds.mint(address(mod), 10e18);
         mod.rebalance(address(usds));
         mod.harvest(address(usds));
+        _pass(6 days);
         _propose(abi.encode(SET_YIELD | 1, address(adapter), uint16(7_500), uint16(2_500), uint128(10_000e18), uint16(5_000)));
-        _pass(14 days);
+        _pass(8 days);
         vault.accrue(vault.totalAssets() / 10); // +10%: far above either cap over 14 days
         uint256 b0 = mod.leg(1).booked;
         uint256 s = vm.snapshotState();
         mod.harvest(address(usds));
         uint256 alone = mod.leg(1).booked - b0;
         vm.revertToState(s);
+        Gov.execNotBy(stranger, address(mod), SET_YIELD | 1);
         vm.startPrank(stranger);
-        mod.applyPending(SET_YIELD | 1);
         mod.harvest(address(usds));
         vm.stopPrank();
         uint256 applied = mod.leg(1).booked - b0;
@@ -262,14 +235,14 @@ contract AuditW7JudgeStableTest is StableBase {
         _mint(alice, address(usds), 40_000e18);
         mod.rebalance(address(usds));
         mod.harvest(address(usds));
+        _pass(6 days); // the change is queued so that it lands 14 days after the last harvest, inside its 7-day window
         _propose(abi.encode(SET_YIELD | 1, address(adapter), uint16(7_500), uint16(2_500), uint128(10_000e18), uint16(5_000)));
-        _pass(14 days);
+        _pass(8 days);
         vault.accrue(vault.totalAssets() / 10);
         uint256 b0 = mod.leg(1).booked;
         uint256 dip = vault.totalAssets() / 5; // under booked for a block
         vault.lose(dip);
-        vm.prank(stranger);
-        mod.applyPending(SET_YIELD | 1);
+        Gov.execNotBy(stranger, address(mod), SET_YIELD | 1);
         vault.accrue(dip);
         uint256 rec = mod.harvest(address(usds));
         assertLe(rec, b0 * 2_000 * 14 days / (10_000 * 365 days), "the time before the raise was priced at the new rate");
@@ -312,26 +285,33 @@ contract AuditW7JudgeStableTest is StableBase {
         assertEq(mod.harvest(address(usds)), 0, "harvest reads it raw too (no revert)");
     }
 
-    // ------------------------------------------------------------------ L4: a vault's own lock (stated, listing rule)
+    // ------------------------------------------------------------------ L4: a vault's own lock
 
-    /// KNOWN (judge L4, stated): a vault whose withdraw a stranger's outer frame can make revert (a lock held across an
-    /// external call) is read as a refusal: the leg halts. No on-chain test tells it from a refusal; SET_YIELD's listing
-    /// rule excludes such vaults (the operator runbook, not public). Pinned: the halt is written, and nothing is lost.
-    function test_known_L4_lockedVaultReadsAsARefusal() public {
+    /// Judge L4 was KNOWN (a vault whose withdraw a stranger's outer frame can make revert, a lock held across an external
+    /// call, was read as a refusal and the leg halted). Stateless: the griefer's exit reverts with the vault's lock and
+    /// nothing is written. No listing rule is needed for this any more.
+    function test_L4_lockedVaultWritesNothing() public {
         W7LockVault lv = new W7LockVault(IERC20(address(usds)));
         usds.mint(address(this), 100_000_000e18);
         usds.approve(address(lv), type(uint256).max);
         lv.deposit(100_000_000e18, address(0xbeef));
         ERC4626Adapter la = new ERC4626Adapter(address(mod), IERC4626(address(lv)));
+        vm.prank(governor);
+        mod.lowerYield(1, 0);
         _govern(abi.encode(SET_YIELD | 1, address(la), uint16(7_500), uint16(2_500), uint128(10_000e18), uint16(2_000)));
         _mint(alice, address(usds), 40_000e18);
         mod.rebalance(address(usds));
         uint256 r = mod.reserve(address(usds));
+        bytes32 leg0 = keccak256(abi.encode(mod.leg(1)));
         W7Griefer gr = new W7Griefer();
+        vm.prank(alice);
+        usd.transfer(address(gr), 35_000e18); // the griefer even holds the imdUSD its exit needs
         vm.prank(stranger);
         lv.flash{gas: 9_000_000}(address(gr), abi.encodeCall(W7Griefer.go, (mod, address(usds))));
-        assertTrue(mod.leg(1).halted, "stated: the halt is written");
+        assertEq(keccak256(abi.encode(mod.leg(1))), leg0, "the locked vault's refusal was written");
+        assertFalse(mod.leg(1).halted);
         assertEq(mod.reserve(address(usds)), r, "nothing lost");
+        assertEq(usd.balanceOf(address(gr)), 35_000e18, "the griefer's exit reverted whole");
     }
 }
 
@@ -354,72 +334,10 @@ contract W7LockVault is ERC4626 {
     }
 }
 
-contract W7GasProbe {
-    function redeemErr(StableModule m, address s, uint256 amt, uint256 g) external returns (bytes4 sel) {
-        try m.redeem{gas: g}(s, amt, 0, address(this)) {}
-        catch (bytes memory e) {
-            if (e.length >= 4) sel = bytes4(e);
-        }
-    }
-}
-
 contract W7Griefer {
     function go(StableModule m, address s) external {
-        m.redeem(s, type(uint256).max, 0, address(this));
-    }
-}
-
-/// L5 (judge): PULL_GAS is measured where it matters, below the adapter. The repository's own D2 property at the band the
-/// judge found (an honest withdraw measured at the adapter under 4.9M), and the persisted fuzz counterexample.
-contract AuditW7JudgeStableGasTest is FixReviewD2StableGasTest {
-    /// An honest withdraw measured just under the 4.9M listing rule at the adapter (ample gas) is never starved into a halt:
-    /// at the lowest gas limit at which the exit does not revert `PullGas` (the module then holds exactly PULL_GAS at the pull,
-    /// the vault two levels down 63/64 of 63/64 of it) and just above. Found by search, so it holds under solc and Solar alike
-    /// (the judge measured the halt at a 5,044,000 limit for a 4.88M withdraw under solc).
-    function test_L5_noGasLimitStarvesAWithdrawUnderTheListingRule() public {
-        ERC4626Adapter a = adapter_();
-        heavy.setCost(0);
-        uint256 s0 = vm.snapshotState();
-        vm.prank(address(mod));
-        a.withdraw(10_000e18, address(mod));
-        uint256 overhead = vm.lastCallGas().gasTotalUsed;
-        vm.revertToState(s0);
-        heavy.setCost(4_899_000 - overhead);
-        vm.prank(address(mod));
-        a.withdraw(10_000e18, address(mod));
-        uint256 measured = vm.lastCallGas().gasTotalUsed;
-        vm.revertToState(s0);
-        heavy.setCost(4_899_000 - overhead);
-        assertLt(measured, 4_900_000, "setup: under the listing rule's 4.9M");
-        assertGt(measured, 4_880_000, "setup: at the top of it");
-        // The lowest gas limit at which the pull is tried with PULL_GAS (below it the exit reverts PullGas): monotonic in g.
-        W7GasProbe probe = new W7GasProbe();
-        (uint256 lo, uint256 hi) = (4_500_000, 6_500_000);
-        while (hi - lo > 200) {
-            uint256 mid = (lo + hi) / 2;
-            uint256 s = vm.snapshotState();
-            bytes4 e = probe.redeemErr(mod, address(usds), 20_000e18, mid);
-            vm.revertToState(s);
-            if (e == StableModule.PullGas.selector) lo = mid;
-            else hi = mid;
-        }
-        // From there up through the band in which the vault, two levels down, gets less than it needs (D2Caller holds no
-        // imdUSD, so only a halt completes: a paid exit reverts in its transferFrom, a starved one reverts PullGas).
-        for (uint256 g = hi - 1_000; g <= hi + 80_000; g += 1_000) {
-            uint256 s = vm.snapshotState();
-            caller.redeem(mod, address(usds), 20_000e18, g);
-            assertFalse(mod.leg(1).halted, "a gas limit starved an honest withdraw into a halt");
-            vm.revertToState(s);
-        }
-    }
-
-    /// The persisted counterexample of testFuzz_D2_honestHeavyVaultNeverHalts (cost 4,890,400, rebalance at 5.1M).
-    function test_L5_persistedCounterexample() public {
-        this.testFuzz_D2_honestHeavyVaultNeverHalts(1_793_390_400, 101_000_000, true);
-    }
-
-    function adapter_() internal view returns (ERC4626Adapter) {
-        return ERC4626Adapter(mod.leg(1).adapter);
+        IERC20(address(m.usd())).approve(address(m), type(uint256).max);
+        m.redeem(s, 35_000e18, 0, address(this)); // past idle: needs the (locked) vault
     }
 }
 
@@ -561,7 +479,7 @@ contract AuditW7JudgeStablePauseTest is Test {
             idleFloor: 10_000e18,
             maxYieldBps: 2_000
         });
-        mod = new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), address(this), legs);
+        mod = new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), Gov.tl(address(this)), legs);
         assertEq(address(mod), predicted);
         vm.warp(block.timestamp + 7 hours);
         stable.mint(alice, 100_000 ether);
@@ -572,36 +490,55 @@ contract AuditW7JudgeStablePauseTest is Test {
         mod.rebalance(address(stable)); // 75,000 into the vault
     }
 
-    /// Soundness (judge L3): a halt is written only when the vault broke its word. The issuer's pause makes the honest
-    /// vault's withdraw revert inside the token; a stranger with no imdUSD must not turn that into a standing halt.
+    function _state() internal view returns (bytes32) {
+        return keccak256(abi.encode(mod.leg(0), hub.outstanding(), hub.bad(), stable.balanceOf(address(mod)), usd.balanceOf(address(mod))));
+    }
+
+    /// Soundness (judge L3), stateless: the issuer's pause makes the honest vault's withdraw revert inside the token. An exit
+    /// that needs the vault reverts with the token's reason; nothing is written, and it lands again once the pause lifts.
     function test_L3_issuerPauseIsNotWrittenAsAVaultRefusal() public {
         assertTrue(mod.mintOpen(address(stable)));
+        bytes32 before = _state();
         stable.setPaused(true);
-        vm.prank(stranger);
-        (bool ok,) = address(mod).call{gas: 10_000_000}(
-            abi.encodeCall(StableModule.redeem, (address(stable), type(uint256).max, 0, stranger))
-        );
-        ok;
+        vm.prank(alice);
+        usd.approve(address(mod), type(uint256).max);
+        vm.prank(alice);
+        vm.expectRevert(bytes("paused"));
+        mod.redeem{gas: 10_000_000}(address(stable), 60_000 ether, 0, alice);
+        assertEq(_state(), before, "something was written");
         stable.setPaused(false);
         assertEq(adapter.liquid(), adapter.assets(), "the vault releases all it holds");
-        assertFalse(mod.leg(0).halted, "a halt was written although the vault did not break its word");
+        assertFalse(mod.leg(0).halted);
+        vm.prank(alice);
+        assertGt(mod.redeem(address(stable), 60_000 ether, 0, alice), 59_000 ether, "P4: lands again with no act");
     }
 
     /// Same through rebalance's withdraw branch.
     function test_L3_issuerPauseViaRebalanceIsNotWritten() public {
         mod.lowerYield(0, 0);
+        bytes32 before = _state();
         stable.setPaused(true);
         vm.prank(stranger);
-        try mod.rebalance{gas: 10_000_000}(address(stable)) {} catch {}
+        vm.expectRevert(bytes("paused"));
+        mod.rebalance{gas: 10_000_000}(address(stable));
+        assertEq(_state(), before);
         stable.setPaused(false);
-        assertFalse(mod.leg(0).halted, "a halt was written although the vault did not break its word");
+        mod.rebalance(address(stable));
+        assertEq(mod.leg(0).booked, 0);
     }
 
-    /// Control: a vault that really refuses while the token moves still halts the leg.
-    function test_L3_control_realRefusalStillHalts() public {
+    /// Was the control "a real refusal still halts": a vault that really refuses while the token moves is not written either.
+    function test_L3_realRefusalIsNotWrittenEither() public {
         vm.mockCallRevert(address(vault), abi.encodeWithSelector(IERC4626.withdraw.selector), "no");
-        vm.prank(stranger);
-        assertEq(mod.redeem{gas: 10_000_000}(address(stable), type(uint256).max, 0, stranger), 0);
-        assertTrue(mod.leg(0).halted);
+        bytes32 before = _state();
+        vm.prank(alice);
+        usd.approve(address(mod), type(uint256).max);
+        vm.prank(alice);
+        vm.expectRevert(bytes("no"));
+        mod.redeem{gas: 10_000_000}(address(stable), 60_000 ether, 0, alice);
+        assertEq(_state(), before);
+        assertFalse(mod.leg(0).halted);
+        vm.prank(alice);
+        assertGt(mod.redeem(address(stable), 20_000 ether, 0, alice), 19_000 ether, "an exit idle covers is paid");
     }
 }

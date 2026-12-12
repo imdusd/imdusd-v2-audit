@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LiquidatorCommon} from "../../../src/common/LiquidatorCommon.sol";
 import {HouseRig} from "../utils/HouseRig.sol";
 import {Liquidator} from "../../../src/house/Liquidator.sol";
 
@@ -43,7 +44,7 @@ contract AuditS12HouseMutantsTest is HouseRig {
     function test_standingBidIsTheLiquidatorsOwnCallOnly() public {
         uint256 a = _open(alice, SIMD, 2_000e18, 4_000e18, 0.05e18);
         vm.prank(stranger);
-        vm.expectRevert(Liquidator.NotSelf.selector);
+        vm.expectRevert(LiquidatorCommon.NotSelf.selector);
         liquidator.standingBid(a, SIMD, 1, 1, address(edge), stranger);
     }
 }

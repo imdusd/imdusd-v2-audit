@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LiquidatorCommon} from "../../src/common/LiquidatorCommon.sol";
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
+import {ParametersCommon} from "../../src/common/ParametersCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {System} from "../utils/System.sol";
@@ -11,6 +14,8 @@ import {LedgerBase} from "../../src/LedgerBase.sol";
 import {SavingsVault} from "../../src/SavingsVault.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 contract GoalFixAYRate {
     uint256 public rate = 1e18;
@@ -97,7 +102,7 @@ contract GoalFixATest is System {
 
     function _propose(bytes memory p) internal {
         vm.prank(governor);
-        params.propose(p);
+        Gov.tlOf(address(params)).queue(address(params), p);
     }
 
     function _proposeSkew(bytes32 ilk, uint64 skew) internal {
@@ -125,8 +130,7 @@ contract GoalFixATest is System {
         uint256 id = _pid(ETH, alice);
         assertTrue(_healthy(id), "healthy before the apply");
         uint256 v = params.riskVersion(ETH);
-        vm.prank(stranger);
-        params.applyPending(1);
+        Gov.execNotBy(stranger, address(params), 1);
         assertEq(params.riskVersion(ETH), v + 1, "a skew change is a new risk version");
         assertEq(params.boundRisk(ETH, v).skew, 0.05e18, "the open position stays on the old skew");
         assertTrue(_healthy(id), "P1: not liquidatable in the applying block");
@@ -150,9 +154,9 @@ contract GoalFixATest is System {
         med.set(2000e18);
         spot.set(1700e18); // 15% apart
         uint256 id = _pid(ETH, alice);
+        Gov.execNotBy(dave, address(params), 1);
         vm.startPrank(dave);
-        params.applyPending(1);
-        vm.expectRevert(Liquidator.Healthy.selector);
+        vm.expectRevert(LiquidatorCommon.Healthy.selector);
         liquidator.liquidate(id);
         vm.stopPrank();
     }
@@ -163,7 +167,7 @@ contract GoalFixATest is System {
         _proposeSkew(ETH, 0.25e18);
         _skip(48 hours);
         _refresh();
-        params.applyPending(1);
+        Gov.exec(address(params), 1);
         _adjust(alice, ETH, 0, 400e18, 0.05e18); // 13,400+: still healthy at 2000 / 2000
         uint256 id = _pid(ETH, alice);
         assertEq(ledger.position(id).version, params.riskVersion(ETH), "rebound to the newest");
@@ -179,7 +183,7 @@ contract GoalFixATest is System {
         _proposeSkew(ETH, 0.25e18);
         _skip(48 hours);
         _refresh();
-        params.applyPending(1);
+        Gov.exec(address(params), 1);
         med.set(1800e18);
         spot.set(1700e18);
         uint256 id = _pid(ETH, alice);
@@ -197,7 +201,7 @@ contract GoalFixATest is System {
         _proposeSkew(ETH, 0.01e18);
         _skip(48 hours);
         _refresh();
-        params.applyPending(1);
+        Gov.exec(address(params), 1);
         assertEq(params.boundRisk(ETH, v).skew, 0.01e18, "a kinder change binds old positions at once");
         spot.set(1880e18); // 6% apart: past both skews, low = median either way
         assertTrue(_healthy(_pid(ETH, alice)));
@@ -217,8 +221,8 @@ contract GoalFixATest is System {
         _skip(48 hours);
         med.set(2000e18);
         spot.set(1700e18);
-        params.applyPending(1);
-        ParametersBase.LiqRisk memory b = params.boundRisk(ETH, v);
+        Gov.exec(address(params), 1);
+        ParametersCommon.LiqRisk memory b = params.boundRisk(ETH, v);
         assertEq(b.skew, 0.05e18);
         assertEq(b.mat, 1.4e18);
         assertEq(params.boundRisk(ETH, v + 1).bindAt, block.timestamp + params.RISK_GRACE());
@@ -241,8 +245,7 @@ contract GoalFixATest is System {
         uint256 id = _pid(YLD, alice);
         bool ok = _healthy(id);
         vm.assume(ok);
-        vm.prank(stranger);
-        params.applyPending(1);
+        Gov.execNotBy(stranger, address(params), 1);
         assertTrue(_healthy(id), "P1: the fee raise did not flip the position in the applying block");
         // the yield since the mark, at the old fee (0): the whole worth of the yield shares pays the debt
         uint256 before = ledger.debtOf(id);
@@ -263,7 +266,7 @@ contract GoalFixATest is System {
         _propose(abi.encode(params.SET_RISK(), YLD, r));
         _skip(48 hours);
         _refresh();
-        params.applyPending(1);
+        Gov.exec(address(params), 1);
         _skip(params.RISK_GRACE());
         _refresh();
         yrate.set(1.2e18);
@@ -296,8 +299,7 @@ contract GoalFixATest is System {
         (uint256 r0, uint256 s0,, uint256 paid0) = liquidator.liquidate(id, 0, type(uint256).max);
         vm.revertToState(snap);
         assertGt(paid0, 0);
-        vm.prank(stranger);
-        params.applyPending(1);
+        Gov.execNotBy(stranger, address(params), 1);
         uint256 snap2 = vm.snapshotState();
         vm.prank(dave);
         (, uint256 s1,, uint256 paid1) = liquidator.liquidate(id, 0, type(uint256).max);
@@ -305,7 +307,7 @@ contract GoalFixATest is System {
         assertLt(paid1, paid0, "unguarded, the payer is charged the change");
         vm.revertToState(snap2);
         vm.prank(dave);
-        vm.expectPartialRevert(Liquidator.PaidTooLow.selector);
+        vm.expectPartialRevert(LiquidatorCommon.PaidTooLow.selector);
         liquidator.liquidate(id, paid0, r0);
     }
 
@@ -325,8 +327,7 @@ contract GoalFixATest is System {
         (uint256 r0, uint256 s0,,) = liquidator.liquidate(id, 0, type(uint256).max);
         vm.revertToState(snap);
         assertLt(r0, ledger.debtOf(id), "quoted: a partial");
-        vm.prank(stranger);
-        params.applyPending(22);
+        Gov.execNotBy(stranger, address(params), 22);
         snap = vm.snapshotState();
         vm.prank(dave);
         (uint256 r1, uint256 s1,,) = liquidator.liquidate(id, 0, r0);
@@ -337,7 +338,7 @@ contract GoalFixATest is System {
         _refresh();
         tfeed.set(1390e18);
         vm.prank(dave);
-        vm.expectPartialRevert(Liquidator.RepaidTooHigh.selector);
+        vm.expectPartialRevert(LiquidatorCommon.RepaidTooHigh.selector);
         liquidator.liquidate(id, 0, r0); // a full close now: bounded by maxRepaid
         vm.prank(dave);
         (uint256 r2,,,) = liquidator.liquidate(id, 0, type(uint256).max);
@@ -352,13 +353,13 @@ contract GoalFixATest is System {
         assertEq(params.boundRisk(TGT, v).buffer, 0.2e18, "genesis buffer in the record");
         _propose(abi.encode(params.SET_TARGET(), TGT, uint64(0.1e18)));
         _skip(48 hours);
-        params.applyPending(22);
+        Gov.exec(address(params), 22);
         assertEq(params.boundRisk(TGT, v).buffer, 0.1e18, "a smaller buffer takes less: at once");
         ParametersBase.Risk memory r = params.storedRisk(TGT);
         r.dust = 200e18;
         _propose(abi.encode(params.SET_RISK(), TGT, r));
         _skip(48 hours);
-        params.applyPending(1);
+        Gov.exec(address(params), 1);
         assertEq(params.boundRisk(TGT, v).dust, 100e18, "a dust raise waits the grace");
         assertEq(params.boundRisk(TGT, v).buffer, 0.1e18);
         _skip(params.RISK_GRACE());
@@ -378,12 +379,11 @@ contract GoalFixATest is System {
         _propose(abi.encode(params.SET_RISK(), ETH, r));
         _skip(48 hours);
         _refresh();
-        vm.prank(stranger);
-        params.applyPending(1);
+        Gov.execNotBy(stranger, address(params), 1);
         assertEq(ledger.position(_pid(ETH, alice)).rate, 0.01e18, "the apply touches no position");
         Adjust memory a = Adjust(100e18, 10_000e18, 0.01e18, 0, 0, false, type(uint256).max, address(0));
         vm.prank(dave);
-        vm.expectRevert(LedgerBase.RateOutOfRange.selector);
+        vm.expectRevert(LedgerCommon.RateOutOfRange.selector);
         ledger.open(ETH, 0, a); // a newcomer under the floor is refused
         _adjust(alice, ETH, 0, 400_000e18, 0.01e18);
         assertEq(ledger.position(_pid(ETH, alice)).rate, 0.2e18, "P: the new debt is at the floor in force");
@@ -430,11 +430,11 @@ contract GoalFixASavingsTest is System {
         ledger.accrue(ETH);
         bytes memory pl = abi.encode(params.SET_SAVINGS_SHARE(), uint64(0.2e18));
         vm.prank(governor);
-        params.propose(pl);
-        _skip(10 days); // interest accrues at 10% to savers for these 10 days (the window is 14 days past the ETA)
+        Gov.tlOf(address(params)).queue(address(params), pl);
+        _skip(8 days); // interest accrues at 10% to savers for these 8 days (the Timelock window is 7 days past the ETA)
         uint256 s0 = usd.balanceOf(address(savings));
         uint256 t0 = usd.balanceOf(address(treasury));
-        params.applyPending(5);
+        Gov.exec(address(params), 5);
         uint256 toSavers = usd.balanceOf(address(savings)) - s0;
         uint256 toTreasury = usd.balanceOf(address(treasury)) - t0;
         assertGt(toTreasury, 0, "the apply accrued first");

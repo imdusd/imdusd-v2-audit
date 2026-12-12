@@ -4,6 +4,7 @@ pragma solidity 0.8.38;
 import {StockOracleBase} from "../utils/StockOracleBase.sol";
 import {StockOracle} from "../../src/stocks/StockOracle.sol";
 import {MarketCalendar2} from "../../src/stocks/MarketCalendar2.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Goal audit (job 92cb2435, snapshot ff1c192): the stock oracle and its calendar. Each finding's proof
 /// (the goal job's items 0039-0041) as a regression that fails before the fix and passes after,
@@ -217,9 +218,9 @@ contract AuditGoalStocksTest is StockOracleBase {
         e[0] = uint64(fromDay << 32 | off);
         uint256 kept_ = cal.keptOffsets(); // goal audit GLP-5: SET_OFFSETS names the kept entries
         vm.prank(governor);
-        cal.propose(abi.encode(SET_OFFSETS, kept_, e));
+        Gov.tlOf(address(cal)).queue(address(cal), abi.encode(SET_OFFSETS, kept_, e));
         _at(vm.getBlockTimestamp() + 48 hours);
-        cal.applyPending();
+        Gov.exec(address(cal));
     }
 
     /// The proof: a 5 h -> 4 h step from a Tuesday overlaps Monday's and Tuesday's windows by an hour, counted twice.
@@ -254,9 +255,9 @@ contract AuditGoalStocksTest is StockOracleBase {
         }
         uint256 kept_ = cal.keptOffsets(); // goal audit GLP-5: SET_OFFSETS names the kept entries
         vm.prank(governor);
-        cal.propose(abi.encode(SET_OFFSETS, kept_, e));
+        Gov.tlOf(address(cal)).queue(address(cal), abi.encode(SET_OFFSETS, kept_, e));
         _at(vm.getBlockTimestamp() + 48 hours);
-        cal.applyPending();
+        Gov.exec(address(cal));
         uint256 a = d0 * 1 days + (z >> 80) % 20 days;
         uint256 b = a + (z >> 120) % (cal.MAX_SPAN() + 1);
         uint256 c = a + (b - a) * ((z >> 160) % 101) / 100;

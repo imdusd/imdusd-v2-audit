@@ -12,6 +12,7 @@ import {ParametersBase} from "../../../src/house/ParametersBase.sol";
 import {MinterHub} from "../../../src/hub/MinterHub.sol";
 import {ImdUSD} from "../../../src/ImdUSD.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 /// @notice Random house actions, hub freezes and governance orders. Properties are checked after every
 /// action from the hub's own counters and recorded, not reverted, so a hollow `fail_on_revert = false` run cannot hide them:
@@ -189,19 +190,18 @@ contract HouseHandler is Test {
                 ParametersBase.Risk memory r = params.storedRisk(ilks[x % 2]);
                 r.rateFloor = uint64(bound(x, 0.01e18, 0.3e18));
                 vm.prank(governor);
-                try params.propose(abi.encode(params.SET_RISK(), ilks[x % 2], r)) {} catch {}
+                try Gov.tlOf(address(params)).queue(address(params), abi.encode(params.SET_RISK(), ilks[x % 2], r)) {} catch {}
                 vm.warp(vm.getBlockTimestamp() + 48 hours);
                 _fresh();
-                try params.applyPending() {} catch {}
+                Gov.asGov(address(params)); try Gov.tlOf(address(params)).execute(Gov.idOf(address(params))) {} catch {}
                 ++okGov;
                 return;
             }
             vm.prank(governor);
-            try hub.propose(p) {} catch {}
+            try Gov.tlOf(address(hub)).queue(address(hub), p) {} catch {}
             vm.warp(vm.getBlockTimestamp() + 48 hours);
             _fresh();
-            vm.prank(stranger);
-            try hub.applyPending(kind) {} catch {}
+            Gov.asGov(address(hub)); try Gov.tlOf(address(hub)).execute(Gov.idOf(address(hub), kind)) {} catch {}
         }
         ++okGov;
     }

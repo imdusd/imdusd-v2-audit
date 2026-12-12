@@ -14,10 +14,10 @@ import {BalanceDelta} from "v4-core/src/types/BalanceDelta.sol";
 import {ModifyLiquidityParams, SwapParams} from "v4-core/src/types/PoolOperation.sol";
 import {TickMath} from "v4-core/src/libraries/TickMath.sol";
 import {StateLibrary} from "v4-core/src/libraries/StateLibrary.sol";
-import {PegRouter} from "../utils/PegSystem.sol";
+import {PegRouter} from "../../utils/PegSystem.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {DepthSampler} from "../../../src/house/feeds/DepthSampler.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 
 /// @notice DepthSampler against a local v4 PoolManager (fee 0, so a swap to the band edge pays out exactly the depth).
 /// A volatile token X (18 dec, $2,000) against a stablecoin S (6 dec, $1, no feed). Both token orders.

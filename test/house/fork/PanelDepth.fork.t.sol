@@ -21,7 +21,7 @@ import {LivePoolPrice} from "../../../src/house/feeds/LivePoolPrice.sol";
 import {ProvenPoolPrice} from "../../../src/house/feeds/ProvenPoolPrice.sol";
 import {ProvenPoolFixture as F} from "../fixtures/ProvenPoolFixture.sol";
 import {ProductFeed} from "../../../src/house/feeds/ProductFeed.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {DeployTypes, MainnetConfig} from "../../../script/house/DeployConfig.sol";
 
 /// @dev A feed a warp keeps fresh (Chainlink would read stale after vm.warp).

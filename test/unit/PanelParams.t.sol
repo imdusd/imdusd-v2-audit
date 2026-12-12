@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LiquidatorCommon} from "../../src/common/LiquidatorCommon.sol";
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
+import {ParametersCommon} from "../../src/common/ParametersCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {ParametersBase} from "../../src/ParametersBase.sol";
 import {LedgerBase} from "../../src/LedgerBase.sol";
 import {Liquidator} from "../../src/Liquidator.sol";
-import {GovernedByKind} from "../../src/GovernedByKind.sol";
+import {Governed} from "../../src/Governed.sol";
 import {IFeed} from "../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 /// @notice Parameters / governance: regression tests moved from the 2026-11 internal review's PoCs. Each failed before
 /// the fix.
@@ -88,7 +93,7 @@ contract PanelParamsTest is System {
 
     function _propose(bytes memory payload) internal {
         vm.prank(governor);
-        params.propose(payload);
+        Gov.tlOf(address(params)).queue(address(params), payload);
     }
 
     function _setRisk(bytes32 ilk, uint64 mat, uint64 chop) internal view returns (bytes memory) {
@@ -101,7 +106,7 @@ contract PanelParamsTest is System {
     function _applyRiskIn48h(bytes memory payload) internal {
         _propose(payload);
         _skip(48 hours);
-        params.applyPending(params.SET_RISK());
+        Gov.exec(address(params), params.SET_RISK());
     }
 
     // ================================================================ RISK_GRACE bypass
@@ -116,12 +121,12 @@ contract PanelParamsTest is System {
         items[1] = _setRisk(ETH, 1.6e18, 0.2e18);
         _propose(abi.encode(params.BATCH(), items));
         _skip(48 hours);
-        params.applyPending(params.BATCH());
+        Gov.exec(address(params), params.BATCH());
         (uint256 mat, uint256 chop) = params.liqRisk(ETH, 0);
         assertEq(mat, 1.4e18, "v0 keeps 140% for the grace");
         assertEq(chop, 0.1e18);
         vm.prank(bob);
-        vm.expectRevert(Liquidator.Healthy.selector);
+        vm.expectRevert(LiquidatorCommon.Healthy.selector);
         liquidator.liquidate(_pid(ETH, alice));
         // After the grace the milder item (the newest) is what binds, never the harsh 300% one.
         _skip(7 days);
@@ -141,7 +146,7 @@ contract PanelParamsTest is System {
         (uint256 mat,) = params.liqRisk(ETH, 0);
         assertEq(mat, 1.4e18, "v0 still on 140%");
         vm.prank(bob);
-        vm.expectRevert(Liquidator.Healthy.selector);
+        vm.expectRevert(LiquidatorCommon.Healthy.selector);
         liquidator.liquidate(_pid(ETH, alice));
         // At v1's old bindAt the superseded 160% does not bind for v0 positions.
         vm.warp(v1Bind + 1);
@@ -175,17 +180,17 @@ contract PanelParamsTest is System {
         r.line = 0;
         r.dust = type(uint128).max;
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, ETH, r)); // the PoC's payload
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, ETH, r)); // the PoC's payload
         r.dust = 5_000e18; // = MAX_DUST: inside the source bound, but 50x the dust in force in one step
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, ETH, r));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, ETH, r));
         r = params.storedRisk(ETH);
         r.dust = r.dust * 2; // a doubling is allowed
         _propose(abi.encode(k, ETH, r));
         _skip(48 hours);
-        params.applyPending(k);
+        Gov.exec(address(params), k);
         _ethTo(1850e18);
         uint256 id = _pid(ETH, alice);
         assertLt(ledger.liquidationNeed(id, 1850e18), ledger.debtOf(id), "liquidation stays partial");
@@ -203,14 +208,14 @@ contract PanelParamsTest is System {
         uint8 k = params.SET_RISK();
         _propose(abi.encode(k, ETH, r));
         _skip(24 hours);
+        Gov.clear(address(params));
         vm.prank(governor);
         params.lowerLine(ETH, 0);
         _skip(24 hours);
-        vm.prank(stranger);
-        vm.expectRevert(GovernedByKind.NothingPending.selector);
-        params.applyPending(k);
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Gov.exec(address(params), k);
         assertEq(params.risk(ETH).line, 0, "still frozen");
-        vm.expectRevert(LedgerBase.CeilingExceeded.selector);
+        vm.expectRevert(LedgerCommon.CeilingExceeded.selector);
         this.adjustAs(bob, 10e18, 5_000e18);
     }
 
@@ -219,12 +224,12 @@ contract PanelParamsTest is System {
         uint8 k = params.SET_CAP();
         _propose(abi.encode(k, ETH, uint256(4500e18)));
         _skip(24 hours);
+        Gov.clear(address(params));
         vm.prank(governor);
         params.lowerCap(ETH, 2300e18);
         _skip(24 hours);
-        vm.prank(stranger);
-        vm.expectRevert(GovernedByKind.NothingPending.selector);
-        params.applyPending(k);
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Gov.exec(address(params), k);
         assertEq(params.cap(ETH), 2300e18);
     }
 
@@ -235,12 +240,12 @@ contract PanelParamsTest is System {
         items[1] = abi.encode(params.SET_UNBACKED_BRAKE(), uint64(0.02e18)); // was kind 14 (retired)
         _propose(abi.encode(params.BATCH(), items));
         vm.prank(governor);
-        params.lowerLine(ETH, 1); // another type: the batch stays
-        assertEq(params.pendingKinds(), uint256(1) << params.BATCH());
+        params.lowerLine(ETH, 1); // an instant lower drops nothing (the structure pass): the batch stays
+        assertEq(Gov.kinds(address(params)), uint256(1) << params.BATCH());
+        Gov.clear(address(params));
         vm.prank(governor);
-        params.lowerLine(NHI, 1); // the batch carries SET_RISK on NHI: cancelled
-        assertEq(params.pendingKinds(), 0);
-        assertEq(params.locked(), 0);
+        params.lowerLine(NHI, 1); // the Safe's batch [timelock.cancelAll(params), lowerLine]: withdrawn
+        assertEq(Gov.kinds(address(params)), 0);
     }
 
     /// Every other instant lower cancels its field's pending raise.
@@ -248,9 +253,10 @@ contract PanelParamsTest is System {
         // (Day 1: the keeper cap and its instant lower are retired; the hub's caps have their own, test/unit/MinterHub*.)
         // unbacked brake (genesis 1%)
         _propose(abi.encode(params.SET_UNBACKED_BRAKE(), uint64(0.02e18)));
+        Gov.clear(address(params));
         vm.prank(governor);
         params.lowerUnbackedBrake(0.005e18);
-        assertEq(params.pendingKinds(), 0, "SET_UNBACKED_BRAKE cancelled");
+        assertEq(Gov.kinds(address(params)), 0, "SET_UNBACKED_BRAKE cancelled");
     }
 
     // ================================================================ the cap (Parameters part)
@@ -263,15 +269,15 @@ contract PanelParamsTest is System {
         params.lowerCap(ETH, 500e18); // ETH at $2,000
         uint8 k = params.SET_CAP();
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, ETH, uint256(2001e18))); // above 2x and above the low
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, ETH, uint256(2001e18))); // above 2x and above the low
         _propose(abi.encode(k, ETH, uint256(2000e18))); // 4x, = the live low: allowed
         _skip(48 hours);
         _ethTo(1500e18); // the low fell in the window: 2,000 > max(2 x 500, 1,500) at apply
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.applyPending(k);
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.exec(address(params), k);
         _ethTo(2000e18);
-        params.applyPending(k);
+        Gov.exec(address(params), k);
         assertEq(params.cap(ETH), 2000e18);
     }
 
@@ -280,7 +286,7 @@ contract PanelParamsTest is System {
         vm.prank(governor);
         params.lowerCap(ETH, 2_000e18); // the first cap: any non-zero figure (goal audit GIA-1: the guard reads no price)
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
         params.lowerCap(ETH, 19e18); // < the $2,000 cap standing / 100
         vm.prank(governor);
         params.lowerCap(ETH, 20e18);

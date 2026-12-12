@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../../src/common/LedgerCommon.sol";
 import {HouseRig} from "../utils/HouseRig.sol";
 import {LedgerBase} from "../../../src/house/LedgerBase.sol";
 import {MinterHub} from "../../../src/hub/MinterHub.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 /// A review before wave 6.
 /// Property: a house loss the pooled hub reserve pays stays counted against the house row as `covered`: inside used (no
@@ -61,7 +63,7 @@ contract AuditW6HouseCoveredTest is HouseRig {
         assertEq(hub.unbacked(), 0, "not unbacked supply: the reserve burned imdUSD for it");
         assertEq(_houseBad(), burned, "lossOf reads what the house still owes");
         simdFeed.set(5e18);
-        vm.expectPartialRevert(LedgerBase.Braked.selector);
+        vm.expectPartialRevert(LedgerCommon.Braked.selector);
         this.openAs(dave, 2_000e18, 1_000e18); // the house brake stays on: no lending until it is paid back or released
     }
 
@@ -87,17 +89,17 @@ contract AuditW6HouseCoveredTest is HouseRig {
         (uint256 burned,) = _lossWithReserve();
         bytes memory p = abi.encode(uint8(RELEASE_COVERED | uint8(houseRow)), uint128(burned));
         vm.prank(governor);
-        hub.propose(p);
+        Gov.tlOf(address(hub)).queue(address(hub), p);
         _fund(stranger, burned / 2);
         vm.startPrank(stranger);
         usd.approve(address(hub), burned / 2);
         hub.repayReserve(houseRow, burned / 2);
         vm.stopPrank();
         vm.expectPartialRevert(bytes4(keccak256("TooEarly(uint256)"))); // RELEASE_COVERED waits 48 h
-        hub.applyPending(uint8(RELEASE_COVERED | uint8(houseRow)));
+        Gov.exec(address(hub), uint8(RELEASE_COVERED | uint8(houseRow)));
         _skip(48 hours);
         uint256 used = _houseUsed();
-        hub.applyPending(uint8(RELEASE_COVERED | uint8(houseRow)));
+        Gov.exec(address(hub), uint8(RELEASE_COVERED | uint8(houseRow)));
         assertEq(_covered(), 0);
         assertEq(_houseUsed(), used - (burned - burned / 2), "only what was still covered is released");
         simdFeed.set(5e18);
@@ -108,7 +110,7 @@ contract AuditW6HouseCoveredTest is HouseRig {
     function test_releaseNeedsCoveredLoss() public {
         vm.prank(governor);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(RELEASE_COVERED | uint8(houseRow)), uint128(1e18)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(RELEASE_COVERED | uint8(houseRow)), uint128(1e18)));
     }
 
     function openAs(address u, uint256 coll, uint256 debt) external {

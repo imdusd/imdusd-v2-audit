@@ -5,29 +5,53 @@ import {Test} from "forge-std/Test.sol";
 
 /// Found by an internal review
 /// PROPERTY: each delegatecall pair shares ONE storage layout: the host and its module (core and house: Ledger /
-/// LedgerSettlement, Parameters / ParametersRules) each inherit exactly the same single base and declare no state variable
-/// of their own (only constants and immutables, which take no slot), so every slot means the same thing on both sides. A
+/// LedgerSettlement, Parameters / ParametersRules) each inherit exactly the same single STATEFUL base; what else they inherit
+/// (the shared code in src/common, structure pass: one Ledger) and they themselves declare no state variable (only constants
+/// and immutables, which take no slot), so every slot means the same thing on both sides. A
 /// source scan, read-only (fs_permissions ./src): a state variable added to either side, or a different `is` list, fails
 /// here. The same check against the compiler's own layouts runs before a launch plan (deploy/mainnet/layout.py, launch.sh).
 contract AuditD1LayoutTest is Test {
     string[5] internal SKIP = ["function", "event", "error", "modifier", "using"];
 
     function test_delegatecallPairsShareOneLayout() public {
-        _pair("src/Ledger.sol", "Ledger", "src/LedgerSettlement.sol", "LedgerSettlement", "LedgerBase");
-        _pair("src/Parameters.sol", "Parameters", "src/ParametersRules.sol", "ParametersRules", "ParametersBase");
-        _pair("src/house/Ledger.sol", "Ledger", "src/house/LedgerSettlement.sol", "LedgerSettlement", "LedgerBase");
-        _pair("src/house/Parameters.sol", "Parameters", "src/house/ParametersRules.sol", "ParametersRules", "ParametersBase");
+        _pair(
+            "src/Ledger.sol", "Ledger", "src/LedgerSettlement.sol", "LedgerSettlement",
+            "LedgerBase", ", LedgerActions", ", SettlementCommon"
+        );
+        _pair(
+            "src/Parameters.sol", "Parameters", "src/ParametersRules.sol", "ParametersRules",
+            "ParametersBase", ", ParametersActions", ", ParametersRulesCommon"
+        );
+        _pair(
+            "src/house/Ledger.sol", "Ledger", "src/house/LedgerSettlement.sol", "LedgerSettlement",
+            "LedgerBase", ", LedgerActions", ", SettlementCommon"
+        );
+        _pair(
+            "src/house/Parameters.sol", "Parameters", "src/house/ParametersRules.sol", "ParametersRules",
+            "ParametersBase", ", ParametersActions", ", ParametersRulesCommon"
+        );
+        // the shared code beside the stateful base: no state
+        assertEq(_stateVars(vm.readFile("src/common/ParametersActions.sol"), "ParametersActions"), 0);
+        assertEq(_stateVars(vm.readFile("src/common/ParametersRulesCommon.sol"), "ParametersRulesCommon"), 0);
+        assertEq(_stateVars(vm.readFile("src/common/LedgerActions.sol"), "LedgerActions"), 0);
+        assertEq(_stateVars(vm.readFile("src/common/SettlementCommon.sol"), "SettlementCommon"), 0);
     }
 
     /// The scan is not hollow: it finds the state variables the bases do declare.
     function test_scanSeesStateVariables() public {
-        assertGt(_stateVars(vm.readFile("src/LedgerBase.sol"), "LedgerBase"), 3);
+        assertGt(_stateVars(vm.readFile("src/common/LedgerCommon.sol"), "LedgerCommon"), 3);
+        assertGt(_stateVars(vm.readFile("src/house/LedgerBase.sol"), "LedgerBase"), 3);
         assertGt(_stateVars(vm.readFile("src/house/ParametersBase.sol"), "ParametersBase"), 3);
+        assertGt(_stateVars(vm.readFile("src/common/ParametersCommon.sol"), "ParametersCommon"), 3);
     }
 
-    function _pair(string memory a, string memory ca, string memory b, string memory cb, string memory base) internal {
-        _side(a, ca, base);
-        _side(b, cb, base);
+    /// `base`: the one stateful base of both; `xa`, `xb`: the stateless shared code each side adds.
+    function _pair(
+        string memory a, string memory ca, string memory b, string memory cb,
+        string memory base, string memory xa, string memory xb
+    ) internal {
+        _side(a, ca, string.concat(base, xa));
+        _side(b, cb, string.concat(base, xb));
     }
 
     function _side(string memory path, string memory name, string memory base) internal {

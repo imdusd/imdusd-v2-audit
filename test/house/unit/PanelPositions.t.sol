@@ -5,10 +5,10 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
-import {PositionNFT} from "../../../src/house/PositionNFT.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {PositionNFT} from "../../../src/PositionNFT.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";
-import {RateManager, IManagedLedger} from "../../../src/house/managers/RateManager.sol";
+import {RateManager, IManagedLedger} from "../../../src/managers/RateManager.sol";
 
 /// @notice Regressions from the 2026-11 internal review: bumpNonce cancels the whole queue, and grants and
 /// RateManager membership never come back when a position returns to an earlier owner.

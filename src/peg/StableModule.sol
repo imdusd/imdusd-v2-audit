@@ -4,7 +4,7 @@ pragma solidity 0.8.38;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
-import {GovernedByKind} from "../GovernedByKind.sol";
+import {Governed} from "../Governed.sol";
 import {TransientReentrancyGuard} from "../TransientReentrancyGuard.sol";
 import {IMinterHub} from "../hub/IMinterHub.sol";
 import {IStableModule, IYieldAdapter} from "./IStableModule.sol";
@@ -45,18 +45,34 @@ interface IDecimals8 {
 /// BAND. `poke` (anyone) closes minting when it sees the answer out of band, stale or unreadable, or the balance frozen;
 /// it reopens only after `poke` has seen it good for `reopenDelay`. A mint also checks the answer itself.
 ///
-/// YIELD. `rebalance` (anyone) moves idle <-> the leg's adapter toward: in the vault at most `yieldBps` of R, idle at
-/// least max(`idleBps` of R, the first `idleFloor`). An exit takes idle first and pulls from the vault in the same call;
-/// if the vault does not release, the exit is priced on what is liquid (the fee reaches feeMax as that empties). A gain
-/// is recognised by `harvest` under a rate cap; a fall counts at once. If R < minted (vault loss), mints close, the exit
-/// fee is feeMax, and `poke` reports the shortfall to the hub. A freeze cannot be measured on chain: the Safe reports it.
+/// YIELD, STATELESS. `rebalance` (anyone) moves
+/// idle <-> the leg's adapter toward: in the vault at most `yieldBps` of R, idle at least max(`idleBps` of R, the first
+/// `idleFloor`). An exit pays from idle first and takes only the rest from the vault, in the same call. THE MODULE NEVER
+/// DIAGNOSES A VAULT: a vault call that fails (reverts, runs out of gas, pays less than asked) reverts THAT transaction and
+/// nothing is recorded: no halt, no refusal state, no share cut, no reopening, no act of the Safe. The next call simply tries
+/// again, so a vault that recovers is used again by itself. While a vault does not pay, exits up to the idle balance go on
+/// (they never call it) and a larger one reverts; the caller asks for less. The vault's part of the reserve is read fresh on
+/// every call as min(`booked`, what the adapter says its shares redeem for), 0 if the read fails (the two reads get VIEW_GAS
+/// each, and a call cannot both starve them and finish): a vault that cannot be read backs nothing, so mints close by the
+/// per-call R >= minted check while that lasts, unless idle alone covers the outstanding. A gain is recognised by `harvest`
+/// under a rate cap; a fall counts at once.
+/// A VAULT BROKEN FOR GOOD: what the module put in stays `booked` and exits stay limited to idle. The Safe changes the
+/// yield source by SET_YIELD (48 h), which never calls or reads the old vault: to another adapter only once nothing is
+/// booked but dust under one unit of the stable (anyone's `rebalance` after `lowerYield(i, 0)` brings a paying vault home);
+/// to NO adapter (address 0) it DROPS the record of what is still booked (only once the share is 0): the stranded shares stay with the old adapter, which nothing in
+/// this contract calls again, the reserve stops counting them at that instant, and a shortfall this opens is the Safe's to
+/// report (`reportLoss`). Nobody is paid from a dropped position, so nobody is paid twice.
+/// LOSS. `poke` reports to the hub only the shortfall that stands even with the vault worth everything booked
+/// ((idle + booked) under `minted`: it reads no vault). A vault loss or an issuer freeze cannot be measured here without
+/// trusting the vault's or the issuer's word: the Safe reports it. While R < minted, mints are closed and the exit fee is
+/// feeMax (both read per call, nothing stored).
 ///
-/// GOVERNANCE (GovernedByKind: 48 h, one slot per kind and leg). 48 h: a new leg, caps, the curve, the vault and its
-/// shares, the band and its feed, reopening, relisting a stable over a dead leg. At once, never reverting, each dropping
-/// the pending change it would fight: `close`, `lowerCaps`, `lowerYield`, `reportLoss`, `abandonVault` (drop the vault it
-/// names, one that will not answer or pay, without calling it). A vault that breaks its word has its share cut to 0. Anyone: `recover` (pull what an abandoned vault releases back to idle). Not possible for anyone: pausing exits, an exit fee above 1%, moving
+/// GOVERNANCE (src/Governed.sol: queued in the chain's Timelock, 48 h, executed by the Safe only). 48 h: a new leg, caps,
+/// the curve, the vault and its shares, the band and its feed, reopening, relisting a stable over a dead leg. At once,
+/// never reverting, reading nothing queued and no vault (the Safe's batch is [timelock.cancelAll(module), the act]):
+/// `close`, `lowerCaps`, `lowerYield`, `reportLoss`. Not possible for anyone: pausing exits, an exit fee above 1%, moving
 /// reserve anywhere but the leg's listed adapter, taking P out.
-contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule {
+contract StableModule is Governed, TransientReentrancyGuard, IStableModule {
     using SafeERC20 for IERC20;
 
     uint256 private constant WAD = 1e18;
@@ -75,14 +91,6 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
     uint256 internal constant MIN_MOVE_BPS = 100;
     /// @dev Gas each adapter view read by `_snap` gets (wave-6 stable J7).
     uint256 internal constant VIEW_GAS = 1_000_000;
-    /// @notice A vault pull that fails is read as the vault's refusal (the leg halts) only when the call had at least this
-    /// much gas left to give it (a review before wave 7): below it the pull reverts `PullGas`, so a caller who picks the gas limit
-    /// cannot starve an honest withdraw into a fake refusal. EIP-150 keeps 1/64 at EVERY call level, and the heavy work is
-    /// two levels below this contract (adapter -> vault) or three behind a proxy (wave-7 judge L5: at 5,000,000 a withdraw
-    /// measured at 4.88M at the adapter was starved). 5,250,000 x (63/64)^3 = 5.007M, so SET_YIELD lists only adapters whose
-    /// honest withdraw, measured at the adapter with ample gas, is under 4.9M (the listing rule of the operator runbook, not public).
-    uint256 internal constant PULL_GAS = 5_250_000;
-
     // Kinds: `class << 4 | leg index` (as the hub).
     uint8 internal constant ADD_LEG = 0x00; //   (uint8, LegConfig)
     uint8 internal constant SET_CAPS = 0x10; //  | i: (uint8, uint128 cap, uint128 dailyCap)
@@ -97,7 +105,7 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
         address stable;
         uint8 exp; // 18 - decimals
         uint8 feedDec;
-        bool halted; // closed by the Safe or by a reported loss; REOPEN (48 h) clears it
+        bool halted; // closed by the Safe (`close`, `reportLoss`), by `poke`'s own-books loss report or at a relisting; REOPEN (48 h) clears it. Never written from a vault call.
         bool bandClosed; // closed by `poke`; `poke` reopens it after `reopenDelay` in band
         bytes4 freezeSelector;
         address feed;
@@ -127,7 +135,7 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
         uint256 idle;
         uint256 vault; // min(booked, what the shares redeem for now)
         uint256 vaultLiquid;
-        bool readable; // false: the adapter's read reverted (the vault counts 0 here and nothing is reported from it)
+        bool readable; // false: the adapter's read failed (the vault counts 0 here)
     }
 
     IERC20 public immutable usd;
@@ -136,8 +144,6 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
     Leg[] internal legs;
     /// @notice A stable's leg index + 1 (0 = not listed).
     mapping(address stable => uint256) public legIndex;
-    /// @notice An adapter the Safe dropped with `abandonVault`: its leg's index + 1 (0 = none). `recover` pulls from it.
-    mapping(address adapter => uint256) public strandedOf;
 
     uint8 private constant CLEAR = 0;
     uint8 private constant FROZEN = 1;
@@ -160,7 +166,6 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
     error NothingToDo();
     error VaultStuck();
     error WouldShort();
-    error PullGas();
 
     event LegAdded(uint256 indexed index, address indexed stable);
     event Minted(address indexed stable, address indexed from, address indexed to, uint256 amountIn, uint256 out, uint256 fee);
@@ -176,12 +181,11 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
     event CurveSet(uint256 indexed index, uint128 target, uint64 feeMin, uint64 feeMax, uint64 mintFeeMax);
     event YieldSet(uint256 indexed index, address adapter, uint16 yieldBps, uint16 idleBps, uint128 idleFloor, uint16 maxYieldBps);
     event BandSet(uint256 indexed index, address feed, uint32 maxAge, uint16 bandBps, uint32 reopenDelay, bytes4 freezeSelector);
-    event VaultAbandoned(uint256 indexed index, address indexed adapter, uint256 booked);
-    event Recovered(uint256 indexed index, address indexed adapter, uint256 amount);
+    event VaultDropped(uint256 indexed index, address indexed adapter, uint256 booked);
 
     /// @param launchLegs The chain's legs at launch. A leg's adapter, if any, is deployed first for this
     /// contract's (predicted) address.
-    constructor(IERC20 usd_, IMinterHub hub_, address governor_, LegConfig[] memory launchLegs) GovernedByKind(governor_) {
+    constructor(IERC20 usd_, IMinterHub hub_, address timelock_, LegConfig[] memory launchLegs) Governed(timelock_) {
         if (address(usd_) == address(0) || address(hub_) == address(0)) revert ZeroAddress();
         (usd, hub) = (usd_, hub_);
         if (launchLegs.length > MAX_LEGS) revert BadConfig();
@@ -226,6 +230,8 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
 
     /// @inheritdoc IStableModule
     /// @dev Reads no feed, no flag set by governance and no hub number but the burn, which the hub never blocks.
+    /// Idle first, the vault for the rest. A vault that does not deliver reverts the call and nothing is recorded; an exit
+    /// that idle covers never calls the vault.
     function redeem(address stable, uint256 amountIn, uint256 minOut, address to) external nonReentrant returns (uint256 out) {
         Leg storage l = _legOf(stable);
         if (amountIn == 0) revert ZeroAmount();
@@ -236,56 +242,42 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
         Snap memory s = _snap(l);
         uint256 minted = l.minted;
         bool short = (s.idle + s.vault) * scale < minted;
-        bool refused;
-        // Goal audit SEL-1 (P4): the exit is priced on the liquidity as it stood BEFORE the pull, as `quoteRedeem` prices it:
+        // Goal audit SEL-1 (P4): the exit is priced on the liquidity as it stands BEFORE the pull, as `quoteRedeem` prices it:
         // the vault's withdraw rounding (shares up, assets down) takes a unit of liquid that the quote never saw. The caps
-        // (idle paid, the P1 trim) still read the post-pull state, so the rounding unit is the exiter's, never the leg's.
+        // (idle paid, the P1 trim) read the post-pull state, so the rounding unit is the exiter's, never the leg's.
         uint256 liquidWad = ((frozen ? 0 : s.idle) + s.vaultLiquid) * scale;
-        if (!frozen && s.vaultLiquid != 0) {
-            // Pull what this exit can need from the vault BEFORE pricing. If the vault does not release it, the exit is
-            // priced on the idle part alone (P10): a stuck vault raises the fee, it never blocks the idle buffer.
-            uint256 upper = amountIn / scale;
-            if (upper > s.idle) {
-                uint256 need = upper - s.idle;
-                if (need > s.vaultLiquid) need = s.vaultLiquid;
-                // Wave-7 judge L6: a vault that broke its word had its share cut to 0 (`_pull`): exits stop calling it.
-                bool pulled = l.yieldBps != 0 && _pull(l, need, address(this));
-                s = _snap(l);
-                // A refusal prices on idle alone (P10), as before.
-                if (!pulled) (liquidWad, refused) = (s.idle * scale, true);
-            }
-        }
         (uint256 target, uint256 f1) = (l.target, l.feeMax);
         uint256 f0 = short ? f1 : l.feeMin; // R < minted: the fee is feeMax (T5)
+        // Nothing liquid reads ExceedsLiquid(0): maxIn is 0 then and amountIn is not.
         uint256 maxIn = liquidWad + _exitFee(liquidWad, liquidWad, target, f0, f1);
-        // Wave-6 stable J0: once the vault refused, the exit never reverts for its size or its price, or the revert would
-        // undo the halt `_pull` wrote. An exit idle cannot serve as asked returns 0 with nothing moved; the halt (and the
-        // dropped REOPEN) stand. Anyone can make a refusal stick this way, with no imdUSD.
-        // Nothing liquid reads ExceedsLiquid(0): maxIn is 0 then and amountIn is not (was the `Empty` error; wave-6 size).
-        if (amountIn > maxIn) {
-            if (refused) return 0;
-            revert ExceedsLiquid(maxIn);
-        }
+        if (amountIn > maxIn) revert ExceedsLiquid(maxIn);
         out = _exitOut(liquidWad, amountIn, target, f0, f1) / scale;
-        if (!frozen && out > s.idle) out = s.idle;
-        uint256 burn = amountIn < minted ? amountIn : minted;
-        // P1 in exact integers: vault rounding on the pull may have cost a unit; the exit carries it, not the leg.
+        if (!frozen && out > s.idle) {
+            // Only what idle cannot pay comes from the vault (never more than it says it releases: out <= liquid).
+            _pull(l, out - s.idle, address(this));
+            s = _snap(l);
+            if (out > s.idle) out = s.idle;
+        }
+        // P1 in exact integers: vault rounding on the pull may have cost a unit; the exit carries it, not the leg. Rounding
+        // only (1 ppm + 2 units, the bound `rebalance` uses): a vault that reads lower after the pull than before it would
+        // otherwise make the exiter pay for the difference, so that exit reverts instead.
         if (!short) {
             uint256 most = _most(s.idle + s.vault, minted, amountIn, scale);
-            if (out > most) out = most;
+            if (out > most) {
+                if (out - most > out / 1e6 + 2) revert WouldShort();
+                out = most;
+            }
         }
-        if (out == 0 || out < minOut) {
-            if (refused) return 0;
-            if (out == 0) revert ZeroOut();
-            revert Slippage(out);
-        }
+        if (out == 0) revert ZeroOut();
+        if (out < minOut) revert Slippage(out);
         usd.safeTransferFrom(msg.sender, address(this), amountIn);
+        uint256 burn = amountIn < minted ? amountIn : minted;
         if (burn != 0) {
             l.minted = uint128(minted - burn);
             hub.burn(burn);
         }
         if (frozen) {
-            if (!_pull(l, out, to)) revert VaultStuck();
+            _pull(l, out, to);
             // Goal audit 2 SM-M1: the trim above read the PRE-pull reserve and this pull pays the exiter straight from the
             // vault, so its withdraw rounding is checked here: an exit never opens R < minted (the exiter asks less).
             s = _snap(l);
@@ -312,10 +304,13 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
                 emit BandOpened(n - 1);
             }
         }
-        // P1: a shortfall is reported to the hub (its brake reads it), never left to grow. Not from an unreadable vault.
+        // P1: a shortfall is reported to the hub (its brake reads it), never left to grow: the part of it that stands on this
+        // contract's own books, i.e. even with the vault worth everything booked. No vault is read for it (the structure pass:
+        // nothing is recorded from a vault's answer or silence); what a vault lost is the Safe's to report (`reportLoss`).
         Snap memory s = _snap(l);
+        uint256 sure = (s.idle + l.booked) * 10 ** l.exp;
+        if (sure < l.minted) _report(n - 1, l, l.minted - sure);
         uint256 backed = (s.idle + s.vault) * 10 ** l.exp;
-        if (s.readable && backed < l.minted) _report(n - 1, l, l.minted - backed);
         uint256 owed = _settle();
         // a review before wave 6: what the row still owes after the held imdUSD is turned back into outstanding from the value
         // THIS leg owns (R - minted), when the leg is priced in band, unfrozen and sound: `hub.restore` (bad back to outstanding;
@@ -348,8 +343,8 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
         bool healthy = r * scale >= l.minted;
         uint256 want = _vaultTarget(l, r, scale);
         if (s.vault < want) {
-            // Wave-6 stable J1 (P1, the 80% bound): never deposit into a vault that reads short or whose leg is halted (a
-            // loss or a refusal); the withdraw branch stays open. Wave-7 judge M1 (P4): the VAULT, not only the leg: never
+            // Wave-6 stable J1 (P1, the 80% bound): never deposit into a vault that reads short or whose leg is closed (the
+            // Safe, a reported loss); the withdraw branch stays open. Wave-7 judge M1 (P4): the VAULT, not only the leg: never
             // into a vault that releases nothing now, or reads under what was put in (beyond 1 ppm of rounding) while the
             // leg's owned value hides it from R >= minted (`_sound` = R >= minted and, if the vault holds any, it releases some).
             if (l.halted || !_sound(l, s, scale) || (l.booked - s.vault) * 1e6 > l.booked) revert Impaired();
@@ -367,9 +362,17 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
         } else {
             uint256 wd = s.vault - want;
             if (wd > s.vaultLiquid) wd = s.vaultLiquid;
+            if (want == 0) {
+                // Leaving the vault (the share is 0, or the reserve is all buffer): everything it says it releases comes home,
+                // a gain `harvest` has not recognised yet included, so nothing of the leg's is left behind when SET_YIELD
+                // then changes the source. What arrives is real (the pull checks the balance), so the rate cap, which keeps a
+                // pushed-up READ out of the reserve, has nothing to guard here. A vault that says more than it pays reverts.
+                (, uint256 q) = _view(a, IYieldAdapter.liquid.selector);
+                if (q > wd) wd = q;
+            }
             if (wd == 0 || (want != 0 && wd * BPS < r * MIN_MOVE_BPS)) revert NothingToDo();
-            // A vault that does not pay what it says it releases: the leg is halted (kept), `poke` reports what it lost.
-            if (!_pull(l, wd, address(this))) return 0;
+            // A vault that does not pay what it says it releases reverts this call; nothing is recorded.
+            _pull(l, wd, address(this));
         }
         s = _snap(l);
         // Vault rounding is never allowed to open a shortfall (P1): with nothing owned yet, the move waits for a fee.
@@ -388,13 +391,12 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
 
     /// @notice Close a leg's minting at once. Exits stay open. Reopening takes REOPEN (48 h).
     function close(uint256 index) external onlyGovernor {
-        _report(index, _leg(index), 0); // the halt alone (a pending REOPEN dies with it)
+        _report(index, _leg(index), 0); // the halt alone
     }
 
     /// @notice Lower a leg's cap and daily cap at once (each to min(current, given)).
     function lowerCaps(uint256 index, uint128 cap, uint128 dailyCap) external onlyGovernor {
         Leg storage l = _leg(index);
-        _clear(SET_CAPS | uint8(index));
         if (cap < l.cap || dailyCap < l.dailyCap) {
             if (cap < l.cap) l.cap = cap;
             if (dailyCap < l.dailyCap) l.dailyCap = dailyCap;
@@ -403,12 +405,10 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
     }
 
     /// @notice Lower the share of a leg's reserve its vault may hold, at once (0 = all back to idle at the next
-    /// `rebalance`, which anyone may call). After `lowerYield(i, 0)` (or the automatic cut in `_pull`), an exit larger than
-    /// the idle reserve no longer calls the vault: it is priced on idle alone and returns 0 (nothing moved, no revert) instead
-    /// of ExceedsLiquid, until someone's `rebalance` brings the vault's part home (a review before this snapshot; wave-7 2-L6 info).
+    /// `rebalance`, which anyone may call, and no deposit until SET_YIELD raises it). Exits are not changed by the share: an
+    /// exit larger than idle still takes the rest from the vault.
     function lowerYield(uint256 index, uint16 yieldBps) external onlyGovernor {
         Leg storage l = _leg(index);
-        _clear(SET_YIELD | uint8(index));
         if (yieldBps < l.yieldBps) {
             l.yieldBps = yieldBps;
             emit YieldSet(index, l.adapter, yieldBps, l.idleBps, l.idleFloor, l.maxYieldBps);
@@ -416,42 +416,13 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
     }
 
     /// @notice Declare up to `amount` of a leg's outstanding lost (an issuer freeze, a vault that will not pay): it moves
-    /// to the hub's loss counter and the leg's minting closes. Clamped to the leg's outstanding.
+    /// to the hub's loss counter and the leg's minting closes. Clamped to the leg's outstanding. The figure is the Safe's:
+    /// no vault is read. One reported too high comes back by itself (`poke` restores the row's loss from the value the leg
+    /// owns once it reads R > minted).
     function reportLoss(uint256 index, uint256 amount) external onlyGovernor nonReentrant {
         Leg storage l = _leg(index);
         if (amount > l.minted) amount = l.minted;
         _report(index, l, amount);
-    }
-
-    /// @notice Drop a leg's vault at once WITHOUT calling it (a vault whose views or withdrawals revert would
-    /// otherwise hold the leg for good, since SET_YIELD empties the old vault first). The leg then counts idle only, its
-    /// minting closes (REOPEN, 48 h), and a shortfall this opens is reported to the hub now. The shares stay with the old
-    /// adapter: anyone may `recover` what it releases later, into this leg's idle reserve. A new vault is SET_YIELD (48 h).
-    /// Never reverts on a leg with no vault. Wave-7 judge M2: names the adapter it drops; any other (a matured SET_YIELD
-    /// applied by anyone in front switched the leg to a successor) is left as it is, without a revert.
-    function abandonVault(uint256 index, address adapter) external onlyGovernor nonReentrant {
-        Leg storage l = _leg(index);
-        _clear(SET_YIELD | uint8(index));
-        address a = l.adapter;
-        if (a == address(0) || a != adapter) return;
-        strandedOf[a] = index + 1;
-        emit VaultAbandoned(index, a, l.booked);
-        (l.adapter, l.booked, l.yieldBps) = (address(0), 0, 0);
-        uint256 backed = IERC20(l.stable).balanceOf(address(this)) * 10 ** l.exp;
-        _report(index, l, backed < l.minted ? l.minted - backed : 0);
-    }
-
-    /// @notice Pull what an abandoned adapter releases now back into its leg's idle reserve (anyone). What arrives backs the
-    /// leg's outstanding first; past it, it is reserve the leg owns (and the exits it pays bring in the imdUSD that `poke`
-    /// burns against the hub loss reported when the vault was dropped).
-    function recover(address adapter) external nonReentrant returns (uint256 got) {
-        uint256 n = strandedOf[adapter];
-        if (n == 0) revert NoAdapter();
-        IERC20 t = IERC20(legs[n - 1].stable);
-        uint256 before = t.balanceOf(address(this));
-        IYieldAdapter(adapter).withdraw(IYieldAdapter(adapter).liquid(), address(this));
-        got = t.balanceOf(address(this)) - before;
-        emit Recovered(n - 1, adapter, got);
     }
 
     // ---------------------------------------------------------------- views
@@ -712,11 +683,12 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
         liquidWad = (s.idle + s.vaultLiquid) * scale;
     }
 
-    /// @dev May the leg mint on this reserve: the vault readable, the reserve >= the outstanding, and a vault holding part
-    /// of it releasing something now (a vault that releases nothing, as ERC-4626 says a paused one must report, closes
-    /// minting while it lasts; exits are still priced on what is liquid, P10).
+    /// @dev May the leg mint on this reserve: the reserve >= the outstanding, and a vault counted in it releasing something
+    /// now (a vault that releases nothing, as ERC-4626 says a paused one must report, closes minting while it lasts; exits are
+    /// still priced on what is liquid, P10). A vault that cannot be read counts 0 (`_snap`): it closes minting only while idle
+    /// alone does not cover the outstanding. Read per call; nothing is stored.
     function _sound(Leg storage l, Snap memory s, uint256 scale) internal view returns (bool) {
-        return s.readable && (s.idle + s.vault) * scale >= l.minted && (s.vault == 0 || s.vaultLiquid != 0);
+        return (s.idle + s.vault) * scale >= l.minted && (s.vault == 0 || s.vaultLiquid != 0);
     }
 
     function _mintOut(Leg storage l, uint256 liquidWad, uint256 inWad, uint256 price) internal view returns (uint256 out, uint256 fee) {
@@ -726,10 +698,8 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
 
     /// @dev What `redeem` prices on, without its vault pull (a view cannot pull): the quote assumes the vault releases
     /// what it says it does. `most` = the P1 trim of an exit of `amountIn`, in stable units, as `redeem` computes it.
-    /// A leg whose vault share is 0 (`yieldBps`, cut by the Safe or after a refusal) never calls its vault from `redeem`:
-    /// an exit larger than idle is priced on idle alone, so the views count the vault's liquid part only for an exit idle
-    /// covers (an internal review: the views promised an exit `redeem` returned 0 for). Under an issuer freeze
-    /// `redeem` pays straight out of the vault whatever the share (a review): the vault counts then.
+    /// `redeem` takes from the vault whatever its share (`yieldBps`), so the vault's liquid part always counts here. If the
+    /// vault then does not deliver, that `redeem` reverts: an exit up to the idle balance never calls it.
     function _exitState(Leg storage l, uint256 amountIn)
         internal
         view
@@ -738,7 +708,6 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
         scale = 10 ** l.exp;
         Snap memory s = _snap(l);
         bool frozen = _freeze(l) == FROZEN;
-        if (!frozen && l.yieldBps == 0 && amountIn / scale > s.idle) s.vaultLiquid = 0;
         liquidWad = ((frozen ? 0 : s.idle) + s.vaultLiquid) * scale;
         f1 = l.feeMax;
         uint256 minted = l.minted;
@@ -769,37 +738,16 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
         (l.dayUsed, l.dayAt) = (uint128(used), uint40(block.timestamp));
     }
 
-    /// @dev Take `amount` out of the leg's vault to `to`. False if the vault refuses or pays `to` less than `amount`; either
-    /// way the vault broke its word (it was asked for no more than it said it releases), so the leg's minting is halted
-    /// (REOPEN, 48 h). A short payment's shares are gone: `booked` drops by `amount` and the reserve reads what is left.
-    /// A review before wave 7: a failure is a refusal only if the call could give the vault ~PULL_GAS; with less the caller may have
-    /// starved it (EIP-150 keeps 1/64 to finish the exit), so it reverts and the halt is not written.
-    function _pull(Leg storage l, uint256 amount, address to) internal returns (bool ok) {
+    /// @dev Take `amount` out of the leg's vault to `to`: a plain call. A vault that reverts, runs out of gas or delivers
+    /// less than `amount` reverts the whole transaction, so nothing is ever written about a vault that did not pay (structure
+    /// pass S). No gas floor, no flag: the caller's gas limit can only revert the caller's own transaction.
+    function _pull(Leg storage l, uint256 amount, address to) internal {
         IERC20 t = IERC20(l.stable);
         uint256 before = t.balanceOf(to);
-        uint256 g = gasleft();
-        try IYieldAdapter(l.adapter).withdraw(amount, to) {
-            uint256 b = l.booked;
-            l.booked = uint128(b > amount ? b - amount : 0);
-            ok = t.balanceOf(to) - before >= amount;
-        } catch {}
-        if (!ok) {
-            if (g < PULL_GAS) revert PullGas();
-            // Wave-7 judge L3: the stable itself refusing to move (an issuer pause, this contract frozen under a flag the
-            // leg does not read as 1) is not the vault's word: nothing is written (as VaultStuck / StableFrozen).
-            t.safeTransfer(address(this), 0);
-            // Wave-7 judge L6: the vault broke its word: its share is cut to 0 (as `lowerYield(i, 0)`), so exits stop calling
-            // it (a stranger could repeat a refused exit for free and charge the leg a short pay each time) and anyone's
-            // `rebalance` brings the rest home in ONE pull. Restoring the share is SET_YIELD (48 h), beside REOPEN.
-            // A review (FR3): as `lowerYield(i, 0)`, a pending SET_YIELD of the leg dies with the cut (one proposed before
-            // the refusal, applied by anyone after it, would restore the share and the free repeat with it); the cut is
-            // announced as YieldSet, like every other change of the share.
-            uint256 i = legIndex[l.stable] - 1;
-            l.yieldBps = 0;
-            _clear(SET_YIELD | uint8(i));
-            emit YieldSet(i, l.adapter, 0, l.idleBps, l.idleFloor, l.maxYieldBps);
-            _report(i, l, 0); // the halt alone; wave-6 D5: a pending REOPEN dies with it
-        }
+        IYieldAdapter(l.adapter).withdraw(amount, to);
+        if (t.balanceOf(to) - before < amount) revert VaultStuck();
+        uint256 b = l.booked;
+        l.booked = uint128(b > amount ? b - amount : 0);
     }
 
     /// @dev Recognise the vault's gain since the last call, at most `maxYieldBps` a year on the amount booked (T11: a share
@@ -854,7 +802,6 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
 
     /// @dev Move `amount` of the leg's outstanding to the hub's loss counter and close its minting.
     function _report(uint256 index, Leg storage l, uint256 amount) internal {
-        _clear(REOPEN | uint8(index));
         if (!l.halted) {
             l.halted = true;
             emit Halted(index);
@@ -876,10 +823,9 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
         if (adapter == address(0)) {
             if (yieldBps != 0) revert BadConfig();
         } else if (
-            adapter.code.length == 0 || strandedOf[adapter] != 0 || IYieldAdapter(adapter).asset() != stable
+            adapter.code.length == 0 || IYieldAdapter(adapter).asset() != stable
                 || IYieldAdapter(adapter).module() != address(this)
         ) {
-            // a review before wave 6: an abandoned adapter stays abandoned (`recover` is open on it for good), so it is never listed again
             revert BadConfig(); // T13: the adapter must be for this stable and take orders from this contract only
         }
     }
@@ -895,8 +841,8 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
         if (c.stable.code.length == 0 || c.stable == address(usd)) revert BadConfig();
         uint256 old = legIndex[c.stable];
         if (old != 0) {
-            // Relisting: only over a leg that is halted, owes nothing and holds no vault (`abandonVault`, a full
-            // `reportLoss`). Its idle balance is the same token's, so it becomes the new leg's reserve as it stands.
+            // Relisting (an internal review): only over a leg that is closed, owes nothing and holds no vault (SET_YIELD to no adapter,
+            // a full `reportLoss`). Its idle balance is the same token's, so it becomes the new leg's reserve as it stands.
             Leg storage o = legs[old - 1];
             if (!o.halted || o.minted != 0 || o.adapter != address(0)) revert BadConfig();
         }
@@ -946,16 +892,15 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
         } else if (class == 4) {
             (, address feed, uint32 maxAge, uint16 band, uint32 delay,) = abi.decode(payload, (uint8, address, uint32, uint16, uint32, bytes4));
             _checkBand(feed, maxAge, band, delay);
-        } else {
-            // REOPEN: never onto a shortfall or an unreadable vault.
-            Snap memory s = _snap(l);
-            if (!s.readable || (s.idle + s.vault) * 10 ** l.exp < l.minted) revert BadConfig();
         }
+        // REOPEN (class 5): no check here. It reads no vault (the structure pass); a leg reopened onto a shortfall still mints
+        // nothing (`mint` checks R >= minted itself, per call), and the apply needs the row to owe nothing.
     }
 
     function _apply(bytes memory payload) internal override {
-        // `applyPending` is open to anyone and unguarded in GovernedByKind: never inside one of this contract's own calls
-        // (a vault or a stable re-entering mid-exit would apply a change over half-written state; a review before wave 6).
+        // Never inside one of this contract's own calls (a change applied over half-written state; wave-6 review C1). Only
+        // the Safe executes through the Timelock, but a SIGNED Safe transaction is anyone's to relay: a vault called by an
+        // exit could deliver the Safe's execute from inside that call. Kept (the structure pass).
         if (_entered()) revert ReentrancyGuardReentrantCall();
         uint8 kind = abi.decode(payload, (uint8));
         if (kind == ADD_LEG) {
@@ -976,26 +921,26 @@ contract StableModule is GovernedByKind, TransientReentrancyGuard, IStableModule
         } else if (class == 3) {
             (, address a, uint16 y, uint16 idle, uint128 floor_, uint16 rate) =
                 abi.decode(payload, (uint8, address, uint16, uint16, uint128, uint16));
-            // Wave-7 judge L7: the stretch since the last harvest closes at the rate in force while it accrued, never at the
-            // new one (an apply is anyone's: a raise would otherwise be retroactive).
-            _harvest(i, l);
-            l.harvestedAt = uint40(block.timestamp);
             address old = l.adapter;
+            // Wave-7 judge L7: the stretch since the last harvest closes at the rate in force while it accrued, never at the
+            // new one (same vault, new numbers; a tolerant read: a vault that does not answer recognises nothing).
+            if (a == old) _harvest(i, l);
+            l.harvestedAt = uint40(block.timestamp);
             if (a != old) {
-                // A vault is left whole or not at all: everything it holds comes back to idle first (reverts if stuck).
-                if (old != address(0)) {
-                    uint256 all = IYieldAdapter(old).assets();
-                    // A review before wave 7 (D1): never below what the leg booked. A one-block dip of the old vault read here (an
-                    // apply is anyone's, in a block they pick) would bring part home and strand the rest in a dropped adapter
-                    // (not `recover`able), booked later as a loss. A real loss leaves by abandonVault + recover instead.
-                    if (all < l.booked) revert Impaired();
-                    // Wave-6 stable J4: the module is locked while the old vault runs, so a vault that calls back cannot
-                    // re-enter any guarded entry point over a half-switched leg.
-                    _nonReentrantBefore();
-                    if (all != 0) IYieldAdapter(old).withdraw(all, address(this));
-                    _nonReentrantAfter();
+                // The structure pass: the old vault is neither called nor read here, so no vault can stop, delay or shape a
+                // change of the yield source. With a whole unit of the stable or more still booked: another adapter is refused
+                // (bring it home first: `lowerYield(i, 0)`, then anyone's `rebalance`); NO adapter drops the record of it,
+                // only once the share is 0 (the Safe cut it at once before, so a dropped position is never one a `rebalance`
+                // was still filling). Under one unit it is rounding dust a vault kept (a read a unit under `booked` after a
+                // deposit) and is dropped with any switch. The dropped shares stay with the old adapter; the reserve stops
+                // counting them now.
+                uint256 b = l.booked;
+                if (b != 0) {
+                    if (b * 10 ** l.exp >= WAD && (a != address(0) || l.yieldBps != 0)) revert Impaired();
+                    l.booked = 0;
+                    emit VaultDropped(i, old, b);
                 }
-                (l.adapter, l.booked) = (a, 0);
+                l.adapter = a;
             }
             (l.yieldBps, l.idleBps, l.idleFloor, l.maxYieldBps) = (y, idle, floor_, rate);
             emit YieldSet(i, a, y, idle, floor_, rate);

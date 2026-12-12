@@ -27,6 +27,7 @@ import {Parameters} from "../../src/Parameters.sol";
 import {FeeNotes} from "../../src/peg/FeeNotes.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
 
 interface IAggF {
     function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);
@@ -69,6 +70,7 @@ contract DeployFullForkTest is Test {
         // real deployment is 76 separate transactions; Deploy.t.sol and the offline full system check each one's gas).
         vm.pauseGasMetering();
         d = script.deployAs(c, deployer);
+        Gov.register(address(d.timelock));
         vm.resumeGasMetering();
 
         pm = IPoolManager(Mainnet.UNIV4_POOL_MANAGER);
@@ -124,10 +126,10 @@ contract DeployFullForkTest is Test {
 
     function _govern(bytes memory payload) internal {
         vm.prank(safe);
-        d.params.propose(payload);
+        Gov.tlOf(address(d.params)).queue(address(d.params), payload);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         vm.roll(vm.getBlockNumber() + 14_400);
-        d.params.applyPending();
+        Gov.exec(address(d.params));
         _attest();
     }
 

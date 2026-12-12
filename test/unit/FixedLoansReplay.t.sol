@@ -6,6 +6,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
 import {IMinterHub} from "../../src/hub/IMinterHub.sol";
 import {HookedToken, StubHub} from "../utils/FixedMocks.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Replay: the real contract against the recorded hourly IMD prices (2026-08-17 .. 11-21), with a borrower who opens only at the worst decile of (lend price / market). Lend price = f x the
 /// trailing 30-day low, 2 days old; he walks away when IMD is under it at expiry + grace; the lot's one buyer values IMD at
@@ -70,7 +71,7 @@ contract FixedLoansReplayTest is Test {
         uint256 t0 = 1_786_932_000;
         vm.warp(t0 + i * H - 1 days);
         FixedLoans fl = new FixedLoans(
-            IMinterHub(address(hub)), IERC20(address(coll)), address(1), address(this), uint128(lend * 1e9),
+            IMinterHub(address(hub)), IERC20(address(coll)), address(1), Gov.tl(address(this)), uint128(lend * 1e9),
             FixedLoans.Terms(14 days, 24 hours, 100, 3, 80_000, 6 hours, 72 hours, 5_000),
             FixedLoans.Limits(1_000_000e18, 1_000_000e18, 50e18, 7 days)
         );

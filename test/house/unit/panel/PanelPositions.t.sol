@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../../../src/common/LedgerCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {System} from "../../utils/System.sol";
@@ -8,8 +9,8 @@ import {MockERC20, MockFeed} from "../../utils/Mocks.sol";
 import {ParametersBase} from "../../../../src/house/ParametersBase.sol";
 import {Ledger} from "../../../../src/house/Ledger.sol";
 import {LedgerBase} from "../../../../src/house/LedgerBase.sol";
-import {PositionNFT} from "../../../../src/house/PositionNFT.sol";
-import {IFeed} from "../../../../src/house/interfaces/IFeed.sol";
+import {PositionNFT} from "../../../../src/PositionNFT.sol";
+import {IFeed} from "../../../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../../../src/house/interfaces/IPositions.sol";
 
 /// Positions: PoCs for four findings of the 2026-11 internal review, turned into regressions.
@@ -139,7 +140,7 @@ contract PanelP04RegressionTest is System {
         ledger.setRate(id, 0.06e18, 0, 0); // free change: allowed
         assertEq(ledger.debtOf(id), debt0, "a free change adds no debt");
         vm.prank(mallory);
-        vm.expectRevert(LedgerBase.NotOwner.selector);
+        vm.expectRevert(LedgerCommon.NotOwner.selector);
         ledger.setRate(id, 0.07e18, 0, 0); // inside the cooldown: would cost a premium, refused for an operator
         vm.prank(alice);
         ledger.setRate(id, 0.07e18, 0, 0); // the owner may still choose to pay it

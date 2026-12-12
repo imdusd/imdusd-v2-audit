@@ -6,6 +6,7 @@ pragma solidity 0.8.38;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "test/utils/System.sol";
 import {MockERC20, MockFeed} from "test/utils/Mocks.sol";
+import {Gov} from "../utils/Gov.sol";
 /// >100x on the median: the Safe's instant cap at the true price still lands and drops the pending SET_CAP raise.
 contract ScratchParamsSpike is System {
     bytes32 constant ETH = "ETH";
@@ -24,15 +25,15 @@ contract ScratchParamsSpike is System {
         vm.prank(governor);
         params.lowerCap(ETH, 3000e18); // a cap the Safe set earlier
         vm.prank(governor);
-        params.propose(abi.encode(uint8(21), ETH, uint256(3500e18))); // a pending SET_CAP raise
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(21), ETH, uint256(3500e18))); // a pending SET_CAP raise
         feed.set(2000e18 * mult); // the feed spikes (median = spot here)
+        Gov.clear(address(params)); // the Safe's batch: [timelock.cancelAll(params), lowerCap]
         vm.prank(governor);
         params.lowerCap(ETH, 2000e18); // the instant act at the true price lands
         assertEq(params.cap(ETH), 2000e18);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.prank(makeAddr("stranger"));
         vm.expectRevert(); // the raise was dropped with the lower (nothing pending of that kind)
-        params.applyPending(21);
+        Gov.exec(address(params), 21);
         assertEq(params.cap(ETH), 2000e18);
     }
 }
@@ -41,15 +42,17 @@ contract ScratchParamsSpike is System {
 contract ScratchParamsSpikeProperty is ScratchParamsSpike {
     function testFuzz_P1_lowerCapLandsInAnyState(uint256 mult) public {
         mult = bound(mult, 1, 1_000_000);
+        Gov.clear(address(params));
         vm.prank(governor);
         params.lowerCap(ETH, 3000e18); // a cap the Safe set earlier (SET_CAP raises only a standing cap)
         vm.prank(governor);
-        params.propose(abi.encode(uint8(21), ETH, uint256(3500e18)));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(21), ETH, uint256(3500e18)));
         feed.set(2000e18 * mult);
+        Gov.clear(address(params));
         vm.prank(governor);
         params.lowerCap(ETH, 2000e18);
         assertLe(params.cap(ETH), 2000e18);
-        (, uint256 eta) = params.pendingOf(21);
+        (, uint256 eta) = Gov.pendingOf(address(params), 21);
         assertEq(eta, 0, "P2: the pending raise is dropped");
     }
 }

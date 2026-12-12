@@ -7,6 +7,7 @@ import {StableBase, StableViews, TroubleVault} from "../utils/StableKit.sol";
 import {MockLiveAggregator} from "../utils/Mocks.sol";
 import {StableModule} from "../../src/peg/StableModule.sol";
 import {ERC4626Adapter} from "../../src/peg/ERC4626Adapter.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Goal audit (job 92cb2435), stable module: SDC-1, SRBG-1 (this contract) and SEL-1 (GoalEStableExitTest).
 /// Every test here fails before the fix (the goal proofs, ported) and passes after the fix.
@@ -43,8 +44,12 @@ contract GoalEStableTest is StableBase {
         _propose(abi.encode(uint8(SET_YIELD | 1), address(b), uint16(7_500), uint16(2_500), uint128(10_000e18), uint16(2_000)));
         _pass(48 hours);
         v2.setGate(0); // the successor stops paying during the 48 h
+        // the structure pass: the switch needs nothing booked in the old vault (anyone's rebalance once the share is 0)
+        vm.prank(governor);
+        mod.lowerYield(1, 0);
+        mod.rebalance(address(usds));
+        Gov.execNotBy(stranger, address(mod), SET_YIELD | 1);
         vm.startPrank(stranger);
-        mod.applyPending(SET_YIELD | 1);
         vm.expectRevert(StableModule.Impaired.selector);
         mod.rebalance(address(usds));
         vm.stopPrank();
@@ -134,8 +139,7 @@ contract GoalEStableTest is StableBase {
         _pass(1 hours);
         usdsFeed.push(1e8);
         assertFalse(mod.mintOpen(address(usds)), "held on the old feed");
-        vm.prank(stranger);
-        mod.applyPending(SET_BAND | 1);
+        Gov.execNotBy(stranger, address(mod), SET_BAND | 1);
         assertFalse(mod.mintOpen(address(usds)), "P3: a <=0 round 1 h ago (delay 6 h) no longer holds minting");
         // Reopens only by poke after the new feed's reopen delay in band.
         nf.push(1e8);
@@ -154,7 +158,7 @@ contract GoalEStableTest is StableBase {
         usdsFeed.push(1e8);
         mod.poke(address(usds));
         assertTrue(mod.mintOpen(address(usds)));
-        mod.applyPending(SET_BAND | 1);
+        Gov.exec(address(mod), SET_BAND | 1);
         assertTrue(mod.mintOpen(address(usds)), "same feed: open");
         assertFalse(mod.leg(1).bandClosed);
     }

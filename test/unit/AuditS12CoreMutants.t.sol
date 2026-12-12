@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LiquidatorCommon} from "../../src/common/LiquidatorCommon.sol";
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
@@ -53,7 +55,7 @@ contract AuditS12CoreMutantsTest is System {
     function test_withdrawPastTheCollateralIsRefusedByName() public {
         uint256 id = _open(alice, 10e18, 0, 0.02e18);
         vm.prank(alice);
-        vm.expectRevert(LedgerBase.InsufficientCollateral.selector);
+        vm.expectRevert(LedgerCommon.InsufficientCollateral.selector);
         ledger.adjust(id, Adjust(-11e18, 0, 0, 0, 0, false, type(uint256).max, address(0)));
     }
 
@@ -76,7 +78,7 @@ contract AuditS12CoreMutantsTest is System {
         _open(carol, 10e18, 1_000e18, 0.02e18); // new debt goes through
         vm.prank(address(treasury));
         usd.transfer(bob, bad);
-        vm.expectPartialRevert(LedgerBase.Braked.selector); // the same bad debt, nothing to cover it
+        vm.expectPartialRevert(LedgerCommon.Braked.selector); // the same bad debt, nothing to cover it
         this.openAs(carol, 10e18, 1_000e18);
     }
 
@@ -133,7 +135,7 @@ contract AuditS12CoreMutantsTest is System {
         vm.prank(carol);
         liquidator.bark(id);
         vm.prank(bob);
-        vm.expectRevert(Liquidator.AlreadyMarked.selector);
+        vm.expectRevert(LiquidatorCommon.AlreadyMarked.selector);
         liquidator.bark(id);
         (, address marker) = liquidator.marks(id);
         assertEq(marker, carol, "the first marker keeps the mark");
@@ -150,11 +152,11 @@ contract AuditS12CoreMutantsTest is System {
         liquidator.bark(id);
         uint256 snap = vm.snapshotState();
         vm.prank(bob);
-        vm.expectPartialRevert(Liquidator.PaidTooLow.selector);
+        vm.expectPartialRevert(LiquidatorCommon.PaidTooLow.selector);
         liquidator.bite(id, 100e18 + 1, type(uint256).max); // more than the whole collateral
         vm.revertToState(snap);
         vm.prank(bob);
-        vm.expectPartialRevert(Liquidator.RepaidTooHigh.selector);
+        vm.expectPartialRevert(LiquidatorCommon.RepaidTooHigh.selector);
         liquidator.bite(id, 0, 1); // one wei of imdUSD
         vm.prank(bob);
         (uint256 repaid,,, uint256 paid) = liquidator.bite(id, 1, 140_001e18);
@@ -184,7 +186,7 @@ contract AuditS12CoreMutantsTest is System {
         vm.prank(carol);
         liquidator.bark(id);
         vm.prank(bob);
-        vm.expectRevert(Liquidator.StillUnhealthy.selector);
+        vm.expectRevert(LiquidatorCommon.StillUnhealthy.selector);
         liquidator.clear(id);
         (, address marker) = liquidator.marks(id);
         assertEq(marker, carol, "the mark stands");

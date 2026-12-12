@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {ParametersCommon} from "src/common/ParametersCommon.sol";
 import {Modules} from "test/house/utils/Modules.sol";
 import "forge-std/Test.sol";
 import {Parameters} from "src/house/Parameters.sol";
 import {ParametersBase} from "src/house/ParametersBase.sol";
-import {IFeed} from "src/house/interfaces/IFeed.sol";
+import {IFeed} from "src/interfaces/IFeed.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 contract W1GovStub {}
 
@@ -71,7 +73,7 @@ contract AuditW1BatchItemsTest is Test {
         items[0] = abi.encode(uint8(1), ETH, _risk(2_000_000e18)); // an ETH line raise
         items[1] = second;
         vm.prank(gov);
-        params.propose(abi.encode(uint8(17), items)); // BATCH
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(17), items)); // BATCH
     }
 
     /// Control: with well-formed items, the Safe can freeze WBTC at once and the ETH batch stays queued.
@@ -89,21 +91,22 @@ contract AuditW1BatchItemsTest is Test {
         items[1] = abi.encode(uint8(20)); // one word (SET_MAX_LULL; kinds 14, 19 are refused in the house)
         vm.startPrank(gov);
         vm.expectRevert(bytes("")); // the one-word item fails to decode at propose (no reason data), not some other check
-        params.propose(abi.encode(uint8(17), items));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(17), items));
         vm.expectRevert(bytes(""));
-        params.propose(abi.encode(uint8(20)));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(20)));
         vm.stopPrank();
-        (, uint256 eta) = params.pendingOf(17);
+        (, uint256 eta) = Gov.pendingOf(address(params), 17);
         assertEq(eta, 0, "nothing queued");
     }
 
     /// The batch's own type can still be lowered at once (the lower cancels the batch, which carries its line).
     function test_instantLowerOfTheBatchedTypeStillWorks() public {
         _proposeBatch(abi.encode(uint8(20), uint64(1 hours))); // SET_MAX_LULL (kinds 14, 19 are refused in the house: an internal review, wave 6)
+        Gov.clear(address(params));
         vm.prank(gov);
         params.lowerLine(ETH, 0);
         assertEq(params.storedRisk(ETH).line, 0);
-        (, uint256 eta) = params.pendingOf(17);
+        (, uint256 eta) = Gov.pendingOf(address(params), 17);
         assertEq(eta, 0, "the batch carrying ETH's line is cancelled");
     }
 
@@ -115,18 +118,18 @@ contract AuditW1BatchItemsTest is Test {
         items[0] = abi.encode(uint8(1), ETH, _risk(2_000_000e18));
         vm.startPrank(gov);
         for (uint256 i; i < 3; ++i) {
-            vm.expectRevert(ParametersBase.UnknownKind.selector);
-            params.propose(abi.encode(retired[i], uint256(1)));
-            vm.expectRevert(ParametersBase.UnknownKind.selector);
-            params.propose(abi.encode(retired[i], address(this)));
-            vm.expectRevert(ParametersBase.UnknownKind.selector);
-            params.propose(abi.encode(retired[i]));
+            vm.expectRevert(ParametersCommon.UnknownKind.selector);
+            Gov.tlOf(address(params)).queue(address(params), abi.encode(retired[i], uint256(1)));
+            vm.expectRevert(ParametersCommon.UnknownKind.selector);
+            Gov.tlOf(address(params)).queue(address(params), abi.encode(retired[i], address(this)));
+            vm.expectRevert(ParametersCommon.UnknownKind.selector);
+            Gov.tlOf(address(params)).queue(address(params), abi.encode(retired[i]));
             items[1] = abi.encode(retired[i], uint256(1));
-            vm.expectRevert(ParametersBase.UnknownKind.selector);
-            params.propose(abi.encode(uint8(17), items));
+            vm.expectRevert(ParametersCommon.UnknownKind.selector);
+            Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(17), items));
         }
         vm.stopPrank();
-        assertEq(params.pendingKinds(), 0, "nothing queued");
+        assertEq(Gov.kinds(address(params)), 0, "nothing queued");
         // No constant names them any more, and the live numbers around them are unchanged.
         assertEq(params.SET_RISK(), 1);
         assertEq(params.ADD_ILK(), 2);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LiquidatorCommon} from "src/common/LiquidatorCommon.sol";
 import {Modules} from "test/utils/Modules.sol";
 import {Test} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
@@ -18,6 +19,7 @@ import {Liquidator} from "src/Liquidator.sol";
 import {Join} from "src/Join.sol";
 import {IFeed} from "src/interfaces/IFeed.sol";
 import {Adjust} from "src/interfaces/IPositions.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract HvTok is ERC20 {
     constructor(string memory s) ERC20(s, s) {}
@@ -68,7 +70,7 @@ contract AuditW1HarvestTest is Test {
         usd = new ImdUSD(address(this), 10_000_000e18, address(0));
         params = Modules.newParameters(governor, address(this));
         Pricer pricer = new Pricer(params);
-        treasury = new Treasury(governor, IERC20(address(usd)), address(this));
+        treasury = new Treasury(Gov.tl(governor), IERC20(address(usd)), address(this));
         PositionNFT nft = new PositionNFT(address(this));
         ledger = Modules.newLedger(usd, params, pricer, address(treasury), address(this), IPulse(address(0)), nft);
         nft.bind(address(ledger));
@@ -153,7 +155,7 @@ contract AuditW1HarvestTest is Test {
         ethFeed.set(1995e18);
         (bool ok,) = ledger.healthy(id);
         assertTrue(ok, "healthy on the harvested state");
-        vm.expectRevert(Liquidator.Healthy.selector);
+        vm.expectRevert(LiquidatorCommon.Healthy.selector);
         liquidator.liquidate(id);
     }
 

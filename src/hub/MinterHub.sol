@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
-import {GovernedByKind} from "../GovernedByKind.sol";
+import {Governed} from "../Governed.sol";
 import {TransientReentrancyGuard} from "../TransientReentrancyGuard.sol";
 import {ImdUSD} from "../ImdUSD.sol";
 import {IMinterHub} from "./IMinterHub.sol";
@@ -22,10 +22,10 @@ import {IMinterHub} from "./IMinterHub.sol";
 /// RELEASE_COVERED (48 h, re-checked at apply). Supply identity: Σ used_s becomes Σ (used_s - covered_s).
 ///
 /// No owner, upgrade, wirer or seal. It deploys with its totals and no rows, so it can mint nothing; every spoke arrives by
-/// a 48 h proposal. Every loosening is 48 h and public (GovernedByKind, one pending slot per kind, re-validated at apply
-/// against the numbers then in force). Every tightening (`lowerCap`, `lowerTotalCap`, `lowerExoticCap`, `freeze`,
-/// `markLoss`) is instant, never reverts on a no-op, and first drops the pending proposal that would loosen the same
-/// number, so no stranger's `applyPending` can undo it.
+/// a 48 h operation. Every loosening waits 48 h in public in the chain's Timelock and lands only when the Safe executes it
+/// (src/Governed.sol; re-validated then against the numbers in force). Every tightening (`lowerCap`, `lowerTotalCap`,
+/// `lowerExoticCap`, `freeze`, `markLoss`) is instant, never reverts on a no-op and reads nothing queued: the Safe's
+/// incident batch is [timelock.cancelAll(hub), the act] (the structure pass).
 ///
 /// What a spoke can and cannot do. It can mint up to its room and burn its OWN balance against its outstanding. It cannot
 /// make the hub touch any other account's imdUSD (the hub burns only `msg.sender`'s balance or its own, and pulls only the
@@ -37,13 +37,13 @@ import {IMinterHub} from "./IMinterHub.sol";
 ///
 /// The counters are this contract's own: nothing here reads `totalSupply()`, so a flash mint moves none of them. Every
 /// counter is written before the only external calls made (the token, which has no transfer hooks).
-contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
+contract MinterHub is Governed, TransientReentrancyGuard, IMinterHub {
     uint256 public constant MAX_SPOKES = 16;
     /// @notice Most rows one ADD_SPOKE proposal may carry (all or nothing).
     uint256 public constant MAX_ADD = 8;
     uint256 public constant MAX_RESERVE_SHARE = 5_000; // bps of a spoke's collected interest
 
-    // Kinds: `class << 4 | row index`, so each class has one pending slot per row with GovernedByKind unchanged.
+    // Kinds: `class << 4 | row index` (a kind names its row; the first payload word, as everywhere).
     uint8 public constant SET_TOTAL_CAP = 0x00; //      (uint8, uint128 cap)
     uint8 public constant SET_EXOTIC_CAP = 0x01; //     (uint8, uint128 cap)
     uint8 public constant SET_RESERVE_RULE = 0x02; //   (uint8, uint128 exoticFloor, uint32 reserveMultiple)
@@ -54,7 +54,6 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     uint8 public constant SET_RESERVE_SHARE = 0x40; //  | index: (uint8, uint16 bps)
     uint8 public constant LOWER_MARK = 0x50; //         | index: (uint8, uint128 mark)
     uint8 public constant RELEASE_COVERED = 0x60; //    | index: (uint8, uint128 amount), clamped to covered_s at apply
-    uint256 private constant RESERVE_KINDS = 1 << SET_EXOTIC_CAP | 1 << RELEASE_RESERVE;
 
     struct Spoke {
         address spoke;
@@ -100,22 +99,29 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     uint32 public reserveMultiple;
     /// @notice Rows with a non-zero mark.
     uint8 public marks;
-    /// @notice The lowest reserve since the pending SET_EXOTIC_CAP / RELEASE_RESERVE was proposed (wave-6 hub J0). Their
-    /// apply judges the reserve legs against min(this, the reserve now), so imdUSD that sits in the reserve only around the
-    /// apply (a spoke minting from its own room and taking it back out as a covered loss in one transaction) backs nothing.
-    /// Written at the first of the two to be proposed and lowered BY every reserve outflow (a cover, RELEASE_RESERVE; wave-7
-    /// judge L1), so it is the reserve that stood at the propose less what left since, whatever was parked around it.
+    /// @notice Every imdUSD that ever left the reserve (covers, RELEASE_RESERVE), gross and cumulative: the clock the
+    /// low-water marks below are read against.
+    uint256 public reserveOut;
+
+    /// @dev The low-water mark of ONE queued SET_EXOTIC_CAP / RELEASE_RESERVE, keyed by its Timelock operation id (wave-6
+    /// hub J0; the structure pass: this contract holds no pending slot and the Timelock hands every operation its id, so the
+    /// mark belongs to exactly one queued operation). The level stored = the reserve when it was queued + `reserveOut` then.
+    /// At execute its reserve legs are judged against min(level - reserveOut now, the reserve now) = the reserve that stood
+    /// at ITS queue less EVERY outflow since (a cover, a release; wave-7 judge L1), so imdUSD that sits in the reserve only
+    /// around the execute (a spoke minting from its own room and taking it back out as a covered loss in one transaction)
+    /// backs nothing: an inflow after the queue never counts, parked or paid. An operation queued again is a new id with
+    /// its own mark; the record is cleared when the operation executes (one cancelled or expired keeps a dead record).
     /// KNOWN, LIVENESS ONLY (goal audit hub F1): the mark falls by GROSS outflow and never rises, so an unfrozen spoke's
     /// `reportLoss` -> `restore` round trip (the reserve burns x, then mints x back) leaves the reserve as it was but the mark x
     /// lower, for gas; looped in one transaction it zeroes the mark and every matured RELEASE_RESERVE / SET_EXOTIC_CAP then
-    /// reverts BadConfig, again after each re-propose. No imdUSD moves or is mis-minted. Netting a restore against this window's
+    /// reverts BadConfig, again after each re-queue. No imdUSD moves or is mis-minted. Netting a restore against this window's
     /// own covers would need a per-row record; the cure is the Safe's instant `freeze(row)` (a frozen row's restore mints
-    /// nothing back, so each further report burns real reserve, bounded by its outstanding), then re-propose. Our spokes do
+    /// nothing back, so each further report burns real reserve, bounded by its outstanding), then queue again. Our spokes do
     /// not loop it (StableModule.reportLoss is the Safe's; poke and the lender report only real shortfalls).
-    /// CEILING BOUND (goal audit hub F2, wording): a spoke's own mint parked here before a SET_EXOTIC_CAP is proposed counts in
-    /// the reserve at the propose, so it lifts the exotic CEILING by at most room x `reserveMultiple` (the reserve legs count it
+    /// CEILING BOUND (goal audit hub F2, wording): a spoke's own mint parked here before a SET_EXOTIC_CAP is queued counts in
+    /// the reserve at the queue, so it lifts the exotic CEILING by at most room x `reserveMultiple` (the reserve legs count it
     /// once, bounded by the spoke's room; the cap multiplies it).
-    uint256 public reserveLow;
+    mapping(uint256 id => uint256 level) internal _reserveMarks;
 
     error NotSpoke();
     error Frozen();
@@ -148,13 +154,13 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     /// is empty) and inside the total.
     constructor(
         ImdUSD token_,
-        address governor_,
+        address timelock_,
         address treasury_,
         uint128 totalCap_,
         uint128 exoticCap_,
         uint128 exoticFloor_,
         uint32 reserveMultiple_
-    ) GovernedByKind(governor_) {
+    ) Governed(timelock_) {
         if (address(token_) == address(0) || treasury_ == address(0)) revert ZeroAddress();
         if (exoticCap_ > totalCap_ || exoticCap_ > exoticFloor_) revert BadConfig();
         token = token_;
@@ -368,7 +374,6 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     /// @notice Lower a row's cap at once (to min(current, `cap`)). Stops new mints over it; burns are never blocked.
     function lowerCap(uint256 index, uint128 cap) external onlyGovernor {
         Spoke storage s = _row(index);
-        _clear(SET_CAP | uint8(index));
         if (cap < s.cap) {
             s.cap = cap;
             emit CapSet(index, cap);
@@ -376,7 +381,6 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     }
 
     function lowerTotalCap(uint128 cap) external onlyGovernor {
-        _clear(SET_TOTAL_CAP);
         if (cap < totalCap) {
             totalCap = cap;
             emit TotalCapSet(cap);
@@ -384,7 +388,6 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     }
 
     function lowerExoticCap(uint128 cap) external onlyGovernor {
-        _clear(SET_EXOTIC_CAP);
         if (cap < exoticCap) {
             exoticCap = cap;
             emit ExoticCapSet(cap);
@@ -392,12 +395,10 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     }
 
     /// @notice Stop a row's mints at once. Its cap number, its burns and its loss reports are untouched. UNFREEZE is 48 h.
-    /// Drops a pending UNFREEZE and a pending RELEASE_COVERED of the row (an internal review: a release gives the
-    /// row's room back and lowers `lossOf`, so it undoes the freeze's intent; re-propose it once the row is understood).
+    /// Drops nothing queued: the incident batch is [timelock.cancelAll(this), freeze], which withdraws a queued UNFREEZE or
+    /// RELEASE_COVERED (an internal review: a release would give the row's room back and undo the freeze's intent).
     function freeze(uint256 index) external onlyGovernor {
         Spoke storage s = _row(index);
-        _clear(UNFREEZE | uint8(index));
-        _clear(RELEASE_COVERED | uint8(index));
         if (!s.frozen) {
             s.frozen = true;
             emit FrozenSet(index, true);
@@ -405,11 +406,10 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
     }
 
     /// @notice Mark a suspected loss on a row at once (to max(current, `mark`)): `unbacked()` counts it up to used_s.
-    /// Lowering a mark is LOWER_MARK, 48 h. Drops a pending LOWER_MARK and a pending RELEASE_COVERED of the row.
+    /// Lowering a mark is LOWER_MARK, 48 h. Drops nothing queued: [timelock.cancelAll(this), markLoss] withdraws a queued
+    /// LOWER_MARK or RELEASE_COVERED.
     function markLoss(uint256 index, uint128 mark) external onlyGovernor {
         Spoke storage s = _row(index);
-        _clear(LOWER_MARK | uint8(index));
-        _clear(RELEASE_COVERED | uint8(index));
         uint128 cur = s.mark;
         if (mark > cur) {
             if (cur == 0) ++marks;
@@ -427,20 +427,34 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
         _check(payload, reserve());
     }
 
-    /// @dev At apply the reserve legs (SET_EXOTIC_CAP, RELEASE_RESERVE) read the lowest reserve since the proposal
-    /// (`reserveLow`), not the balance of this instant (wave-6 hub J0, P5).
-    function _validateAtApply(bytes memory payload) internal view override {
+    /// @dev At execute the reserve legs (SET_EXOTIC_CAP, RELEASE_RESERVE) read the operation's low-water mark
+    /// (`reserveLowOf`), not the balance of this instant (wave-6 hub J0, P5). The operation's record is cleared here (an
+    /// execute that fails reverts the clearing with it).
+    function _validateAtApply(uint256 id, bytes memory payload) internal override {
         uint256 r = reserve();
-        uint256 low = reserveLow;
+        uint256 low = _low(id);
+        delete _reserveMarks[id];
         _check(payload, low < r ? low : r);
     }
 
-    /// @dev A SET_EXOTIC_CAP or RELEASE_RESERVE that is the only one of the two pending starts the low-water mark; the
-    /// second keeps the mark the first started (lower or equal), so neither is ever judged on a higher figure.
-    function _proposed(uint8 kind) internal override {
-        if ((kind == SET_EXOTIC_CAP || kind == RELEASE_RESERVE) && pendingKinds & RESERVE_KINDS == 1 << kind) {
-            reserveLow = reserve();
-        }
+    /// @notice The reserve the queued SET_EXOTIC_CAP / RELEASE_RESERVE of Timelock operation `id` is judged against at
+    /// execute, at most: the reserve at its queue less every outflow since (0 for an id that is not a queued reserve kind of
+    /// this hub, or already executed; the execute also takes the reserve now).
+    function reserveLowOf(uint256 id) external view returns (uint256) {
+        return _low(id);
+    }
+
+    function _low(uint256 id) private view returns (uint256) {
+        uint256 level = _reserveMarks[id];
+        uint256 out = reserveOut;
+        return level > out ? level - out : 0;
+    }
+
+    /// @dev Queue-time hook (the Timelock's `queue`): a SET_EXOTIC_CAP or RELEASE_RESERVE starts its operation's low-water
+    /// mark at the reserve now.
+    function _queued(uint256 id, bytes memory payload) internal override {
+        uint8 kind = abi.decode(payload, (uint8));
+        if (kind == SET_EXOTIC_CAP || kind == RELEASE_RESERVE) _reserveMarks[id] = reserve() + reserveOut;
     }
 
     function _check(bytes memory payload, uint256 reserve_) private view {
@@ -656,13 +670,11 @@ contract MinterHub is GovernedByKind, TransientReentrancyGuard, IMinterHub {
         }
     }
 
-    /// @dev The reserve fell by `out`: carry the low-water mark down BY it (J0; wave-7 panel 1 judge L1: down TO the balance
-    /// left the mark standing when imdUSD nobody paid, a spoke's mint parked for one transaction, held the balance up through
-    /// the outflow, so the other pending reserve kind applied on reserve that had already left). The mark is the reserve
-    /// that stood at the propose less every outflow since: an inflow after the propose never counts, parked or paid.
+    /// @dev The reserve fell by `out`: every queued reserve operation's low-water mark falls BY it (J0; wave-7 panel 1 judge
+    /// L1: down TO the balance left the mark standing when imdUSD nobody paid, a spoke's mint parked for one transaction, held
+    /// the balance up through the outflow, so another queued reserve kind landed on reserve that had already left).
     function _fell(uint256 out) private {
-        uint256 low = reserveLow;
-        reserveLow = low > out ? low - out : 0;
+        reserveOut += out;
     }
 
     /// @dev Σ max(cap_s, used_s) over every row, and over the exotic rows.

@@ -17,6 +17,7 @@ import {MockERC20, MockFeed, MockVault, MockLiveAggregator} from "./Mocks.sol";
 import {MockSIMD} from "./DexMocks.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "./Pid.sol";
+import {Gov} from "./Gov.sol";
 
 /// @notice A live pool price as LivePoolPrice reports it: never stale unless unreadable.
 contract LiveMock is IFeed {
@@ -119,6 +120,7 @@ abstract contract FullSystem is Test {
 
         script = new Deploy();
         d = script.deployAs(_offlineConfig(), deployer);
+        Gov.register(address(d.timelock));
         vm.roll(vm.getBlockNumber() + 1);
     }
 
@@ -210,10 +212,10 @@ abstract contract FullSystem is Test {
     /// @dev The Safe's timelocked act on Parameters (or the Treasury): propose, 48h, apply; feeds re-stamped after.
     function _govern(Governed target, bytes memory payload) internal {
         vm.prank(safe);
-        target.propose(payload);
+        Gov.tlOf(address(target)).queue(address(target), payload);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         vm.roll(vm.getBlockNumber() + 1);
-        target.applyPending();
+        Gov.exec(address(target));
         _refreshFeeds();
     }
 

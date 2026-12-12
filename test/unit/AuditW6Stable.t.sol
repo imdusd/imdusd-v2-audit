@@ -8,6 +8,8 @@ import {TransientReentrancyGuard} from "../../src/TransientReentrancyGuard.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {MockLiveAggregator} from "../utils/Mocks.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 using StableViews for StableModule;
 
@@ -40,8 +42,16 @@ contract ReenterAdapter is IYieldAdapter {
     function withdraw(uint256 amount, address to) external {
         if (kind != 0) {
             tried = true;
-            try StableModule(module).applyPending(kind) {} catch (bytes memory e) {
-                refused = bytes4(e) == TransientReentrancyGuard.ReentrancyGuardReentrantCall.selector;
+            // the structure pass: a vault (anyone but the Safe) cannot execute at all ...
+            bool stranger;
+            try Gov.tlOf(module).execute(Gov.idOf(module, kind)) {} catch (bytes memory e) {
+                stranger = bytes4(e) == Timelock.NotGovernor.selector;
+            }
+            // ... and even the Safe's own execute, were it ever made from inside one of the module's calls, lands nothing over
+            // half-written state (the module's `_entered()` guard in `_apply`, wave-6 review C1)
+            Gov.asGovForce(module);
+            try Gov.tlOf(module).execute(Gov.idOf(module, kind)) {} catch (bytes memory e) {
+                refused = stranger && bytes4(e) == TransientReentrancyGuard.ReentrancyGuardReentrantCall.selector;
             }
         }
         IERC20(asset).transfer(to, amount);
@@ -142,7 +152,7 @@ contract AuditW6StableTest is StableBase {
         _propose(abi.encode(REOPEN | 0));
         _pass(48 hours);
         vm.expectRevert(StableModule.Impaired.selector);
-        mod.applyPending(REOPEN | 0);
+        Gov.exec(address(mod), REOPEN | 0);
         // The freeze lifts: the value is back.
         usdc.setFrozen(address(mod), false);
         _redeem(alice, USDC, 19_000e18); // paid from reserve the leg owns: the imdUSD is kept
@@ -153,7 +163,7 @@ contract AuditW6StableTest is StableBase {
         assertEq(hub.reserve(), reserve0, "the reserve is whole again");
         assertTrue(_backed(USDC), "P1");
         assertEq(mod.mintedOf(USDC) + mod.mintedOf(USDS), _hubOutstanding(), "the legs' counters are the hub's");
-        mod.applyPending(REOPEN | 0);
+        Gov.exec(address(mod), REOPEN | 0);
         _reopenBand();
         assertGt(_mint(bob, USDC, 1_000e6), 0, "minting is back");
     }
@@ -251,21 +261,42 @@ contract AuditW6StableTest is StableBase {
 
     // ------------------------------------------------------------------ D4
 
-    /// Was test_D4_relistedAdapterKeepsRecoverOpenAndBypassesTheRateCap.
-    function test_D4_anAbandonedAdapterIsNeverListedAgain() public {
+    /// History: wave-6 D4 (a relisted abandoned adapter kept `recover` open and bypassed the rate cap) was answered by never
+    /// listing an abandoned adapter again. The structure pass removed abandonVault and recover: there is no door left open on
+    /// a dropped adapter, so it MAY be listed again, and the PROPERTY that mattered is kept: shares it still holds from before
+    /// the drop come back into the reserve only as `harvest` recognises them, under the rate cap on what is booked now.
+    /// CONVERTED from test_D4_anAbandonedAdapterIsNeverListedAgain.
+    function test_D4_aDroppedAdapterListedAgainStaysUnderTheRateCap() public {
         _mint(alice, USDS, 12_000e18);
-        mod.rebalance(USDS);
-        _abandon(1);
-        mod.recover(address(adapter));
+        mod.rebalance(USDS); // 2,000 into the vault (idle floor 10,000)
+        uint256 stranded = adapter.assets();
+        assertGt(stranded, 0);
+        _dropVault(1);
+        assertEq(mod.reserve(USDS), usds.balanceOf(address(mod)), "dropped: not counted");
+        usds.mint(address(mod), stranded); // the leg is made whole some other way (owned value)
         vm.prank(governor);
-        vm.expectRevert(StableModule.BadConfig.selector);
-        mod.propose(abi.encode(SET_YIELD | 1, address(adapter), uint16(7_500), uint16(2_500), uint128(10_000e18), uint16(2_000)));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_YIELD | 1, address(adapter), uint16(7_500), uint16(2_500), uint128(10_000e18), uint16(2_000)));
+        _pass(48 hours);
+        Gov.exec(address(mod), SET_YIELD | 1);
+        assertEq(mod.leg(1).booked, 0, "listed again with nothing booked");
+        uint256 r0 = mod.reserve(USDS);
+        assertEq(r0, usds.balanceOf(address(mod)), "the old shares are not reserve");
+        mod.rebalance(USDS);
+        uint256 b0 = mod.leg(1).booked;
+        assertEq(mod.reserve(USDS), r0, "a deposit beside the old shares recognises none of them");
+        _pass(365 days);
+        mod.harvest(USDS);
+        assertLe(mod.leg(1).booked - b0, b0 * 2_000 / 10_000 + 1, "recognised past the rate cap");
+        assertGt(mod.leg(1).booked, b0, "and they do come back, at the cap");
     }
 
     // ------------------------------------------------------------------ D5
 
-    /// Was test_D5_pendingReopenOutlivesAVaultRefusal.
-    function test_D5_aVaultRefusalDropsAPendingReopen() public {
+    /// History: wave-6 D5 (a pending REOPEN outlived a vault refusal). The structure pass: a refusal writes nothing, so it has
+    /// nothing to do with what is queued; REOPEN reads no vault. CONVERTED from test_D5_aVaultRefusalDropsAPendingReopen:
+    /// the Safe's REOPEN lands whatever the vault does at that moment, a stranger cannot land it, and the leg it opens still
+    /// mints only while its reserve reads whole (per call).
+    function test_D5_reopenReadsNoVault() public {
         _mint(alice, USDS, 12_000e18);
         _pass(1 days);
         _mint(alice, USDS, 12_000e18);
@@ -277,14 +308,17 @@ contract AuditW6StableTest is StableBase {
         _propose(abi.encode(REOPEN | 1));
         _pass(47 hours);
         vault.setStuck(true);
-        _redeem(alice, USDS, 10_010e18); // the pull is refused inside an exit
-        (, uint256 eta) = mod.pendingOf(REOPEN | 1);
-        assertEq(eta, 0, "the refusal dropped the pending REOPEN");
+        vm.prank(alice);
+        vm.expectRevert(bytes("stuck"));
+        mod.redeem(USDS, 12_000e18, 0, alice); // the pull is refused inside an exit: reverts, writes nothing
         _pass(1 hours);
-        vm.prank(stranger);
-        vm.expectRevert(bytes4(keccak256("NothingPending()")));
-        mod.applyPending(REOPEN | 1);
-        assertFalse(mod.mintOpen(USDS));
+        Gov.strangerCannotExec(address(mod), REOPEN | 1);
+        vault.setBlind(true);
+        Gov.exec(address(mod), REOPEN | 1); // lands although the vault neither answers nor pays
+        assertFalse(mod.leg(1).halted);
+        assertFalse(mod.mintOpen(USDS), "open by flag, closed per call: the reserve cannot be shown whole");
+        vault.setBlind(false);
+        assertTrue(mod.mintOpen(USDS));
     }
 
     // ------------------------------------------------------------------ maxMint, quoteRedeem
@@ -336,7 +370,7 @@ contract AuditW6StableTest is StableBase {
         ra.arm(SET_CAPS | 1);
         _redeem(alice, USDS, 20_000e18); // pulls from the adapter, which tries to apply the matured change mid-exit
         assertTrue(ra.tried() && ra.refused(), "applied only outside the module's own calls");
-        mod.applyPending(SET_CAPS | 1); // and still applies afterwards
+        Gov.exec(address(mod), SET_CAPS | 1); // and still applies afterwards
         assertEq(mod.leg(1).cap, 1);
     }
 }

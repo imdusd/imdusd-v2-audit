@@ -8,6 +8,7 @@ import {ImdBridge, IMintableBurnable} from "../../src/bridge/ImdBridge.sol";
 import {ILayerZeroEndpointV2} from "layerzero-v2/protocol/interfaces/ILayerZeroEndpointV2.sol";
 import {LzChains, LzPaths} from "../../script/LzPaths.sol";
 import {BridgePathCheck} from "../../script/launch/BridgePathCheck.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract GoalPathLib {
     function messageLibType() external pure returns (uint8) {
@@ -89,7 +90,7 @@ contract AuditD1BridgeGoalPathsTest is Test {
     function _bridge(uint256 localChainId) internal returns (GoalPathEp ep, ImdBridge b) {
         LzChains.Chain memory c = LzChains.byId(localChainId);
         ep = new GoalPathEp(c.eid);
-        b = new ImdBridge(ILayerZeroEndpointV2(address(ep)), IMintableBurnable(address(new GoalPathTok())), address(this), address(1));
+        b = new ImdBridge(ILayerZeroEndpointV2(address(ep)), IMintableBurnable(address(new GoalPathTok())), Gov.tl(address(this)), address(1));
         vm.etch(c.sendUln, address(new GoalPathLib()).code);
         vm.etch(c.receiveUln, address(new GoalPathLib()).code);
         ep.addLib(c.sendUln, true);
@@ -102,10 +103,9 @@ contract AuditD1BridgeGoalPathsTest is Test {
         bytes[] memory items = LzPaths.batchItems(local, remote, LzPaths.setPath(local, remote, PEER));
         if (k < items.length) items[k] = item;
         b.pause(LzChains.byId(remote).eid);
-        b.propose(abi.encode(uint8(6), items));
-        vm.warp(b.pendingEta());
-        vm.prank(address(0xdead));
-        b.applyPending();
+        Gov.tlOf(address(b)).queue(address(b), abi.encode(uint8(6), items));
+        vm.warp(Gov.eta(address(b)));
+        Gov.execNotBy(address(0xdead), address(b));
     }
 
     function test_F1_launchRouteOpens4663AtSpec() public {
@@ -144,9 +144,9 @@ contract AuditD1BridgeGoalPathsTest is Test {
         rp[0] = SetConfigParam(RH, 2, abi.encode(LzPaths.UlnConfig(20, 3, 255, 0, LzPaths.sortedDvns(LzChains.ethereum()), new address[](0))));
         items[5] = abi.encode(uint8(2), LzChains.ethereum().receiveUln, rp);
         b.pause(RH);
-        b.propose(abi.encode(uint8(6), items));
-        vm.warp(b.pendingEta());
-        b.applyPending();
+        Gov.tlOf(address(b)).queue(address(b), abi.encode(uint8(6), items));
+        vm.warp(Gov.eta(address(b)));
+        Gov.exec(address(b));
         vm.expectRevert(bytes("simulated: limits and windows = LzPaths"));
         this.checkExt(b, LzChains.ETHEREUM, LzChains.ROBINHOOD, PEER);
     }
@@ -183,11 +183,11 @@ contract AuditD1BridgeGoalPathsTest is Test {
         vm.expectRevert(bytes("simulated: executor = LzPaths"));
         this.checkExt(b, E, R, PEER);
         // another delay setting (instant cap halved)
-        b = _open(E, R, 1, abi.encode(uint8(15), RH, LzPaths.INSTANT_CAP / 2, LzPaths.CLAIM_DELAY, LzPaths.QUEUE_BREAKER, uint256(0), uint256(0)));
+        b = _open(E, R, 1, abi.encode(uint8(15), RH, LzPaths.INSTANT_CAP / 2, LzPaths.CLAIM_DELAY, LzPaths.QUEUE_BREAKER, uint256(0)));
         vm.expectRevert(bytes("simulated: delay settings (instant cap, claim delay, queue breaker)"));
         this.checkExt(b, E, R, PEER);
         // a claim cutoff left by the SET_DELAY item (a review)
-        b = _open(E, R, 1, abi.encode(uint8(15), RH, LzPaths.INSTANT_CAP, LzPaths.CLAIM_DELAY, LzPaths.QUEUE_BREAKER, uint256(1), uint256(0)));
+        b = _open(E, R, 1, abi.encode(uint8(15), RH, LzPaths.INSTANT_CAP, LzPaths.CLAIM_DELAY, LzPaths.QUEUE_BREAKER, uint256(1)));
         vm.expectRevert(bytes("simulated: no claim cutoff"));
         this.checkExt(b, E, R, PEER);
         // a receive-library grace standing at the endpoint (a review; a first BATCH cannot propose one, Unconfigured,

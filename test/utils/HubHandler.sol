@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerActions} from "../../src/common/LedgerActions.sol";
 import {Test} from "forge-std/Test.sol";
 import {Vm} from "forge-std/Vm.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -11,6 +12,8 @@ import {MinterHub} from "../../src/hub/MinterHub.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {MockERC20, MockFeed} from "./Mocks.sol";
 import {TestSpoke, HostileSpoke, Call} from "./HubKit.sol";
+import {Gov} from "./Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 /// @notice Every actor of the threat model against one live system (hub, token, core Ledger, Migrator), one action
 /// per call, with the spec's properties checked AFTER EVERY ACTION from the action's own logs and a before / after
@@ -586,7 +589,7 @@ contract HubHandler is Test {
             else if (pick == 12) c[k] = Call(address(usd), abi.encodeCall(ImdUSD.mint, (address(evil), x)));
             else if (pick == 13) c[k] = Call(h, abi.encodeCall(MinterHub.restore, (x)));
             else if (pick == 14) c[k] = Call(h, abi.encodeCall(MinterHub.repayReserve, (s % 16, x)));
-            else c[k] = Call(address(ledger), abi.encodeCall(Ledger.open, (ETH, 0, Adjust(0, int256(x), 0.05e18, 0, 0, false, type(uint256).max, address(evil)))));
+            else c[k] = Call(address(ledger), abi.encodeCall(LedgerActions.open, (ETH, 0, Adjust(0, int256(x), 0.05e18, 0, 0, false, type(uint256).max, address(evil)))));
         }
         if (inFlash) {
             try evil.flash(bound(seed, 0, 5_000_000e18), c) {
@@ -639,7 +642,7 @@ contract HubHandler is Test {
 
     function strangerApply(uint256 k) external {
         Snap memory b = _begin();
-        uint256 p = hub.pendingKinds();
+        uint256 p = Gov.kinds(address(hub));
         uint8 kind = uint8(k);
         if (p != 0 && k % 8 != 0) {
             // one of the pending slots, by position
@@ -652,8 +655,7 @@ contract HubHandler is Test {
                 }
             }
         }
-        vm.prank(stranger);
-        try hub.applyPending(kind) {} catch {
+        Gov.asGov(address(hub)); try Gov.tlOf(address(hub)).execute(Gov.idOf(address(hub), kind)) {} catch {
             _drop();
         }
         _end(b, NONE, false);
@@ -680,8 +682,7 @@ contract HubHandler is Test {
     /// @dev A stranger applies one named slot (strangerApply picks among the pending ones).
     function applyKind(uint8 kind) external {
         Snap memory b = _begin();
-        vm.prank(stranger);
-        try hub.applyPending(kind) {} catch {
+        Gov.asGov(address(hub)); try Gov.tlOf(address(hub)).execute(Gov.idOf(address(hub), kind)) {} catch {
             _drop();
         }
         _end(b, NONE, false);
@@ -701,6 +702,7 @@ contract HubHandler is Test {
         (uint256 i,) = _row(r);
         Snap memory b = _begin();
         x = x % 8 == 0 ? bound(x, 0, b.cap[i]) : bound(x, b.cap[i] * 3 / 4, b.cap[i] + b.cap[i] / 4);
+        Gov.drop(address(hub), uint8(0x20 | i)); // the Safe's batch: [timelock.cancel(the raise), lowerCap]
         vm.prank(gov);
         try hub.lowerCap(i, uint128(x)) {
             ++okLower;
@@ -709,7 +711,7 @@ contract HubHandler is Test {
             _fail("P5: lowerCap reverted");
         }
         lowerSeqCap[i] = seq;
-        (, uint256 eta) = hub.pendingOf(uint8(0x20 | i));
+        (, uint256 eta) = Gov.pendingOf(address(hub), uint8(0x20 | i));
         (,,,, uint128 cap,,,,) = hub.rows(i);
         if (eta != 0 || cap != (x < b.cap[i] ? x : b.cap[i])) _fail("P5: lowerCap did not take effect at once or left the raise pending");
         _end(b, NONE, false);
@@ -719,6 +721,7 @@ contract HubHandler is Test {
         Snap memory b = _begin();
         uint256 cur = exotic ? b.exoticCap : b.totalCap;
         x = x % 8 == 0 ? bound(x, 0, cur) : bound(x, cur * 7 / 8, cur + cur / 4);
+        Gov.drop(address(hub), exotic ? 0x01 : 0x00); // the Safe's batch: [timelock.cancel(the raise), lower]
         vm.prank(gov);
         if (exotic) {
             try hub.lowerExoticCap(uint128(x)) {} catch {
@@ -733,7 +736,7 @@ contract HubHandler is Test {
             }
             lowerSeqTotal = seq;
         }
-        (, uint256 eta) = hub.pendingOf(exotic ? 0x01 : 0x00);
+        (, uint256 eta) = Gov.pendingOf(address(hub), exotic ? 0x01 : 0x00);
         if (eta != 0 || (exotic ? hub.exoticCap() : hub.totalCap()) != (x < cur ? x : cur)) {
             _fail("P5: a total lower did not take effect at once or left the raise pending");
         }
@@ -744,13 +747,15 @@ contract HubHandler is Test {
         (uint256 i,) = _row(r);
         if (r % 3 != 0) return; // rarer: an unfreeze takes 48 h and a clean row
         Snap memory b = _begin();
+        Gov.drop(address(hub), uint8(0x30 | i)); // the Safe's batch: [timelock.cancel(UNFREEZE, RELEASE_COVERED), freeze]
+        Gov.drop(address(hub), uint8(0x60 | i));
         vm.prank(gov);
         try hub.freeze(i) {} catch {
             _drop();
             _fail("P5: freeze reverted");
         }
         freezeSeq[i] = seq;
-        (, uint256 eta) = hub.pendingOf(uint8(0x30 | i));
+        (, uint256 eta) = Gov.pendingOf(address(hub), uint8(0x30 | i));
         (,, bool frozen,,,,,,) = hub.rows(i);
         if (eta != 0 || !frozen) _fail("P5: freeze did not take effect at once or left the unfreeze pending");
         _end(b, NONE, false);
@@ -761,13 +766,15 @@ contract HubHandler is Test {
         if (r % 2 != 0) return; // rarer: lowering a mark takes 48 h
         Snap memory b = _begin();
         x = bound(x, 0, _used(b, i) * 2 + 1);
+        Gov.drop(address(hub), uint8(0x50 | i)); // the Safe's batch: [timelock.cancel(LOWER_MARK, RELEASE_COVERED), markLoss]
+        Gov.drop(address(hub), uint8(0x60 | i));
         vm.prank(gov);
         try hub.markLoss(i, uint128(x)) {} catch {
             _drop();
             _fail("P5: markLoss reverted");
         }
         markSeq[i] = seq;
-        (, uint256 eta) = hub.pendingOf(uint8(0x50 | i));
+        (, uint256 eta) = Gov.pendingOf(address(hub), uint8(0x50 | i));
         (,,,,,,, uint128 mark,) = hub.rows(i);
         if (eta != 0 || mark != (x > b.mark[i] ? x : b.mark[i])) _fail("P5: markLoss did not take effect at once");
         _end(b, NONE, false);
@@ -791,7 +798,7 @@ contract HubHandler is Test {
         else if (pick == 8) p = abi.encode(uint8(0x50 | i), uint128(x % 2 == 0 ? 0 : bound(x, 0, b.mark[i])));
         else p = abi.encode(uint8(0x60 | i), uint128(x % 2 == 0 ? b.covered[i] : bound(x, 1, b.covered[i] + 1)));
         vm.prank(gov);
-        try hub.propose(p) {
+        try Gov.tlOf(address(hub)).queue(address(hub), p) {
             ++okPropose;
             proposedSeq[abi.decode(p, (uint8))] = seq;
         } catch {
@@ -814,12 +821,8 @@ contract HubHandler is Test {
     function safeCancel(uint256 k) external {
         Snap memory b = _begin();
         uint8 kind = uint8(k % 96);
-        vm.prank(gov);
-        try hub.cancel(kind) {} catch {
-            _drop();
-            _fail("P15: the Safe's cancel reverted");
-        }
-        (, uint256 eta) = hub.pendingOf(kind);
+        Gov.drop(address(hub), kind); // Timelock.cancel never reverts (test/unit/Timelock.t.sol)
+        (, uint256 eta) = Gov.pendingOf(address(hub), kind);
         if (eta != 0) _fail("P15: a cancelled slot is still pending");
         _end(b, NONE, false);
     }

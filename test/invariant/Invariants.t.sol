@@ -27,6 +27,7 @@ import {FeeNotes, ITreasuryNotes} from "../../src/peg/FeeNotes.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
 import {ReachGate} from "../utils/ReachGate.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Drives the system with bounded, mostly-valid random actions. Reverts are tolerated (the
 /// invariant config has fail_on_revert = false); what matters is the state after every sequence.
@@ -468,9 +469,9 @@ contract InvariantsTest is PegSystem, ReachGate {
         // One note series, through the timelock: 30 days, 3% off, no practical size cap.
         bytes memory open = abi.encode(params.OPEN_NOTE_SERIES(), uint64(30 days), uint32(300), type(uint128).max);
         vm.prank(governor);
-        params.propose(open);
+        Gov.tlOf(address(params)).queue(address(params), open);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        params.applyPending();
+        Gov.exec(address(params));
         ethFeed.set(ethFeed.value());
         usdcFeed.set(usdcFeed.value());
 

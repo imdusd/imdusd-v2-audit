@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {HubBase} from "../utils/HubBase.sol";
 import {TestSpoke, HostileSpoke, Call} from "../utils/HubKit.sol";
@@ -8,9 +9,11 @@ import {MockERC20} from "../utils/Mocks.sol";
 import {ImdUSD} from "../../src/ImdUSD.sol";
 import {Migrator} from "../../src/Migrator.sol";
 import {LedgerBase} from "../../src/LedgerBase.sol";
-import {GovernedByKind} from "../../src/GovernedByKind.sol";
+import {Governed} from "../../src/Governed.sol";
 import {MinterHub} from "../../src/hub/MinterHub.sol";
 import {IMinterHub} from "../../src/hub/IMinterHub.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 /// @notice The minter hub's properties P1 to P16: one named test per property (the property stated in its comment),
 /// and one fuzz of every actor in any order with every property checked after every action (test/utils/HubHandler.sol).
@@ -202,7 +205,7 @@ contract MinterHubTest is HubBase {
         hub.lowerCap(EVIL, 10_000e18);
         vm.prank(governor);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x20 | HOUSE), uint128(200_000e18 + 1)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x20 | HOUSE), uint128(200_000e18 + 1)));
         _gov(abi.encode(uint8(0x20 | HOUSE), uint128(200_000e18)));
         _pass(48 hours);
         _apply(uint8(0x20 | HOUSE));
@@ -239,7 +242,9 @@ contract MinterHubTest is HubBase {
         vm.prank(alice);
         usd.transfer(address(hub), 100_000e18);
         vm.startPrank(governor);
+        Gov.clear(address(hub));
         hub.freeze(HOUSE);
+        Gov.clear(address(hub));
         hub.markLoss(EVIL, 50_000e18);
         vm.stopPrank();
         uint8[5] memory kinds = [uint8(0x00), 0x01, uint8(0x20 | MOD), uint8(0x30 | HOUSE), uint8(0x50 | EVIL)];
@@ -254,8 +259,7 @@ contract MinterHubTest is HubBase {
         _pass(bound(wait, 0, 20 days));
         for (uint256 i; i < 5; ++i) {
             if (applyMask & (1 << i) != 0) {
-                vm.prank(stranger);
-                try hub.applyPending(kinds[i]) {} catch {}
+                Gov.asGov(address(hub)); try Gov.tlOf(address(hub)).execute(Gov.idOf(address(hub), kinds[i])) {} catch {}
             }
         }
 
@@ -266,10 +270,15 @@ contract MinterHubTest is HubBase {
         uint128 m = uint128(bound(seed >> 96, 0, 200_000e18));
         (uint256 t0, uint256 e0, uint256 c0, uint256 m0) = (hub.totalCap(), hub.exoticCap(), _r(MOD).cap, _r(EVIL).mark);
         vm.startPrank(governor);
+        Gov.clear(address(hub));
         hub.lowerTotalCap(t);
+        Gov.clear(address(hub));
         hub.lowerExoticCap(e);
+        Gov.clear(address(hub));
         hub.lowerCap(MOD, c);
+        Gov.clear(address(hub));
         hub.freeze(HOUSE);
+        Gov.clear(address(hub));
         hub.markLoss(EVIL, m);
         vm.stopPrank();
         (t0, e0, c0, m0) = (t < t0 ? t : t0, e < e0 ? e : e0, c < c0 ? c : c0, m > m0 ? m : m0);
@@ -278,13 +287,12 @@ contract MinterHubTest is HubBase {
         assertEq(_r(MOD).cap, c0);
         assertTrue(_r(HOUSE).frozen);
         assertEq(_r(EVIL).mark, m0);
-        assertEq(hub.pendingKinds(), 0, "every loosening of the same numbers is gone");
+        assertEq(Gov.kinds(address(hub)), 0, "every loosening of the same numbers is gone");
 
         // Afterwards nobody but the Safe (48 h, public) loosens them: a stranger and a hostile spoke try everything.
         _pass(3 days);
         for (uint256 k; k < 96; ++k) {
-            vm.prank(stranger);
-            try hub.applyPending(uint8(k)) {} catch {}
+            Gov.asGov(address(hub)); try Gov.tlOf(address(hub)).execute(Gov.idOf(address(hub), uint8(k))) {} catch {}
         }
         h.hostile(seed, false);
         assertLe(hub.totalCap(), t0);
@@ -304,7 +312,8 @@ contract MinterHubTest is HubBase {
         _apply(uint8(0x20 | MOD));
         assertEq(_r(MOD).cap, 500_000e18);
         vm.startPrank(governor);
-        hub.cancel(uint8(0x20 | MOD)); // nothing pending any more: a no-op, not a revert
+        Gov.cancel(address(hub), uint8(0x20 | MOD)); // nothing queued any more: a no-op, not a revert
+        Gov.clear(address(hub)); // nor the cancelAll that leads the Safe's batch
         hub.lowerCap(MOD, 50_000e18);
         hub.lowerCap(MOD, 80_000e18); // "lowering" upwards is a no-op, never a raise
         vm.stopPrank();
@@ -312,24 +321,26 @@ contract MinterHubTest is HubBase {
         // The other order: the lower lands first and takes the pending raise with it.
         _gov(abi.encode(uint8(0x20 | MOD), uint128(500_000e18)));
         _pass(48 hours);
+        Gov.clear(address(hub));
         vm.prank(governor);
         hub.lowerCap(MOD, 40_000e18);
-        vm.prank(stranger);
-        vm.expectRevert(GovernedByKind.NothingPending.selector);
-        hub.applyPending(uint8(0x20 | MOD));
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Gov.exec(address(hub), uint8(0x20 | MOD));
         assertEq(_r(MOD).cap, 40_000e18);
         // Only the Safe may use the instant acts.
         vm.startPrank(stranger);
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
+        vm.expectRevert(Governed.NotGovernor.selector);
         hub.lowerCap(MOD, 0);
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
+        vm.expectRevert(Governed.NotGovernor.selector);
         hub.lowerTotalCap(0);
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
+        vm.expectRevert(Governed.NotGovernor.selector);
         hub.lowerExoticCap(0);
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
+        vm.expectRevert(Governed.NotGovernor.selector);
         hub.freeze(MOD);
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
+        vm.expectRevert(Governed.NotGovernor.selector);
         hub.markLoss(MOD, 1);
+        vm.expectRevert(Timelock.NotGovernor.selector);
+        Gov.tlOf(address(hub)).cancelAll(address(hub)); // nor withdraw what the Safe queued
         vm.stopPrank();
     }
 
@@ -466,7 +477,7 @@ contract MinterHubTest is HubBase {
         assertEq(hub.unbacked(), 8_000e18);
         assertEq(ledger.unbacked(), 8_000e18, "the core reads the hub's loss");
         assertGt(ledger.unbacked(), allowed);
-        vm.expectPartialRevert(LedgerBase.Braked.selector);
+        vm.expectPartialRevert(LedgerCommon.Braked.selector);
         this.borrowAs(bob, 0, 1_000e18); // same block: new core debt is stopped
         // The Treasury's imdUSD offsets only the Ledger's own bad debt, never a spoke's loss.
         mod.mint(address(treasury), 20_000e18);
@@ -481,13 +492,13 @@ contract MinterHubTest is HubBase {
         vm.prank(governor);
         hub.markLoss(HOUSE, 1_000_000e18);
         assertEq(hub.unbacked(), hub.usedOf(HOUSE) - _r(HOUSE).covered, "a mark counts up to used less what the reserve paid");
-        vm.expectPartialRevert(LedgerBase.Braked.selector);
+        vm.expectPartialRevert(LedgerCommon.Braked.selector);
         this.borrowAs(bob, 0, 1_000e18);
         vm.prank(governor);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x50 | HOUSE), uint128(1_000_000e18))); // not lower
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x50 | HOUSE), uint128(1_000_000e18))); // not lower
         _gov(abi.encode(uint8(0x50 | HOUSE), uint128(0)));
-        vm.expectPartialRevert(GovernedByKind.TooEarly.selector);
+        vm.expectPartialRevert(Timelock.TooEarly.selector);
         _applyX(uint8(0x50 | HOUSE));
         assertEq(hub.unbacked(), hub.usedOf(HOUSE) - _r(HOUSE).covered);
         _pass(48 hours);
@@ -503,7 +514,7 @@ contract MinterHubTest is HubBase {
     }
 
     function _applyX(uint8 kind) internal {
-        hub.applyPending(kind);
+        Gov.exec(address(hub), kind);
     }
 
     /// P9: a report can only raise bad; bad falls only by imdUSD burned against it (by the caller or from the reserve).
@@ -572,7 +583,7 @@ contract MinterHubTest is HubBase {
         assertEq(hub.reserve(), 30_000e18);
         // Release: to the Treasury only, 48 h, by the Safe's proposal.
         _gov(abi.encode(uint8(0x03), uint256(5_000e18)));
-        vm.expectPartialRevert(GovernedByKind.TooEarly.selector);
+        vm.expectPartialRevert(Timelock.TooEarly.selector);
         _applyX(0x03);
         _pass(48 hours);
         // A loss arrives before the apply: the release is refused at apply and holds only its own slot.
@@ -581,9 +592,8 @@ contract MinterHubTest is HubBase {
         assertEq(hub.reserve(), 0);
         mod.mint(address(mod), 7_000e18);
         mod.pay(7_000e18);
-        vm.prank(stranger);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.applyPending(0x03);
+        Gov.exec(address(hub), 0x03);
         assertEq(hub.reserve(), 7_000e18);
         assertEq(hub.unbacked(), 3_000e18, "reserve income counts against the loss before anyone triggers the burn");
         vm.prank(stranger);
@@ -595,10 +605,10 @@ contract MinterHubTest is HubBase {
         mod.mint(address(mod), 5_000e18);
         mod.pay(5_000e18);
         vm.startPrank(governor);
-        hub.cancel(0x03);
+        Gov.cancel(address(hub), 0x03);
         hub.markLoss(MOD, 1);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x03), uint256(5_000e18)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x03), uint256(5_000e18)));
         vm.stopPrank();
         _gov(abi.encode(uint8(0x50 | MOD), uint128(0)));
         _pass(48 hours);
@@ -617,19 +627,19 @@ contract MinterHubTest is HubBase {
     function test_P11_reserveRuleBoundsTheExoticCap() public {
         vm.prank(governor);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x01), uint128(EXOTIC + 1)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x01), uint128(EXOTIC + 1)));
         mod.mint(address(mod), 10_000e18);
         mod.pay(10_000e18); // reserve 10,000 x 3
         vm.prank(governor);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x01), uint128(EXOTIC + 30_000e18 + 1)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x01), uint128(EXOTIC + 30_000e18 + 1)));
         _gov(abi.encode(uint8(0x01), uint128(EXOTIC + 30_000e18)));
         _pass(48 hours);
         _apply(0x01);
         assertEq(hub.exoticCap(), EXOTIC + 30_000e18);
         vm.prank(governor);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x03), uint256(1))); // would leave the cap over floor + reserve x multiple
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x03), uint256(1))); // would leave the cap over floor + reserve x multiple
         vm.prank(governor);
         hub.lowerExoticCap(EXOTIC);
         _gov(abi.encode(uint8(0x03), uint256(10_000e18)));
@@ -785,14 +795,13 @@ contract MinterHubTest is HubBase {
         uint256 refused;
         for (uint256 i; i < 5; ++i) {
             bytes32 before = _stateHash();
-            uint256 pendingBefore = hub.pendingKinds();
-            vm.prank(stranger);
-            try hub.applyPending(kinds[i]) {
-                assertEq(hub.pendingKinds(), pendingBefore & ~(uint256(1) << kinds[i]), "exactly its slot is freed");
+            uint256 pendingBefore = Gov.kinds(address(hub));
+            Gov.asGov(address(hub)); try Gov.tlOf(address(hub)).execute(Gov.idOf(address(hub), kinds[i])) {
+                assertEq(Gov.kinds(address(hub)), pendingBefore & ~(uint256(1) << kinds[i]), "exactly its slot is freed");
             } catch {
                 ++refused;
                 assertEq(_stateHash(), before, "a refused proposal changes nothing");
-                assertEq(hub.pendingKinds(), pendingBefore, "and holds only its own slot");
+                assertEq(Gov.kinds(address(hub)), pendingBefore, "and holds only its own slot");
             }
             (uint256 sum, uint256 exotic) = _capSums();
             assertLe(sum, hub.totalCap(), "cap rule: caps inside the total");
@@ -802,9 +811,9 @@ contract MinterHubTest is HubBase {
         assertGt(refused, 0, "they cannot all apply");
         // What was refused is still there for the Safe to cancel; cancelling is always possible.
         vm.startPrank(governor);
-        for (uint256 i; i < 5; ++i) hub.cancel(kinds[i]);
+        for (uint256 i; i < 5; ++i) Gov.cancel(address(hub), kinds[i]);
         vm.stopPrank();
-        assertEq(hub.pendingKinds(), 0);
+        assertEq(Gov.kinds(address(hub)), 0);
         // And whatever landed, each spoke can use the whole of its cap (P4 follows from the rule).
         for (uint256 i; i < hub.spokeCount(); ++i) {
             MinterHub.Spoke memory s = _r(i);
@@ -820,16 +829,16 @@ contract MinterHubTest is HubBase {
     /// P14: an expired proposal cannot be applied and blocks only its own slot.
     function test_P14_expiredProposalHoldsOnlyItsSlot() public {
         _gov(abi.encode(uint8(0x00), uint128(2_000_000e18)));
-        _pass(48 hours + 14 days + 1);
-        vm.expectPartialRevert(GovernedByKind.Expired.selector);
+        _pass(48 hours + 7 days + 1);
+        vm.expectPartialRevert(Timelock.Expired.selector);
         _applyX(0x00);
+        _gov(abi.encode(uint8(0x20 | MOD), uint128(400_000e18))); // an expired operation blocks nothing
         vm.prank(governor);
-        vm.expectRevert(GovernedByKind.ProposalPending.selector);
-        hub.propose(abi.encode(uint8(0x00), uint128(2_000_000e18)));
-        _gov(abi.encode(uint8(0x20 | MOD), uint128(400_000e18))); // another slot is free
+        hub.lowerTotalCap(900_000e18); // the instant act lands whatever is queued or expired
+        assertEq(hub.totalCap(), 900_000e18);
         vm.prank(governor);
-        hub.lowerTotalCap(900_000e18); // the instant act clears the expired slot without reverting
-        assertEq(hub.pendingKinds(), uint256(1) << (0x20 | MOD));
+        Gov.cancel(address(hub), 0x00); // the expired one is withdrawn without a revert
+        assertEq(Gov.kinds(address(hub)), uint256(1) << (0x20 | MOD));
     }
 
     // ------------------------------------------------------------------ P15
@@ -855,12 +864,12 @@ contract MinterHubTest is HubBase {
         vm.startPrank(governor);
         hub.freeze(HOUSE);
         hub.markLoss(MOD, 5e18);
-        hub.propose(abi.encode(uint8(0x00), uint128(2_000_000e18)));
-        hub.propose(abi.encode(uint8(0x02), uint128(1), uint32(1)));
-        hub.propose(abi.encode(uint8(0x20 | MOD), uint128(400_000e18)));
-        hub.propose(abi.encode(uint8(0x30 | HOUSE)));
-        hub.propose(abi.encode(uint8(0x40 | EVIL), uint16(5_000)));
-        hub.propose(abi.encode(uint8(0x50 | MOD), uint128(1e18)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x00), uint128(2_000_000e18)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x02), uint128(1), uint32(1)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x20 | MOD), uint128(400_000e18)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x30 | HOUSE)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x40 | EVIL), uint16(5_000)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x50 | MOD), uint128(1e18)));
         vm.stopPrank();
         for (uint256 i; i < 20; ++i) h.hostile(uint256(keccak256(abi.encode("brick", i))), i % 2 == 0);
         _pass(20 days); // all expired
@@ -873,15 +882,16 @@ contract MinterHubTest is HubBase {
         hub.lowerExoticCap(300_000e18);
         hub.freeze(EVIL);
         hub.markLoss(EVIL, 100_000e18);
-        hub.cancel(uint8(0x02));
-        hub.cancel(uint8(0x20 | MOD));
-        hub.cancel(uint8(0x30 | HOUSE));
-        hub.cancel(uint8(0x40 | EVIL));
-        hub.cancel(uint8(0x50 | MOD));
-        hub.cancel(uint8(0x7f)); // an empty slot: no revert
-        assertEq(hub.pendingKinds(), 0);
-        hub.propose(abi.encode(uint8(0x02), uint128(EXOTIC), uint32(2)));
-        hub.propose(abi.encode(uint8(0x40 | MOD), uint16(100)));
+        Gov.cancel(address(hub), uint8(0x00));
+        Gov.cancel(address(hub), uint8(0x02));
+        Gov.cancel(address(hub), uint8(0x20 | MOD));
+        Gov.cancel(address(hub), uint8(0x30 | HOUSE));
+        Gov.cancel(address(hub), uint8(0x40 | EVIL));
+        Gov.cancel(address(hub), uint8(0x50 | MOD));
+        Gov.cancel(address(hub), uint8(0x7f)); // an empty slot: no revert
+        assertEq(Gov.kinds(address(hub)), 0);
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x02), uint128(EXOTIC), uint32(2)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x40 | MOD), uint16(100)));
         vm.stopPrank();
         _pass(48 hours);
         _apply(0x02);
@@ -889,10 +899,10 @@ contract MinterHubTest is HubBase {
         assertEq(hub.reserveShare(address(mod)), 100);
         // A stranger can neither propose nor cancel.
         vm.startPrank(stranger);
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
-        hub.propose(abi.encode(uint8(0x00), uint128(1)));
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
-        hub.cancel(uint8(0x00));
+        vm.expectRevert(Governed.NotGovernor.selector);
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x00), uint128(1)));
+        vm.expectRevert(Governed.NotGovernor.selector);
+        Gov.cancel(address(hub), uint8(0x00));
         vm.stopPrank();
     }
 
@@ -1005,14 +1015,16 @@ contract MinterHubTest is HubBase {
         assertEq(hub.exoticFloor(), EXOTIC);
         assertEq(hub.reserveMultiple(), 3);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        new MinterHub(usd, governor, address(treasury), 100, 101, 101, 3); // exotic over the total
+        new MinterHub(usd, Gov.tl(governor), address(treasury), 100, 101, 101, 3); // exotic over the total
         vm.expectRevert(MinterHub.BadConfig.selector);
-        new MinterHub(usd, governor, address(treasury), 100, 51, 50, 3); // exotic over the floor: no reserve yet
-        vm.expectRevert(GovernedByKind.ZeroAddress.selector);
-        new MinterHub(usd, address(0), address(treasury), 0, 0, 0, 0);
-        vm.expectRevert(GovernedByKind.ZeroAddress.selector);
-        new MinterHub(usd, governor, address(0), 0, 0, 0, 0);
-        MinterHub empty = new MinterHub(usd, governor, address(treasury), 0, 0, 0, 0);
+        new MinterHub(usd, Gov.tl(governor), address(treasury), 100, 51, 50, 3); // exotic over the floor: no reserve yet
+        vm.expectRevert(Governed.ZeroAddress.selector);
+        new MinterHub(usd, address(0), address(treasury), 0, 0, 0, 0); // no Timelock
+        vm.expectRevert(Governed.ZeroAddress.selector);
+        new MinterHub(usd, makeAddr("not a contract"), address(treasury), 0, 0, 0, 0);
+        vm.expectRevert(Governed.ZeroAddress.selector);
+        new MinterHub(usd, Gov.tl(governor), address(0), 0, 0, 0, 0);
+        MinterHub empty = new MinterHub(usd, Gov.tl(governor), address(treasury), 0, 0, 0, 0);
         assertEq(empty.spokeCount(), 0);
         assertEq(empty.unbacked(), 0);
         assertEq(empty.room(address(mod)), 0);
@@ -1025,37 +1037,37 @@ contract MinterHubTest is HubBase {
         for (uint256 i; i < 6; ++i) {
             one[0] = MinterHub.NewSpoke(bad[i], 1, false, 0);
             vm.expectRevert(MinterHub.BadConfig.selector);
-            hub.propose(abi.encode(uint8(0x10), one));
+            Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), one));
         }
         address s1 = address(new TestSpoke(hub));
         one[0] = MinterHub.NewSpoke(s1, 1, false, 5_001); // reserve share over 50%
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x10), one));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), one));
         one[0] = MinterHub.NewSpoke(s1, 400_001e18, false, 0); // Σ caps over the total (600k + 400,001)
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x10), one));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), one));
         one[0] = MinterHub.NewSpoke(s1, 100_001e18, true, 0); // Σ exotic caps over the exotic cap (300k + 100,001)
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x10), one));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), one));
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x10), new MinterHub.NewSpoke[](0)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), new MinterHub.NewSpoke[](0)));
         MinterHub.NewSpoke[] memory two = new MinterHub.NewSpoke[](2);
         (two[0], two[1]) = (MinterHub.NewSpoke(s1, 1, false, 0), MinterHub.NewSpoke(s1, 1, false, 0)); // twice in one list
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x10), two));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), two));
         MinterHub.NewSpoke[] memory nine = new MinterHub.NewSpoke[](9);
         for (uint256 i; i < 9; ++i) nine[i] = MinterHub.NewSpoke(address(new TestSpoke(hub)), 0, false, 0);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x10), nine)); // more than 8 in one proposal
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), nine)); // more than 8 in one proposal
         // Unknown kinds and rows that do not exist.
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x04), uint256(0)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x04), uint256(0)));
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x11), one));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x11), one));
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x60), uint256(0)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x60), uint256(0)));
         vm.expectRevert(MinterHub.OutOfBounds.selector);
-        hub.propose(abi.encode(uint8(0x24), uint128(1)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x24), uint128(1)));
         vm.expectRevert(MinterHub.OutOfBounds.selector);
         hub.lowerCap(4, 0);
         vm.expectRevert(MinterHub.OutOfBounds.selector);
@@ -1074,7 +1086,7 @@ contract MinterHubTest is HubBase {
         one[0] = MinterHub.NewSpoke(s1, 0, false, 0);
         vm.prank(governor);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x10), one));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), one));
         // The last row's kinds work (index 15).
         _gov(abi.encode(uint8(0x2f), uint128(5e18)));
         _pass(48 hours);
@@ -1086,11 +1098,11 @@ contract MinterHubTest is HubBase {
     function test_raiseAndUnfreezeRules() public {
         vm.startPrank(governor);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x20 | HOUSE), uint128(100_000e18))); // not a raise
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x20 | HOUSE), uint128(100_000e18))); // not a raise
         hub.freeze(HOUSE);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x20 | HOUSE), uint128(120_000e18))); // frozen
-        hub.propose(abi.encode(uint8(0x30 | HOUSE)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x20 | HOUSE), uint128(120_000e18))); // frozen
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x30 | HOUSE)));
         vm.stopPrank();
         vm.expectRevert(MinterHub.Frozen.selector);
         house.mint(alice, 1);
@@ -1098,18 +1110,17 @@ contract MinterHubTest is HubBase {
         _pass(48 hours);
         vm.prank(governor);
         hub.markLoss(HOUSE, 1); // a mark now stands: the matured unfreeze is refused at apply (re-validated)
-        vm.prank(stranger);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.applyPending(uint8(0x30 | HOUSE));
+        Gov.exec(address(hub), uint8(0x30 | HOUSE));
         assertTrue(_r(HOUSE).frozen);
-        // A second freeze clears the pending unfreeze for good.
+        // The Safe's batch [timelock.cancelAll(hub), freeze] withdraws the queued unfreeze for good.
+        Gov.clear(address(hub));
         vm.prank(governor);
         hub.freeze(HOUSE);
-        vm.prank(stranger);
-        vm.expectRevert(GovernedByKind.NothingPending.selector);
-        hub.applyPending(uint8(0x30 | HOUSE));
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Gov.exec(address(hub), uint8(0x30 | HOUSE));
         vm.prank(governor);
         vm.expectRevert(MinterHub.BadConfig.selector);
-        hub.propose(abi.encode(uint8(0x30 | HOUSE))); // a mark stands
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x30 | HOUSE))); // a mark stands
     }
 }

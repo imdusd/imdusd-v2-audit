@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerActions} from "src/common/LedgerActions.sol";
+import {ParametersCommon} from "src/common/ParametersCommon.sol";
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ImdUSD} from "src/ImdUSD.sol";
@@ -14,6 +16,7 @@ import {Ledger} from "src/Ledger.sol";
 import {LedgerSettlement} from "src/LedgerSettlement.sol";
 import {IPulse} from "src/LedgerBase.sol";
 import {SortedPositions} from "src/SortedPositions.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice PROPERTY (audit wave 3, separate module deploys): Parameters and the Ledger can only be bound to a module that
 /// serves them. Parameters refuses a rules module with no code or for another governor. The Ledger refuses a settlement
@@ -29,18 +32,18 @@ contract AuditW3ModulesTest is Test {
 
     function setUp() public {
         usd = new ImdUSD(address(this), 0, address(0));
-        params = new Parameters(gov, address(this), new ParametersRules(gov));
+        params = new Parameters(Gov.tl(gov), address(this), new ParametersRules(Gov.tl(gov)));
         pricer = new Pricer(params);
-        treasury = new Treasury(gov, IERC20(address(usd)), address(this));
+        treasury = new Treasury(Gov.tl(gov), IERC20(address(usd)), address(this));
         nft = new PositionNFT(address(this));
     }
 
     function test_parametersRefusesARulesModuleThatIsNotItsOwn() public {
-        vm.expectRevert(ParametersBase.BadConfig.selector);
-        new Parameters(gov, address(this), ParametersRules(address(0x1234)));
-        ParametersRules other = new ParametersRules(makeAddr("another governor"));
-        vm.expectRevert(ParametersBase.BadConfig.selector);
-        new Parameters(gov, address(this), other);
+        vm.expectRevert(ParametersCommon.BadConfig.selector);
+        new Parameters(Gov.tl(gov), address(this), ParametersRules(address(0x1234)));
+        ParametersRules other = new ParametersRules(Gov.tl(makeAddr("another governor")));
+        vm.expectRevert(ParametersCommon.BadConfig.selector);
+        new Parameters(Gov.tl(gov), address(this), other);
     }
 
     function testFuzz_ledgerRefusesASettlementWithOtherImmutables(uint8 which) public {
@@ -59,7 +62,7 @@ contract AuditW3ModulesTest is Test {
             which == 6 ? PositionNFT(other) : nft,
             next
         );
-        vm.expectRevert(Ledger.BadSettlement.selector);
+        vm.expectRevert(LedgerActions.BadSettlement.selector);
         new Ledger(usd, params, pricer, address(treasury), address(this), IPulse(address(0)), nft, s);
     }
 

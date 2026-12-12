@@ -4,8 +4,9 @@ pragma solidity 0.8.38;
 import {Test} from "forge-std/Test.sol";
 import {MarketCalendar2} from "../../src/stocks/MarketCalendar2.sol";
 import {Governed} from "../../src/Governed.sol";
-import {MarketCalendar} from "../../src/house/feeds/MarketCalendar.sol";
+import {MarketCalendar} from "../utils/MarketCalendarV1.sol";
 import {RobinhoodConfig} from "../../script/DeployConfig.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice MarketCalendar2. PROPERTIES (each test names the one it proves):
 ///  K1 the regular session is exactly `MarketCalendar`'s (the audited one), for the same seed lists;
@@ -30,8 +31,8 @@ contract MarketCalendar2Test is Test {
 
     function setUp() public {
         (uint32[] memory closed, uint32[] memory early) = RobinhoodConfig.nyse2026to2028();
-        cal = new MarketCalendar2(governor, closed, early);
-        old = new MarketCalendar(governor, closed, early);
+        cal = new MarketCalendar2(Gov.tl(governor), closed, early);
+        old = new MarketCalendar(Gov.tl(governor), closed, early);
         vm.warp(_ny(2026, 10, 19, 10, 0, 4));
     }
 
@@ -138,9 +139,9 @@ contract MarketCalendar2Test is Test {
             if ((d + 4) % 7 != 0 && (d + 4) % 7 != 6) list[n++] = d;
         }
         vm.prank(governor);
-        cal.propose(abi.encode(uint8(1), uint8(1), list));
+        Gov.tlOf(address(cal)).queue(address(cal), abi.encode(uint8(1), uint8(1), list));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        cal.applyPending();
+        Gov.exec(address(cal));
         vm.expectRevert(MarketCalendar2.NoSession.selector);
         cal.nextOpen(uint256(d0) * 1 days);
     }
@@ -269,13 +270,13 @@ contract MarketCalendar2Test is Test {
         uint32[] memory list = new uint32[](1);
         list[0] = day;
         vm.prank(governor);
-        try cal.propose(abi.encode(uint8(1), status, list)) {
+        try Gov.tlOf(address(cal)).queue(address(cal), abi.encode(uint8(1), status, list)) {
             assertGt(day, today);
             vm.warp(now_ + 48 hours);
             uint256 applyDay = vm.getBlockTimestamp() / 1 days;
             probe = bound(probe, now_ - 5 days, (applyDay + 1) * 1 days - 1);
             (uint8 k0, uint64 lc0, uint64 o0, uint64 s0) = cal.session(probe);
-            try cal.applyPending() {
+            Gov.asGov(address(cal)); try Gov.tlOf(address(cal)).execute(Gov.idOf(address(cal))) {
                 assertGt(day, applyDay, "applied only to a day after today");
                 assertEq(cal.dayStatus(day), status);
                 (uint8 k1, uint64 lc1, uint64 o1, uint64 s1) = cal.session(probe);
@@ -297,21 +298,21 @@ contract MarketCalendar2Test is Test {
         list[0] = uint32(cal.daysFromCivil(2026, 12, 9));
         bytes memory p = abi.encode(uint8(1), uint8(1), list);
         vm.expectRevert();
-        cal.propose(p);
+        Gov.tlOf(address(cal)).queue(address(cal), p);
         vm.prank(governor);
-        cal.propose(p);
+        Gov.tlOf(address(cal)).queue(address(cal), p);
         vm.warp(vm.getBlockTimestamp() + 48 hours - 1);
         vm.expectRevert();
-        cal.applyPending();
+        Gov.exec(address(cal));
         vm.warp(vm.getBlockTimestamp() + 1);
-        cal.applyPending();
+        Gov.exec(address(cal));
         assertEq(_kind(_ny(2026, 12, 9, 12, 0, 5)), CLOSED);
         // bad kinds and statuses
         vm.startPrank(governor);
         vm.expectRevert();
-        cal.propose(abi.encode(uint8(1), uint8(3), list));
+        Gov.tlOf(address(cal)).queue(address(cal), abi.encode(uint8(1), uint8(3), list));
         vm.expectRevert();
-        cal.propose(abi.encode(uint8(9), uint8(1), list));
+        Gov.tlOf(address(cal)).queue(address(cal), abi.encode(uint8(9), uint8(1), list));
         vm.stopPrank();
     }
 
@@ -328,9 +329,9 @@ contract MarketCalendar2Test is Test {
         t[1] = _entry(cal.daysFromCivil(2028, 1, 10), 0);
         uint256 kept_ = cal.keptOffsets(); // goal audit GLP-5: SET_OFFSETS names the kept entries
         vm.prank(governor);
-        cal.propose(abi.encode(uint8(2), kept_, t));
+        Gov.tlOf(address(cal)).queue(address(cal), abi.encode(uint8(2), kept_, t));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        cal.applyPending();
+        Gov.exec(address(cal));
         assertEq(cal.offsets().length, 2);
         // the Friday before (computed EST since 11-07) is untouched
         assertEq(_kind(_ny(2027, 11, 5, 9, 30, 4)), REGULAR, "Fri 11-05 is still EDT by the rule");
@@ -358,13 +359,13 @@ contract MarketCalendar2Test is Test {
         t[1] = _entry(bound(d2, today - 2, today + 40), offs[o2 % 3]);
         uint256 kept_ = cal.keptOffsets(); // goal audit GLP-5: SET_OFFSETS names the kept entries
         vm.prank(governor);
-        try cal.propose(abi.encode(uint8(2), kept_, t)) {
+        try Gov.tlOf(address(cal)).queue(address(cal), abi.encode(uint8(2), kept_, t)) {
             assertTrue((t[0] >> 32) > today && (t[1] >> 32) > (t[0] >> 32), "accepted only ascending future days");
             vm.warp(now_ + 48 hours);
             uint256 applyDay = vm.getBlockTimestamp() / 1 days;
             probe = bound(probe, now_ - 5 days, (applyDay + 1) * 1 days - 1);
             (uint8 k0, uint64 lc0, uint64 op0, uint64 s0) = cal.session(probe);
-            try cal.applyPending() {
+            Gov.asGov(address(cal)); try Gov.tlOf(address(cal)).execute(Gov.idOf(address(cal))) {
                 (uint8 k1, uint64 lc1, uint64 op1, uint64 s1) = cal.session(probe);
                 assertEq(k1, k0, "no instant up to the end of today is reclassified");
                 assertEq(lc1, lc0);
@@ -387,23 +388,23 @@ contract MarketCalendar2Test is Test {
         vm.startPrank(governor);
         t[0] = _entry(today + 10, 3 hours);
         vm.expectRevert();
-        cal.propose(abi.encode(uint8(2), kept_, t));
+        Gov.tlOf(address(cal)).queue(address(cal), abi.encode(uint8(2), kept_, t));
         t[0] = _entry(today, 4 hours);
         vm.expectRevert();
-        cal.propose(abi.encode(uint8(2), kept_, t));
+        Gov.tlOf(address(cal)).queue(address(cal), abi.encode(uint8(2), kept_, t));
         t[0] = _entry(today + 10, 5 hours);
-        cal.propose(abi.encode(uint8(2), kept_, t));
+        Gov.tlOf(address(cal)).queue(address(cal), abi.encode(uint8(2), kept_, t));
         vm.stopPrank();
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        cal.applyPending();
+        Gov.exec(address(cal));
         assertEq(cal.offsetOf(today + 10), 5 hours);
         // a second proposal replaces the entry while it is still in the future
         t[0] = _entry(today + 12, 4 hours);
         kept_ = cal.keptOffsets(); // goal audit GLP-5: SET_OFFSETS names the kept entries
         vm.prank(governor);
-        cal.propose(abi.encode(uint8(2), kept_, t));
+        Gov.tlOf(address(cal)).queue(address(cal), abi.encode(uint8(2), kept_, t));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        cal.applyPending();
+        Gov.exec(address(cal));
         assertEq(cal.offsets().length, 1);
         assertEq(cal.offsetOf(today + 10), 4 hours, "October: back on the computed rule");
         assertEq(cal.offsetOf(today + 12), 4 hours);
@@ -412,9 +413,9 @@ contract MarketCalendar2Test is Test {
         uint64[] memory none = new uint64[](0);
         kept_ = cal.keptOffsets(); // goal audit GLP-5: SET_OFFSETS names the kept entries
         vm.prank(governor);
-        cal.propose(abi.encode(uint8(2), kept_, none));
+        Gov.tlOf(address(cal)).queue(address(cal), abi.encode(uint8(2), kept_, none));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        cal.applyPending();
+        Gov.exec(address(cal));
         assertEq(cal.offsets().length, 1, "a past entry is kept");
     }
 
@@ -423,6 +424,6 @@ contract MarketCalendar2Test is Test {
         assertEq(cal.seed(), keccak256(abi.encode(closed, early)));
         closed[0] = uint32(cal.daysFromCivil(2026, 10, 24)); // a Saturday
         vm.expectRevert();
-        new MarketCalendar2(governor, closed, early);
+        new MarketCalendar2(Gov.tl(governor), closed, early);
     }
 }

@@ -18,7 +18,8 @@ import {Pricer} from "src/house/Pricer.sol";
 import {PricerOracle} from "src/house/backstop/PricerOracle.sol";
 import {Backstop} from "src/house/backstop/Backstop.sol";
 import {ILedgerCover, IBackstopOracle} from "src/house/backstop/IBackstop.sol";
-import {IFeed} from "src/house/interfaces/IFeed.sol";
+import {IFeed} from "src/interfaces/IFeed.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 contract W6HTok {
     string public name = "t";
@@ -275,7 +276,7 @@ contract W6HFakeNotes {
     }
 }
 
-/// The house Treasury AS DEPLOYED by script/house/deploy/StageHouse.sol: `new Treasury(governor, usd, me)`, then
+/// The house Treasury AS DEPLOYED by script/house/deploy/StageHouse.sol: `new Treasury(Gov.tl(governor), usd, me)`, then
 /// `treasury.wire(ledger)`, and nothing else. The house has no fee notes, so `notes` stays zero and `wireNotes` stays open
 /// to the deployer key `me` for the Treasury's whole life.
 contract W6HHouseTreasuryWirerTest is Test {
@@ -287,7 +288,7 @@ contract W6HHouseTreasuryWirerTest is Test {
 
     function setUp() public {
         usd = new W6HPlainToken();
-        treasury = new Treasury(governor, IERC20(address(usd)), deployer);
+        treasury = new Treasury(Gov.tl(governor), IERC20(address(usd)), deployer);
         W6HLedgerAtRest ledger = new W6HLedgerAtRest();
         vm.prank(deployer);
         treasury.wire(ICoverable(address(ledger)));

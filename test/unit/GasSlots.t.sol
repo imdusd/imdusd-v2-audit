@@ -9,6 +9,7 @@ import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {IFeed} from "../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {ParametersBase} from "../../src/ParametersBase.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice GAS REVIEW: storage slots each user action CREATES (zero -> non-zero) and UPDATES. Under Glamsterdam's
 /// repricing (EIP-8037/8038, not final) a new slot costs 110,020 gas (now 22,100) and an update 12,100 (now 5,000), so the
@@ -136,11 +137,11 @@ contract GasSlotsTest is System {
         uint8 kind = params.SET_RISK();
         bytes memory payload = abi.encode(kind, ETH, r);
         vm.prank(governor);
-        params.propose(payload);
+        Gov.tlOf(address(params)).queue(address(params), payload);
         vm.warp(vm.getBlockTimestamp() + 48 hours + 1);
         ethMedian.set(2000e18);
         ethSpot.set(2000e18);
-        params.applyPending(kind);
+        Gov.exec(address(params), kind);
         assertEq(params.riskVersion(ETH), 1);
         // Accrue today's interest first (the Treasury's revenue meter opens today's bucket: not the open's slot).
         uint256 bobId = ledger.positionId(bob, ETH, 0);

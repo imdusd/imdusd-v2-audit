@@ -2,8 +2,7 @@
 pragma solidity 0.8.38;
 
 import {IFeed} from "../interfaces/IFeed.sol";
-import {FeedTraits} from "../house/feeds/FeedTraits.sol";
-import {IFeed as HFeed} from "../house/interfaces/IFeed.sol";
+import {FeedTraits} from "./FeedTraits.sol";
 
 /// @notice Prices a yield-bearing share (ERC-4626, or wstETH) from its exchange rate and a feed for the
 /// underlying, with the exchange rate's GROWTH capped.
@@ -25,7 +24,7 @@ import {IFeed as HFeed} from "../house/interfaces/IFeed.sol";
 /// (even the poke's own) still reads up to a ratcheted `highRate`. The take above the real rate stays at most ONE unpoked
 /// day's headroom (`highRate` is never more than that above a rate that only rises; marks are high-water marks), but not
 /// `maxGrowthPerSecond` x the time since the last poke. FG-3: a position's yield mark starts at max(rate, `highRate`)
-/// (LedgerBase._freshMark), so a return from a dip below `highRate` is never harvested.
+/// (LedgerCommon._freshMark), so a return from a dip below `highRate` is never harvested.
 contract RateFeed is IFeed {
     address public immutable rateSource;
     /// @dev `convertToAssets(uint256)` (called with 1e18) or a zero-argument getter such as wstETH's
@@ -127,6 +126,6 @@ contract RateFeed is IFeed {
     /// composite of a swarm leaf read proven. Converged = every input holds what its source attested (an input without the
     /// trait counts as converged, as in the house composites). The core Pricer reads no trait.
     function converged() external view returns (bool) {
-        return FeedTraits.converged(HFeed(address(underlying))) && FeedTraits.converged(HFeed(rateSource));
+        return FeedTraits.converged(underlying) && FeedTraits.converged(IFeed(rateSource));
     }
 }

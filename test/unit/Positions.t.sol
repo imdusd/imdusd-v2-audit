@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC721Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
 import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
@@ -178,7 +179,7 @@ contract PositionsTest is System {
         assertEq(ledger.position(a).collateral, 10e18);
         assertEq(ledger.position(b).collateral, 20e18);
         // Changing one leaves the other untouched.
-        Ledger.Position memory before = ledger.position(b);
+        LedgerCommon.Position memory before = ledger.position(b);
         vm.prank(alice);
         ledger.adjust(a, _a(0, -1_000e18, 0));
         assertEq(ledger.position(b).debt, before.debt, "the other position is untouched");
@@ -441,7 +442,7 @@ contract PositionsTest is System {
         Adjust memory a = Adjust(0, 100e18, 0, 0, 0, false, type(uint256).max, alice);
         uint256 deadline = vm.getBlockTimestamp() + 1 hours;
         bytes memory sig = _openSig(aliceKey, alice, ETH, 0, a, deadline);
-        vm.expectRevert(LedgerBase.NotOwner.selector);
+        vm.expectRevert(LedgerCommon.NotOwner.selector);
         nft.openFor(alice, ETH, 0, a, deadline, sig);
     }
 
@@ -471,7 +472,7 @@ contract PositionsTest is System {
         // a position with no debt has no rate to borrow at
         uint256 empty = _openAt(alice, ETH, 1, 10e18, 0, 0);
         sig = _borrowSig(aliceKey, alice, empty, 1_000e18, sink, deadline);
-        vm.expectRevert(LedgerBase.RateOutOfRange.selector);
+        vm.expectRevert(LedgerCommon.RateOutOfRange.selector);
         nft.borrowFor(empty, 1_000e18, sink, type(uint256).max, deadline, sig);
     }
 

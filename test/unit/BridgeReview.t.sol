@@ -90,11 +90,18 @@ contract BridgeReviewTest is TwoChains {
         return abi.encode(uint8(6), items);
     }
 
+    /// @dev Propose `payload` (accepted), let it mature, expect its apply to refuse UnpinnedLibrary(HOME_EID, lib), cancel it.
+    function _refusedAtQueue(bytes memory payload, address lib) internal {
+        vm.prank(safe);
+        vm.expectRevert(abi.encodeWithSelector(ImdBridge.UnpinnedLibrary.selector, HOME_EID, lib));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), payload);
+    }
+
     function _govern(ImdBridge b, bytes memory payload) internal {
         vm.prank(safe);
-        b.propose(payload);
+        Gov.tlOf(address(b)).queue(address(b), payload);
         _warp(48 hours);
-        b.applyPending();
+        Gov.exec(address(b));
     }
 
     // ------------------------------------------------------------ F1: pinned libraries
@@ -127,26 +134,24 @@ contract BridgeReviewTest is TwoChains {
         assertEq(rhEp.effectiveReceiveConfig(address(rh.bridge), HOME_EID).length, 0, "the library's defaults verify now");
     }
 
+    /// The structure pass: the pin is a plain check at queue (and again at execute: W8BridgeConfigPin). Each unpinned case
+    /// below is refused when queued.
     function test_reviewF1_setConfigRefusesAnUnpinnedLibrary() public {
         bytes memory cfg = _cfg(receiveLib, HOME_EID, 2, _uln(15, 3, _dvns(dvnA, dvnB)));
         bytes memory sendCfg = _cfg(sendLib, HOME_EID, 2, _uln(20, 3, _dvns(dvnA, dvnB)));
-        vm.prank(safe);
-        vm.expectRevert(abi.encodeWithSelector(ImdBridge.UnpinnedLibrary.selector, HOME_EID, receiveLib));
-        rh.bridge.propose(cfg);
+        _refusedAtQueue(cfg, receiveLib);
         // pinned in the same BATCH: accepted (any position in the batch)
         vm.prank(safe);
-        rh.bridge.propose(_batch4(cfg, _pinReceive(HOME_EID, receiveLib), _pinSend(HOME_EID, sendLib), sendCfg));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), _batch4(cfg, _pinReceive(HOME_EID, receiveLib), _pinSend(HOME_EID, sendLib), sendCfg));
         vm.prank(safe);
-        rh.bridge.cancel();
+        Gov.cancel(address(rh.bridge));
         // pinned for another eid only: refused
-        vm.prank(safe);
-        vm.expectRevert(abi.encodeWithSelector(ImdBridge.UnpinnedLibrary.selector, HOME_EID, receiveLib));
-        rh.bridge.propose(_batch(cfg, _pinReceive(40_161, receiveLib), _pinSend(HOME_EID, sendLib)));
+        _refusedAtQueue(
+            _batch(cfg, _cfg(receiveLib, 40_161, 2, _uln(20, 3, _dvns(dvnA, dvnB))), _pinReceive(40_161, receiveLib)), receiveLib
+        );
         // a library LayerZero moved to (not ours): refused even after we pinned the old one
         _open();
-        vm.prank(safe);
-        vm.expectRevert(abi.encodeWithSelector(ImdBridge.UnpinnedLibrary.selector, HOME_EID, movedLib));
-        rh.bridge.propose(_cfg(movedLib, HOME_EID, 2, _uln(15, 3, _dvns(dvnA, dvnB))));
+        _refusedAtQueue(_cfg(movedLib, HOME_EID, 2, _uln(15, 3, _dvns(dvnA, dvnB))), movedLib);
         // a migration = re-pin + config in one BATCH
         _govern(
             rh.bridge,
@@ -174,7 +179,7 @@ contract BridgeReviewTest is TwoChains {
     function _refused(bytes memory uln, uint8 reason) internal {
         vm.prank(safe);
         vm.expectRevert(abi.encodeWithSelector(ImdBridge.WeakConfig.selector, reason));
-        rh.bridge.propose(_batch(_cfg(receiveLib, HOME_EID, 2, uln), _pinSend(HOME_EID, sendLib), _pinReceive(HOME_EID, receiveLib)));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), _batch(_cfg(receiveLib, HOME_EID, 2, uln), _pinSend(HOME_EID, sendLib), _pinReceive(HOME_EID, receiveLib)));
     }
 
     function test_reviewF2_refusesOneRequiredDvn() public {
@@ -221,11 +226,11 @@ contract BridgeReviewTest is TwoChains {
         // home's SEND config: the source is Ethereum (15 passes); rh's SEND config: the source is 4663 (20 needed)
         vm.prank(safe);
         vm.expectRevert(abi.encodeWithSelector(ImdBridge.WeakConfig.selector, uint8(6)));
-        rh.bridge.propose(
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), 
             _batch(_cfg(sendLib, HOME_EID, 2, _uln(19, 3, _dvns(dvnA, dvnB))), _pinSend(HOME_EID, sendLib), _pinReceive(HOME_EID, receiveLib))
         );
         vm.prank(safe);
-        rh.bridge.propose(
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), 
             _batch4(
                 _pinSend(HOME_EID, sendLib),
                 _pinReceive(HOME_EID, receiveLib),
@@ -234,7 +239,7 @@ contract BridgeReviewTest is TwoChains {
             )
         );
         vm.prank(safe);
-        home.bridge.propose(
+        Gov.tlOf(address(home.bridge)).queue(address(home.bridge), 
             _batch4(
                 _pinSend(RH_EID, sendLib),
                 _pinReceive(RH_EID, receiveLib),
@@ -244,10 +249,10 @@ contract BridgeReviewTest is TwoChains {
         );
         // home RECEIVING from 4663: 20
         vm.prank(safe);
-        home.bridge.cancel();
+        Gov.cancel(address(home.bridge));
         vm.prank(safe);
         vm.expectRevert(abi.encodeWithSelector(ImdBridge.WeakConfig.selector, uint8(6)));
-        home.bridge.propose(
+        Gov.tlOf(address(home.bridge)).queue(address(home.bridge), 
             _batch(_cfg(receiveLib, RH_EID, 2, _uln(15, 3, _dvns(dvnA, dvnB))), _pinSend(RH_EID, sendLib), _pinReceive(RH_EID, receiveLib))
         );
     }
@@ -273,7 +278,7 @@ contract BridgeReviewTest is TwoChains {
     function _refusedRaw(bytes memory cfg, uint8 reason) internal {
         vm.prank(safe);
         vm.expectRevert(abi.encodeWithSelector(ImdBridge.WeakConfig.selector, reason));
-        rh.bridge.propose(_batch(cfg, _pinSend(HOME_EID, sendLib), _pinReceive(HOME_EID, receiveLib)));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), _batch(cfg, _pinSend(HOME_EID, sendLib), _pinReceive(HOME_EID, receiveLib)));
     }
 
     function test_reviewF2_shippedConfigsPassTheFloors() public {
@@ -343,7 +348,7 @@ contract BridgeReviewTest is TwoChains {
         // (QUEUE_BREAKER, whales; 100,000 per path since 2026-11-30): 20,000 queued is under the breaker, so the path stays open and
         // the finding's end state needs only the Safe not cancelling within DELAY: anyone claims it then
         assertLe(rh.bridge.queued(), LzPaths.QUEUE_BREAKER);
-        (,, bool tripped,,,,) = rh.bridge.breakers(HOME_EID);
+        (, bool tripped,,,) = rh.bridge.breakers(HOME_EID);
         assertFalse(tripped);
         bytes32 k = _claimKey(homeEp, i);
         _warp(LzPaths.CLAIM_DELAY - 1);
@@ -354,47 +359,15 @@ contract BridgeReviewTest is TwoChains {
         assertEq(rh.usd.balanceOf(attacker), 20_000e18);
     }
 
-    function test_reviewF3_timelockedBurnAndSkipOnlyOnAPausedPath() public {
-        _open();
-        (uint256 i, uint64 n, bytes32 sender) = _forged(60_000e18);
-        bytes memory burnIt = abi.encode(uint8(10), HOME_EID, sender, n, homeEp.payloadHashOf(i));
-        // a burn of a live payload only on a paused path
-        vm.prank(safe);
-        vm.expectRevert(abi.encodeWithSelector(ImdBridge.PathOpen.selector, HOME_EID));
-        rh.bridge.propose(burnIt);
-        vm.prank(safe);
-        rh.bridge.pause(HOME_EID);
-        // the head nonce (above lazyInboundNonce) cannot be burned on EndpointV2: goal audit BIA-F1, accepted and a no-op at
-        // apply (the endpoint decides; it was refused at proposal since wave 4 L1); the hash is voided here all the same
-        _govern(rh.bridge, burnIt);
-        assertEq(rhEp.inboundPayloadHash(address(rh.bridge), HOME_EID, sender, n), homeEp.payloadHashOf(i), "endpoint unchanged");
-        assertTrue(rh.bridge.voided(homeEp.payloadHashOf(i)));
-        // nor skipped: it holds a payload (a no-op too)
-        _govern(rh.bridge, abi.encode(uint8(8), HOME_EID, sender, n));
-        assertEq(rhEp.lazyInboundNonce(address(rh.bridge), HOME_EID, sender), n - 1, "not skipped");
-        // skip a nonce that was never verified: only the first nonce with no hash (n + 1)
-        _govern(rh.bridge, abi.encode(uint8(8), HOME_EID, sender, uint64(n + 1)));
-        assertEq(rhEp.lazyInboundNonce(address(rh.bridge), HOME_EID, sender), n + 1);
-        // n now sits at or below lazyInboundNonce with its hash: burnable for good
-        _govern(rh.bridge, burnIt);
-        assertEq(rhEp.inboundPayloadHash(address(rh.bridge), HOME_EID, sender, n), bytes32(0));
-        assertFalse(homeEp.reverify(i), "burned: not re-verifiable");
-        assertFalse(homeEp.deliver(i));
-        // a void naming this chain's own eid is refused
-        vm.prank(safe);
-        vm.expectRevert(ImdBridge.BadPayload.selector);
-        rh.bridge.propose(abi.encode(uint8(9), RH_EID, sender, n, bytes32(0)));
-    }
-
     function test_instantActsAreTheGovernorsOnly() public {
         _open();
-        (uint256 i, uint64 n,) = _forged(1_000e18);
+        (uint256 i, uint64 n, bytes32 sender) = _forged(1_000e18);
         bytes32 h = homeEp.payloadHashOf(i);
         vm.startPrank(attacker);
         vm.expectRevert(Governed.NotGovernor.selector);
         rh.bridge.voidPayload(h);
         vm.expectRevert(Governed.NotGovernor.selector);
-        rh.bridge.hold(HOME_EID, n);
+        rh.bridge.refuse(HOME_EID, sender, n, h);
         vm.expectRevert(Governed.NotGovernor.selector);
         rh.bridge.pause(HOME_EID);
         vm.stopPrank();
@@ -476,11 +449,11 @@ contract BridgeReviewTest is TwoChains {
         _open();
         // the Safe lowers rh's outbound 10k -> 1k a day; the window is filled in the block it applies
         vm.prank(safe);
-        rh.bridge.propose(_path(HOME_EID, _peer(home.bridge), 1_000e18, IN_LIMIT));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), _path(HOME_EID, _peer(home.bridge), 1_000e18, IN_LIMIT));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         _sendFromRh(alice, OUT_LIMIT);
         assertEq(rh.bridge.availableOut(HOME_EID), 0);
-        rh.bridge.applyPending();
+        Gov.exec(address(rh.bridge));
         (uint256 limit, uint256 inFlight) = _outbound(rh.bridge, HOME_EID);
         assertEq(limit, 1_000e18);
         assertEq(inFlight, 1_000e18, "full window stays full, scaled: 10k/10k -> 1k/1k");
@@ -492,10 +465,10 @@ contract BridgeReviewTest is TwoChains {
     function test_reviewF7_halfUsedWindowStaysHalfUsedAfterALowering() public {
         _open();
         vm.prank(safe);
-        rh.bridge.propose(_path(HOME_EID, _peer(home.bridge), 2_000e18, IN_LIMIT));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), _path(HOME_EID, _peer(home.bridge), 2_000e18, IN_LIMIT));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         _sendFromRh(alice, 5_000e18);
-        rh.bridge.applyPending();
+        Gov.exec(address(rh.bridge));
         (, uint256 inFlight) = _outbound(rh.bridge, HOME_EID);
         assertEq(inFlight, 1_000e18);
         assertEq(rh.bridge.availableOut(HOME_EID), 1_000e18);
@@ -505,7 +478,8 @@ contract BridgeReviewTest is TwoChains {
         _open();
         vm.prank(safe);
         vm.expectRevert(abi.encodeWithSelector(ImdBridge.PathOpen.selector, HOME_EID));
-        rh.bridge.propose(_path(HOME_EID, _peer(home.bridge), OUT_LIMIT, 1_000e18));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), _path(HOME_EID, _peer(home.bridge), OUT_LIMIT, 1_000e18));
+        Gov.clear(address(rh.bridge));
         vm.prank(safe);
         rh.bridge.pause(HOME_EID);
         _govern(rh.bridge, _path(HOME_EID, _peer(home.bridge), OUT_LIMIT, 1_000e18));
@@ -518,12 +492,12 @@ contract BridgeReviewTest is TwoChains {
     function test_reviewF7_raisingRestartsTheInboundWindowFull() public {
         _open();
         vm.prank(safe);
-        rh.bridge.propose(_path(HOME_EID, _peer(home.bridge), OUT_LIMIT, 100_000e18));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), _path(HOME_EID, _peer(home.bridge), OUT_LIMIT, 100_000e18));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         deal(address(home.usd), alice, 10_000e18, true);
         _sendFrom(alice, 10_000e18);
         assertTrue(homeEp.deliver(homeEp.packetCount() - 1));
-        rh.bridge.applyPending();
+        Gov.exec(address(rh.bridge));
         (, uint256 inFlight) = _inbound(rh.bridge, HOME_EID);
         assertEq(inFlight, 100_000e18, "a raise restarts the window full");
         assertEq(rh.bridge.availableIn(HOME_EID), 0);
@@ -580,6 +554,7 @@ contract BridgeReviewTest is TwoChains {
 
 import {RobinhoodConfig} from "../../script/DeployConfig.sol";
 import {LzChains, LzPaths} from "../../script/LzPaths.sol";
+import {Gov} from "../utils/Gov.sol";
 
 library RobinhoodConfigProbe {
     function batch4663() internal pure returns (bytes memory) {

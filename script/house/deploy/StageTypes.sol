@@ -5,16 +5,16 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {ParametersBase} from "../../../src/house/ParametersBase.sol";
 import {Parameters} from "../../../src/house/Parameters.sol";
-import {Join} from "../../../src/house/Join.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {Join} from "../../../src/Join.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {SeatJoin} from "../../../src/house/seats/SeatJoin.sol";
 import {IImdAgentAdapter} from "../../../src/house/seats/SeatAccount.sol";
 import {SeatFeed, SeatSpotLeg} from "../../../src/house/feeds/SeatFeed.sol";
 import {DeployTypes} from "../DeployConfig.sol";
 import {DeployBase} from "./DeployBase.sol";
 
-/// @notice Stage 3, the collateral types: one join per type, wired, registered at genesis; the seat and stock modules
-/// where a config turns them on; and the chain's debt cap where capped. (Day 1: no migrator line here; the Migrator's
+/// @notice Stage 3, the collateral types: one join per type, wired, registered at genesis; the seat module
+/// where a config turns it on; and the chain's debt cap where capped. (Day 1: no migrator line here; the Migrator's
 /// cap is its row in the minter hub, added by the hub's own 48 h proposal.)
 abstract contract StageTypes is DeployBase {
 
@@ -52,8 +52,6 @@ abstract contract StageTypes is DeployBase {
         // 3b. The seat type: its join is its own collateral token. Its legs may be empty here (the beta): the
         // type then prices at 0 until the first median + spot are relayed.
         if (cfg.seats.enabled) _deploySeats(cfg, d, me);
-        // 3b'. Stock tokens (Robinhood): vault + market-hours feed + capped rate + USDG auction join per type.
-        if (cfg.stocks.types.length != 0) _deployStocks(cfg, d, me);
 
         // 3c. The chain's global debt cap, where the chain is capped. Never uncapped afterwards.
         if (cfg.chain.capped && d.params.chainCapped() && d.params.chainLine() != cfg.chain.chainLine) {

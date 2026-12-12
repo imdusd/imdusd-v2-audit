@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
-import {ChainlinkFeed} from "../../../src/house/feeds/ChainlinkFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
+import {ChainlinkFeed} from "../../../src/feeds/ChainlinkFeed.sol";
 import {ProductFeed} from "../../../src/house/feeds/ProductFeed.sol";
 import {RateFeed} from "../../../src/house/feeds/RateFeed.sol";
 import {LivePoolPrice} from "../../../src/house/feeds/LivePoolPrice.sol";

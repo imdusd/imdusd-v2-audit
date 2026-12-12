@@ -14,7 +14,7 @@ import {StateLibrary} from "v4-core/src/libraries/StateLibrary.sol";
 import {MockFeed} from "../utils/Mocks.sol";
 import {DepthSampler} from "../../../src/house/feeds/DepthSampler.sol";
 import {ImdDepth} from "../../../src/house/feeds/ImdDepth.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {DeployTypes, MainnetConfig, BetaConfig} from "../../../script/house/DeployConfig.sol";
 import {Mainnet as A} from "./MainnetAddresses.sol";
 

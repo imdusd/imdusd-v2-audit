@@ -13,6 +13,7 @@ import {ERC4626Adapter} from "../../src/peg/ERC4626Adapter.sol";
 import {IMinterHub} from "../../src/hub/IMinterHub.sol";
 import {MinterHub} from "../../src/hub/MinterHub.sol";
 import {IFeed} from "../../src/interfaces/IFeed.sol";
+import {Gov} from "./Gov.sol";
 
 /// @notice A stablecoin whose issuer can freeze an account (USDC's `isBlacklisted`): a frozen account neither sends nor
 /// receives.
@@ -172,7 +173,7 @@ abstract contract StableBase is System {
         IStableModule.LegConfig[] memory legs = new IStableModule.LegConfig[](2);
         legs[0] = _legUsdc();
         legs[1] = _legUsds(address(adapter));
-        mod = new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), governor, legs);
+        mod = new StableModule(IERC20(address(usd)), IMinterHub(address(hub)), Gov.tl(governor), legs);
         require(address(mod) == predicted, "module address");
         modRow = _addSpoke(address(mod), 1_000_000e18, false);
         address[3] memory users = [alice, bob, carol];
@@ -209,20 +210,22 @@ abstract contract StableBase is System {
 
     function _propose(bytes memory payload) internal {
         vm.prank(governor);
-        mod.propose(payload);
+        Gov.tlOf(address(mod)).queue(address(mod), payload);
     }
 
     function _govern(bytes memory payload) internal {
         _propose(payload);
         _pass(48 hours);
-        mod.applyPending(abi.decode(payload, (uint8)));
+        Gov.exec(address(mod), abi.decode(payload, (uint8)));
     }
 
-    /// @dev The Safe drops leg `i`'s vault, naming the adapter listed now (wave-7 judge M2: the act names what it drops).
-    function _abandon(uint256 i) internal {
-        address a = mod.leg(i).adapter;
+    /// @dev The Safe's route out of a vault that will not pay (the structure pass): cut the share at once, then SET_YIELD to
+    /// NO adapter (48 h), which drops the record of whatever is still booked without calling the vault.
+    function _dropVault(uint256 i) internal {
+        StableModule.Leg memory l = mod.leg(i);
         vm.prank(governor);
-        mod.abandonVault(i, a);
+        mod.lowerYield(i, 0);
+        _govern(abi.encode(uint8(SET_YIELD | i), address(0), uint16(0), l.idleBps, l.idleFloor, l.maxYieldBps));
     }
 
     function _scale(address stable) internal view returns (uint256) {

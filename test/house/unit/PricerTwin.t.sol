@@ -6,11 +6,11 @@ import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {ParametersBase} from "../../../src/house/ParametersBase.sol";
 import {Pricer} from "../../../src/house/Pricer.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {SwarmFeed} from "../../../src/house/feeds/SwarmFeed.sol";
 import {SwarmPricePolicy, SwarmNhiPolicy} from "../../../src/house/feeds/SwarmFeeds.sol";
 import {ProductFeed} from "../../../src/house/feeds/ProductFeed.sol";
-import {FeedTraits} from "../../../src/house/feeds/FeedTraits.sol";
+import {FeedTraits} from "../../../src/feeds/FeedTraits.sol";
 
 /// @dev A real clamp leaf (production question binding) with a TEST-ONLY door to `_accept`, so a target is set without a
 /// signature. The clamp, the epoch and the traits are the production code.

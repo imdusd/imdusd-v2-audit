@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {BackstopCommon} from "../../../src/common/BackstopCommon.sol";
+import {PricerOracleCommon} from "../../../src/common/PricerOracleCommon.sol";
 import "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -13,7 +15,7 @@ import {IBackstopOracle, ILedgerCover} from "../../../src/house/backstop/IBackst
 import {Pricer} from "../../../src/house/Pricer.sol";
 import {Parameters} from "../../../src/house/Parameters.sol";
 import {ParametersBase} from "../../../src/house/ParametersBase.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {LivePoolPrice} from "../../../src/house/feeds/LivePoolPrice.sol";
 import {ProductFeed} from "../../../src/house/feeds/ProductFeed.sol";
 
@@ -95,7 +97,7 @@ contract AuditW7JudgeHouseTest is HouseRig {
         // the wait proper: the one-leg-above answer (priced, refused) makes the report wait
         vm.mockCall(
             address(oracle),
-            abi.encodeWithSelector(PricerOracle.priceOf.selector, address(simd)),
+            abi.encodeWithSelector(PricerOracleCommon.priceOf.selector, address(simd)),
             abi.encode(uint256(1.5e18), uint256(1.9e18), false)
         );
         vm.expectRevert(bytes4(keccak256("EdgeCoverFailed()"))); // the report waits
@@ -108,7 +110,7 @@ contract AuditW7JudgeHouseTest is HouseRig {
         ledger.reportLoss(SIMD); // the wait ends
         assertEq(edge.owedBadDebt(), 0);
         vm.prank(carol);
-        (bool ok, bytes memory err) = address(edge).call(abi.encodeCall(Backstop.withdraw, (carol)));
+        (bool ok, bytes memory err) = address(edge).call(abi.encodeCall(BackstopCommon.withdraw, (carol)));
         assertTrue(ok, string.concat("the matured request lapsed during the wait: ", vm.toString(err)));
     }
 
@@ -120,7 +122,7 @@ contract AuditW7JudgeHouseTest is HouseRig {
         edge.requestWithdraw(shares);
         _skip(7 days + 2 days + 1); // lapsed, no wait
         vm.prank(carol);
-        vm.expectRevert(Backstop.Expired.selector);
+        vm.expectRevert(BackstopCommon.Expired.selector);
         edge.withdraw(carol);
     }
 }

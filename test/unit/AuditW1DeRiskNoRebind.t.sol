@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LiquidatorCommon} from "src/common/LiquidatorCommon.sol";
 import {Modules} from "test/utils/Modules.sol";
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -17,6 +18,7 @@ import {Liquidator} from "src/Liquidator.sol";
 import {Join} from "src/Join.sol";
 import {IFeed} from "src/interfaces/IFeed.sol";
 import {Adjust} from "src/interfaces/IPositions.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract W1RvRVToken is ERC20 {
     constructor() ERC20("WETH", "WETH") {}
@@ -68,7 +70,7 @@ contract W1RvProofRiskVersionRebind is Test {
         usd = new ImdUSD(address(this), 10_000_000e18, address(0));
         params = Modules.newParameters(governor, address(this));
         pricer = new Pricer(params);
-        treasury = new Treasury(governor, IERC20(address(usd)), address(this));
+        treasury = new Treasury(Gov.tl(governor), IERC20(address(usd)), address(this));
         PositionNFT nft_ = new PositionNFT(address(this));
         ledger = Modules.newLedger(usd, params, pricer, address(treasury), address(this), IPulse(address(0)), nft_);
         nft_.bind(address(ledger));
@@ -113,9 +115,9 @@ contract W1RvProofRiskVersionRebind is Test {
         // Governance raises mat 140% -> 160%: version 1 pushed with bindAt = now + 7 days.
         uint8 kind = params.SET_RISK();
         vm.prank(governor);
-        params.propose(abi.encode(kind, ETH, _risk(1.6e18, 0.1e18)));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(kind, ETH, _risk(1.6e18, 0.1e18)));
         vm.warp(block.timestamp + 48 hours);
-        params.applyPending();
+        Gov.exec(address(params));
         feed.set(2000e18);
         assertEq(params.riskVersion(ETH), 1);
 
@@ -136,7 +138,7 @@ contract W1RvProofRiskVersionRebind is Test {
         assertEq(ledger.position(a).version, 0, "bound to a version whose bindAt has not passed");
         assertTrue(okA, "healthy at the version in force (140%)");
         vm.prank(keeper);
-        vm.expectRevert(Liquidator.Healthy.selector);
+        vm.expectRevert(LiquidatorCommon.Healthy.selector);
         liquidator.liquidate(a);
     }
 }

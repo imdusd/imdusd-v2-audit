@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {LedgerBase} from "../../src/LedgerBase.sol";
 import {Ledger} from "../../src/Ledger.sol";
@@ -8,6 +9,7 @@ import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {HubBase} from "../utils/HubBase.sol";
 import {TestSpoke} from "../utils/HubKit.sol";
 import {ImdUSD} from "../../src/ImdUSD.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// One transaction of burns and re-mints through a hub spoke (the stable module's redeem / mint route). `ops[i] > 0` mints,
 /// `< 0` burns; the caller arranges the net.
@@ -50,9 +52,9 @@ contract FixReviewD1BrakeRoundTripTest is HubBase {
         _borrow(alice, 100e18, 100_000e18);
         uint8 k = params.SET_EXOTIC_MARGIN();
         vm.prank(governor);
-        params.propose(abi.encode(k, MARGIN));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, MARGIN));
         _pass(48 hours);
-        params.applyPending(k);
+        Gov.exec(address(params), k);
         house.mint(address(house), 50_000e18);
         mod.mint(address(mod), 50_000e18);
         _pass(3 hours); // the supply has stood for more than a whole bucket
@@ -68,7 +70,7 @@ contract FixReviewD1BrakeRoundTripTest is HubBase {
         try ledger.open(ETH, uint256(keccak256(abi.encode(vm.getBlockTimestamp(), gasleft()))), Adjust(int256(10e18), int256(1_000e18), 0.05e18, p, n, false, type(uint256).max, address(0))) {
             ok = true;
         } catch (bytes memory err) {
-            assertEq(bytes4(err), LedgerBase.Braked.selector, "only the brake refuses");
+            assertEq(bytes4(err), LedgerCommon.Braked.selector, "only the brake refuses");
         }
     }
 

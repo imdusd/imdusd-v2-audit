@@ -3,6 +3,7 @@ pragma solidity 0.8.38;
 
 import {W5Bridge} from "../utils/W5Bridge.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Wave-5 audit 74838ad4, MEDIUM 1 (judge; flow, economics, math): anyone could make the Safe's instant tighten revert
 /// NotTighter by applying a matured SET_DELAY just before it (applyPending is permissionless), and Governed.cancel() reverted
@@ -25,14 +26,13 @@ contract AuditW5BridgeTightenRaceTest is W5Bridge {
         uint256 f = homeEp.packetCount() - 1;
         uint40 t0 = uint40(vm.getBlockTimestamp());
         _warp(11 hours);
-        vm.prank(attacker);
-        rh.applyPending(); // B becomes 80,000 just before the Safe's transaction
+        Gov.execNotBy(attacker, address(rh)); // B becomes 80,000 just before the Safe's transaction
         vm.prank(safe);
         rh.tighten(HOME, 0, D, B, t0); // signed against B 100,000: must still land
         _warp(30 days);
         assertFalse(_tryClaim(f), "a forged claim minted although the Safe tightened within D");
         assertEq(rhTok.balanceOf(attacker), 0);
-        (uint256 breaker,, uint40 cut,,,) = _brk();
+        (uint256 breaker,, uint40 cut,) = _brk();
         assertEq(breaker, 80_000e18, "the tighter of the two breakers stands");
         assertEq(cut, t0);
         assertEq(_cap(), 0);
@@ -42,20 +42,19 @@ contract AuditW5BridgeTightenRaceTest is W5Bridge {
     function test_cancelInAnIncidentBatchCannotBeReverted() public {
         _proposeRh(_setDelayP(C, 1 days, B, 0));
         _warp(48 hours);
-        vm.prank(attacker);
-        rh.applyPending(); // nothing pending any more
+        Gov.execNotBy(attacker, address(rh)); // nothing pending any more
         vm.startPrank(safe);
-        rh.cancel(); // the batch's first call: must not revert
+        Gov.cancel(address(rh)); // the batch's first call: must not revert
         rh.tighten(HOME, 0, D, B, uint40(vm.getBlockTimestamp())); // delay 12 h < 1 day now: clamped, not reverted
-        rh.cancel();
+        Gov.cancel(address(rh));
         rh.pause(HOME);
         vm.stopPrank();
-        (, uint256 delay,,,,) = _brk();
+        (, uint256 delay,,) = _brk();
         assertEq(delay, 1 days, "the longer delay stands");
         assertTrue(rh.paused(HOME));
     }
 
-    /// Property, fuzzed: from any valid settings (C, D, B, cutoff), a tighten with ANY arguments lands, bumps the version
+    /// Property, fuzzed: from any valid settings (C, D, B, cutoff), a tighten with ANY arguments lands
     /// and leaves each field at the tighter of the two (cap and breaker min, delay max within MAX_DELAY, cutoff the earlier
     /// non-zero one).
     function testFuzz_tightenAlwaysLandsAtTheTighterOfBoth(
@@ -74,11 +73,9 @@ contract AuditW5BridgeTightenRaceTest is W5Bridge {
         vm.prank(safe);
         rh.pause(HOME); // wave-7 judge C14: a shortening needs the path paused (at propose and at apply)
         _governRh(_setDelayP(cap0, d0, b0, cut0));
-        uint32 v0 = _version();
         vm.prank(safe);
         rh.tighten(HOME, capA, dA, bA, cutA);
-        (uint256 breaker, uint256 delay, uint40 cut, uint32 v,,) = _brk();
-        assertEq(v, v0 + 1, "version bumped");
+        (uint256 breaker, uint256 delay, uint40 cut,) = _brk();
         assertEq(_cap(), _min(capA / 1e12, cap0 / 1e12) * 1e12, "cap = the lower");
         assertEq(breaker, _min(bA / 1e12, b0 / 1e12) * 1e12, "breaker = the lower");
         assertEq(delay, _max(_min(dA, uint256(7 days)), d0), "delay = the longer, within MAX_DELAY");
@@ -95,15 +92,14 @@ contract AuditW5BridgeTightenRaceTest is W5Bridge {
         rh.pause(HOME); // wave-7 judge C14: a shortening needs the path paused (at propose and at apply)
         _proposeRh(_setDelayP(capP, dP, bP, cutP));
         _warp(48 hours);
-        vm.prank(attacker);
-        rh.applyPending();
+        Gov.execNotBy(attacker, address(rh));
         uint40 now_ = uint40(vm.getBlockTimestamp());
         vm.startPrank(safe);
-        rh.cancel();
+        Gov.cancel(address(rh));
         rh.tighten(HOME, 0, D, B, now_);
         vm.stopPrank();
         assertEq(_cap(), 0);
-        (,, uint40 cut,,,) = _brk();
+        (,, uint40 cut,) = _brk();
         assertTrue(cut != 0 && cut <= now_, "the cutoff stands at or before the Safe's");
     }
 

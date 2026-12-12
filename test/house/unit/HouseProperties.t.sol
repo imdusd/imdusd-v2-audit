@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerActions} from "../../../src/common/LedgerActions.sol";
+import {LedgerCommon} from "../../../src/common/LedgerCommon.sol";
+import {ParametersCommon} from "../../../src/common/ParametersCommon.sol";
 import {HouseRig} from "../utils/HouseRig.sol";
 import {Modules} from "../utils/Modules.sol";
 import {ParametersBase} from "../../../src/house/ParametersBase.sol";
 import {LedgerBase} from "../../../src/house/LedgerBase.sol";
 import {Ledger} from "../../../src/house/Ledger.sol";
 import {Treasury} from "../../../src/house/Treasury.sol";
-import {PositionNFT} from "../../../src/house/PositionNFT.sol";
+import {PositionNFT} from "../../../src/PositionNFT.sol";
 import {IPulse} from "../../../src/house/LedgerBase.sol";
 import {MinterHub} from "../../../src/hub/MinterHub.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
-import {Join} from "../../../src/house/Join.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
+import {Join} from "../../../src/Join.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 /// @notice The house: one named test per house property (B1-B10), plus the wiring guard, the booked interest and the
 /// permit front-run. Each is checked against a deliberately broken variant of the source (script/house/mutate-house.py).
@@ -199,11 +203,11 @@ contract HousePropertiesTest is HouseRig {
         });
         uint8 kind = params.ADD_ILK();
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.BadConfig.selector);
-        params.propose(abi.encode(kind, bytes32("ETH2"), c, _risk(1.4e18, 1_000e18)));
+        vm.expectRevert(ParametersCommon.BadConfig.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(kind, bytes32("ETH2"), c, _risk(1.4e18, 1_000e18)));
         c.redeemable = false;
         vm.prank(governor);
-        params.propose(abi.encode(kind, bytes32("ETH2"), c, _risk(1.4e18, 1_000e18))); // the same type, not redeemable
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(kind, bytes32("ETH2"), c, _risk(1.4e18, 1_000e18))); // the same type, not redeemable
     }
 
     /// B4: a healthy position's collateral leaves it only by its owner: a stranger calling any Ledger or Liquidator entry
@@ -214,9 +218,9 @@ contract HousePropertiesTest is HouseRig {
     {
         uint256 id = _open(alice, SIMD, 10_000e18, 10_000e18, 0.05e18);
         bytes4[17] memory sels = [
-            Ledger.adjust.selector, Ledger.addFor.selector, Ledger.repayFor.selector, Ledger.setRate.selector,
-            Ledger.harvest.selector, Ledger.onTransfer.selector, Ledger.cover.selector, Ledger.retire.selector,
-            Ledger.reportLoss.selector, Ledger.accrue.selector, Ledger.lift.selector, Ledger.liquidatePosition.selector,
+            LedgerActions.adjust.selector, LedgerActions.addFor.selector, LedgerActions.repayFor.selector, LedgerActions.setRate.selector,
+            LedgerActions.harvest.selector, LedgerActions.onTransfer.selector, LedgerActions.cover.selector, LedgerActions.retire.selector,
+            Ledger.reportLoss.selector, LedgerActions.accrue.selector, Ledger.lift.selector, Ledger.liquidatePosition.selector,
             Ledger.writeOff.selector, liquidator.bark.selector, bytes4(keccak256("liquidate(uint256)")),
             bytes4(keccak256("bite(uint256)")), liquidator.settle.selector
         ];
@@ -239,9 +243,9 @@ contract HousePropertiesTest is HouseRig {
     function test_B6_identityAfterEveryPath() public {
         uint8 kind = hub.SET_RESERVE_SHARE() | uint8(houseRow);
         vm.prank(governor);
-        hub.propose(abi.encode(kind, uint16(2_000)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(kind, uint16(2_000)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        hub.applyPending(kind);
+        Gov.exec(address(hub), kind);
         uint256 ia = _open(alice, SIMD, 100_000e18, 50_000e18, 0.2e18);
         uint256 ib = _open(bob, SIMD, 2_000e18, 5_000e18, 0.2e18); // inside the sleeve's 60-day bootstrap allowance
         _checkB6();
@@ -359,13 +363,13 @@ contract HousePropertiesTest is HouseRig {
         uint256 bad = _houseBad();
         assertGt(bad, 0);
         vm.prank(alice);
-        vm.expectPartialRevert(LedgerBase.Braked.selector);
+        vm.expectPartialRevert(LedgerCommon.Braked.selector);
         ledger.adjust(ia, Adjust(0, 100e18, 0, 0, 0, false, type(uint256).max, address(0)));
         vm.prank(dave);
-        vm.expectPartialRevert(LedgerBase.Braked.selector);
+        vm.expectPartialRevert(LedgerCommon.Braked.selector);
         ledger.open(SIMD, 0, Adjust(2_000e18, 1_000e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));
         vm.prank(alice);
-        vm.expectPartialRevert(LedgerBase.Braked.selector);
+        vm.expectPartialRevert(LedgerCommon.Braked.selector);
         ledger.setRate(ia, 0.06e18, 0, 0); // inside the cooldown: a premium would be new debt
         _adjust(alice, ia, 0, -1_000e18); // repaying is never braked
         vm.prank(carol);
@@ -375,13 +379,13 @@ contract HousePropertiesTest is HouseRig {
         vm.prank(governor);
         hub.markLoss(houseRow, 1e18);
         vm.prank(alice);
-        vm.expectPartialRevert(LedgerBase.Braked.selector);
+        vm.expectPartialRevert(LedgerCommon.Braked.selector);
         ledger.adjust(ia, Adjust(0, 100e18, 0, 0, 0, false, type(uint256).max, address(0)));
         uint8 kind = hub.LOWER_MARK() | uint8(houseRow);
         vm.prank(governor);
-        hub.propose(abi.encode(kind, uint128(0)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(kind, uint128(0)));
         _skip(48 hours);
-        hub.applyPending(kind);
+        Gov.exec(address(hub), kind);
         _adjust(alice, ia, 0, 100e18);
         _checkB6();
     }
@@ -416,12 +420,12 @@ contract HousePropertiesTest is HouseRig {
         r.rateFloor = floor;
         uint8 kind = params.SET_RISK();
         vm.prank(governor);
-        params.propose(abi.encode(kind, ETH, r));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(kind, ETH, r));
         _skip(48 hours);
-        params.applyPending();
+        Gov.exec(address(params));
         uint256 da = ledger.debtOf(ia);
         uint256 db = ledger.debtOf(ib);
-        LedgerBase.Position memory pa = ledger.position(ia);
+        LedgerCommon.Position memory pa = ledger.position(ia);
         (bool hA,) = ledger.healthy(ia);
         vm.prank(stranger);
         ledger.lift(ia);
@@ -434,7 +438,7 @@ contract HousePropertiesTest is HouseRig {
         assertEq(ledger.debtOf(ib), db);
         (bool hA2,) = ledger.healthy(ia);
         assertEq(hA, hA2, "health unchanged");
-        LedgerBase.Position memory qa = ledger.position(ia);
+        LedgerCommon.Position memory qa = ledger.position(ia);
         assertEq(qa.lastRateChange, pa.lastRateChange, "no cooldown change");
         assertEq(qa.premiumRate, pa.premiumRate, "no premium");
         _checkB6();
@@ -445,16 +449,16 @@ contract HousePropertiesTest is HouseRig {
     /// The wiring trap: `wire` is guarded on the Liquidator (there is no Redeemer whose zero would leave it
     /// open), so the wirer cannot replace the Liquidator, and a zero Liquidator is refused.
     function test_wireOnceGuardedOnTheLiquidator() public {
-        vm.expectRevert(LedgerBase.AlreadyWired.selector);
+        vm.expectRevert(LedgerCommon.AlreadyWired.selector);
         ledger.wire(address(0xdead));
         assertEq(ledger.liquidator(), address(liquidator));
         PositionNFT nft2 = new PositionNFT(address(this));
         Ledger l2 = Modules.newLedger(usd, params, pricer, address(treasury), address(this), IPulse(address(0)), nft2);
         nft2.bind(address(l2));
-        vm.expectRevert(LedgerBase.AlreadyWired.selector);
+        vm.expectRevert(LedgerCommon.AlreadyWired.selector);
         l2.wire(address(0));
         l2.wire(address(liquidator));
-        vm.expectRevert(LedgerBase.AlreadyWired.selector);
+        vm.expectRevert(LedgerCommon.AlreadyWired.selector);
         l2.wire(address(0xbeef));
     }
 

@@ -4,10 +4,12 @@ pragma solidity 0.8.38;
 // apply, the genesis depth was unbounded), pass after: SET_DEPTH and setGenesisDepthRule refuse a depth past uint128.
 // Verifier: the item ran this on a pragma-rewritten copy under solc 0.8.26; here pragma restored and paths re-rooted to the real ff1c192 src.
 
+import {ParametersCommon} from "src/common/ParametersCommon.sol";
 import "forge-std/Test.sol";
 import {Parameters} from "src/house/Parameters.sol";
 import {ParametersRules} from "src/house/ParametersRules.sol";
 import {ParametersBase, IFeed} from "src/house/ParametersBase.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 contract HM {
     address public token;
@@ -33,7 +35,7 @@ contract HouseTest is Test {
         HM led = new HM(address(0), address(0));
         HM join = new HM(address(tok), address(led));
         HM feed = new HM(address(0), address(0));
-        p = new Parameters(gov, address(this), new ParametersRules(gov));
+        p = new Parameters(Gov.tl(gov), address(this), new ParametersRules(Gov.tl(gov)));
         p.wire(address(led), address(tok));
         p.addGenesisIlk(ILK, ParametersBase.Config(address(tok), address(join), IFeed(address(feed)),
             IFeed(address(feed)), IFeed(address(0)), address(0), address(0), IFeed(address(0)), false, false), _risk());
@@ -45,9 +47,9 @@ contract HouseTest is Test {
 
     function _go(bytes memory payload) internal {
         vm.prank(gov);
-        p.propose(payload);
+        Gov.tlOf(address(p)).queue(address(p), payload);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        p.applyPending(abi.decode(payload, (uint8)));
+        Gov.exec(address(p), abi.decode(payload, (uint8)));
     }
 
     // which overflows (Panic 0x11) for depth > type(uint256).max / depthK: accepted at propose, dead at apply.
@@ -60,19 +62,19 @@ contract HouseTest is Test {
             payload = abi.encode(uint8(17), items);
         }
         vm.prank(gov);
-        try p.propose(payload) {} catch { return; } // only what propose accepts
+        try Gov.tlOf(address(p)).queue(address(p), payload) {} catch { return; } // only what propose accepts
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        p.applyPending(abi.decode(payload, (uint8))); // must not revert for an accepted value
+        Gov.exec(address(p), abi.decode(payload, (uint8))); // must not revert for an accepted value
     }
 
     function test_GPA1_setDepthPastUint128RefusedAtPropose() public {
         vm.prank(gov);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        p.propose(abi.encode(uint8(16), uint256(type(uint128).max) + 1));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(p)).queue(address(p), abi.encode(uint8(16), uint256(type(uint128).max) + 1));
         vm.prank(gov);
-        p.propose(abi.encode(uint8(16), uint256(type(uint128).max))); // the bound itself applies
+        Gov.tlOf(address(p)).queue(address(p), abi.encode(uint8(16), uint256(type(uint128).max))); // the bound itself applies
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        p.applyPending(uint8(16));
+        Gov.exec(address(p), uint8(16));
         p.depthLine(); // never a panic
     }
 
@@ -82,8 +84,8 @@ contract HouseTest is Test {
         vm.prank(gov);
         p.lowerDepthK(0);
         vm.prank(gov);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        p.propose(abi.encode(uint8(16), type(uint256).max));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(p)).queue(address(p), abi.encode(uint8(16), type(uint256).max));
     }
 
     // wrong genesis value cannot make depthLine(), _depthNeed() ... panic") but not `depth`: risk(depthIlk) then panics.
@@ -93,11 +95,11 @@ contract HouseTest is Test {
         HM led = new HM(address(0), address(0));
         HM join = new HM(address(tok), address(led));
         HM feed = new HM(address(0), address(0));
-        Parameters q = new Parameters(gov, address(this), new ParametersRules(gov));
+        Parameters q = new Parameters(Gov.tl(gov), address(this), new ParametersRules(Gov.tl(gov)));
         q.wire(address(led), address(tok));
         q.addGenesisIlk(ILK, ParametersBase.Config(address(tok), address(join), IFeed(address(feed)),
             IFeed(address(feed)), IFeed(address(0)), address(0), address(0), IFeed(address(0)), false, false), _risk());
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
         q.setGenesisDepthRule(ILK, 0.5e18, uint256(type(uint128).max) + 1, 0, 0);
         q.setGenesisDepthRule(ILK, 1e18, type(uint128).max, 0, 0); // the largest accepted: k x depth fits
         q.seal();

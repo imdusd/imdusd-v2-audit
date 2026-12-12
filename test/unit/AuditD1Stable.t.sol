@@ -8,16 +8,28 @@ import {ERC4626Adapter} from "../../src/peg/ERC4626Adapter.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC4626} from "@openzeppelin/contracts/interfaces/IERC4626.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
+import {Gov} from "../utils/Gov.sol";
 
 using StableViews for StableModule;
 
 /// Found by an internal review: a stable-module leg is never held for good by its vault.
-/// PROPERTY: whatever the vault does (views revert, withdraw reverts, pays short, reports in the wrong units, releases
-/// nothing), (a) minting on the leg is closed while the vault cannot be shown to back it, (b) the Safe can drop the vault at
-/// once without calling it and move the leg to idle or a new vault, (c) what the vault releases later comes back to the
-/// leg, and (d) a stable whose leg is dead can be listed again.
+/// RESTATED for the structure pass (the vault path is stateless). PROPERTY: whatever the vault does (views
+/// revert, withdraw reverts, pays short, reports in the wrong units, releases nothing),
+///  (a) minting on the leg is closed, per call, while the vault cannot be shown to back it, and NOTHING is written about it:
+///      every call that needed the vault reverts and leaves the leg's storage as it was;
+///  (b) exits up to the idle balance go on throughout;
+///  (c) a vault that works again is used again with no act of anyone (no halt to lift, no share to restore);
+///  (d) the Safe can leave a vault that never pays: `lowerYield(i, 0)` then SET_YIELD to no adapter (48 h), which never calls
+///      the vault; the shortfall this opens stands on the module's own books and `poke` reports it; a new vault is then
+///      listed by SET_YIELD; a stable whose leg is dead can be listed again.
 /// Failure modes, the complete list this test covers: views revert (blind), withdraw reverts (stuck), withdraw pays short,
-/// views in the wrong units (over and under), releases nothing (gate 0). Each proves (a); blind and stuck prove (b)-(c).
+/// views in the wrong units (over and under), releases nothing (gate 0).
+/// CONVERTED from the abandonVault / recover / halt-on-refusal tests of the goal-audit fixes (those acts and states are removed):
+///  test_blindVault_abandonRecoverReopen -> test_blindVault_nothingRecorded_recoversByItself + test_deadVault_dropReportRelist;
+///  test_stuckVault_firstRefusalHaltsThenAbandon, test_stuckVault_refusalInsideAnExitHalts -> test_stuckVault_callsRevertNothingRecorded;
+///  test_shortPayingVault_halts -> test_shortPayingVault_revertsNothingRecorded;
+///  test_underReportingVault_failsClosedAndComesBack -> the same name: closed per call, NO loss is reported from the vault's read.
+/// DELETED: test_abandonDropsThePendingSetYield (no abandonVault).
 contract AuditD1StableVaultTest is StableBase {
     address USDS;
     address USDC;
@@ -41,116 +53,196 @@ contract AuditD1StableVaultTest is StableBase {
         (b,) = hub.lossOf(address(mod));
     }
 
-    function _halted(uint256 i) internal view returns (bool) {
-        return mod.leg(i).halted;
+    /// @dev Everything the module stores for leg 1 and its hub row.
+    function _state() internal view returns (bytes32) {
+        return keccak256(abi.encode(mod.leg(1), _bad(), _hubOutstanding(), usds.balanceOf(address(mod)), usd.balanceOf(address(mod))));
     }
 
     // ---------------------------------------------------------------- views revert
 
-    function test_blindVault_abandonRecoverReopen() public {
+    function test_blindVault_nothingRecorded_recoversByItself() public {
+        _fill();
+        bytes32 before = _state();
+        vault.setBlind(true);
+        assertFalse(mod.mintOpen(USDS), "(a) unreadable and idle alone does not cover: closed");
+        vm.prank(bob);
+        vm.expectRevert(StableModule.Impaired.selector);
+        mod.mint(USDS, 1_000e18, 0, bob);
+        vm.expectRevert(StableModule.Impaired.selector);
+        mod.rebalance(USDS);
+        assertEq(mod.harvest(USDS), 0);
+        mod.poke(USDS); // reads no vault for its report: the books (idle + booked) cover the outstanding
+        assertEq(_state(), before, "(a) a call wrote something about a vault that does not answer");
+        assertFalse(mod.leg(1).halted);
+        assertEq(_bad(), 0);
+        // (b) exits from idle go on, at feeMax while the vault cannot be read (R reads short); a larger one has nothing to draw on
+        uint256 max = mod.maxRedeem(USDS);
+        assertApproxEqRel(max, 10_000e18, 0.006e18, "the idle balance and its fee");
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(StableModule.ExceedsLiquid.selector, max));
+        mod.redeem(USDS, max + 1, 0, alice);
+        assertGt(_redeem(alice, USDS, 1_000e18), 0);
+        // (c) the vault answers again: open again, the vault used again, with no act of anyone
+        vault.setBlind(false);
+        assertTrue(mod.mintOpen(USDS), "(c) not latched");
+        assertGt(_mint(bob, USDS, 1_000e18), 0);
+        assertGt(_redeem(alice, USDS, 15_000e18), 14_900e18, "an exit past idle draws on the vault again");
+        assertTrue(_backed(USDS));
+    }
+
+    /// (d) the vault never comes back: cut the share, SET_YIELD to no adapter (never calls the vault), the shortfall is on the
+    /// books and reported by poke, a new vault is listed, the old shares are never counted or paid again.
+    function test_deadVault_dropReportRelist() public {
         _fill();
         vault.setBlind(true);
-        assertFalse(mod.mintOpen(USDS), "(a) unreadable: closed");
-        // (b) the Safe drops the vault at once; the 26k it cannot read is reported now.
+        vault.setStuck(true);
         uint256 minted0 = mod.mintedOf(USDS);
-        _abandon(1);
+        // refused while the share is not 0 (the Safe cuts it at once first), and to ANOTHER adapter while something is booked
+        vm.startPrank(governor);
+        uint256 early = Gov.tlOf(address(mod)).queue(address(mod), abi.encode(SET_YIELD | 1, address(0), uint16(0), uint16(2_500), uint128(10_000e18), uint16(0)));
+        vm.stopPrank();
+        _pass(48 hours);
+        vm.expectRevert(StableModule.Impaired.selector);
+        Gov.execId(address(mod), early);
+        vm.prank(governor);
+        Gov.tlOf(address(mod)).cancel(early);
+        _dropVault(1); // lowerYield(1, 0) + SET_YIELD(no adapter), 48 h: lands although every vault call reverts
         assertEq(mod.leg(1).adapter, address(0));
         assertEq(mod.leg(1).booked, 0);
-        assertEq(mod.strandedOf(address(adapter)), 2);
-        assertTrue(_halted(1));
-        assertApproxEqAbs(_bad(), 26_000e18, 50e18, "the dropped vault part, less what the leg owned, is a reported loss");
+        assertEq(mod.reserve(USDS), usds.balanceOf(address(mod)), "the reserve stopped counting the dropped position");
+        assertFalse(mod.mintOpen(USDS), "short on its own books: closed per call");
+        assertFalse(mod.leg(1).halted, "the drop itself closes and reports nothing");
+        // the shortfall now stands on the module's own books: anyone's poke reports it (and closes the leg)
+        mod.poke(USDS);
+        assertTrue(mod.leg(1).halted);
+        assertApproxEqAbs(_bad(), 26_000e18, 50e18, "the dropped part, less what the leg owned, is a reported loss");
         assertEq(mod.mintedOf(USDS) + _bad(), minted0, "outstanding + loss = what was minted");
         assertTrue(_backed(USDS), "idle backs what is left");
-        // A second call is a no-op, never a revert.
-        _abandon(1);
-        // Exits keep working from idle.
-        assertGt(_redeem(alice, USDS, 1_000e18), 0);
-        // Nothing can be recovered while the vault is blind (anyone may try).
-        vm.expectRevert(bytes("blind")); // the blind vault's own refusal
-        mod.recover(address(adapter));
-        // (c) the vault answers again: anyone pulls it back to idle.
+        assertGt(_redeem(alice, USDS, 1_000e18), 0, "exits go on from idle");
+        // the old vault paying again changes nothing here: the module calls no dropped adapter
         vault.setBlind(false);
-        vm.prank(stranger);
-        uint256 got = mod.recover(address(adapter));
-        assertEq(got, 26_000e18);
-        assertGt(mod.owned(USDS), 25_000e18, "recovered past the outstanding: owned by the leg");
-        mod.poke(USDS); // wave 6: anyone's poke turns the reported loss back into outstanding from that owned value
-        assertEq(_bad(), 0);
-        // REOPEN is accepted again (it was refused for ever before), and minting comes back after 48 h.
-        _govern(abi.encode(REOPEN | 1));
-        assertTrue(mod.mintOpen(USDS));
-        assertGt(_mint(bob, USDS, 1_000e18), 0);
-        // A new vault: SET_YIELD no longer calls the dropped one.
+        vault.setStuck(false);
+        uint256 r = mod.reserve(USDS);
+        mod.poke(USDS);
+        vm.expectRevert(StableModule.NoAdapter.selector);
+        mod.rebalance(USDS);
+        assertEq(mod.reserve(USDS), r, "a dropped position is never counted again");
+        assertEq(adapter.assets(), 26_000e18, "its shares stay with the old adapter");
+        // a new vault is SET_YIELD (nothing booked: no call to any old vault); REOPEN waits for the row to owe nothing
         TroubleVault v2 = new TroubleVault(IERC20(USDS));
         usds.mint(address(this), 100_000_000e18);
         usds.approve(address(v2), type(uint256).max);
         v2.deposit(100_000_000e18, address(0xbeef));
         ERC4626Adapter a2 = new ERC4626Adapter(address(mod), IERC4626(address(v2)));
         _govern(abi.encode(SET_YIELD | 1, address(a2), uint16(7_500), uint16(2_500), uint128(10_000e18), uint16(2_000)));
+        assertEq(mod.leg(1).adapter, address(a2));
+        _propose(abi.encode(REOPEN | 1));
+        _pass(48 hours);
+        vm.expectRevert(StableModule.Impaired.selector);
+        Gov.exec(address(mod), REOPEN | 1);
+        // the loss is paid back (a donation of the stable is value the leg owns: poke restores the row's loss from it)
+        usds.mint(address(mod), 26_100e18);
+        mod.poke(USDS);
+        assertEq(_bad(), 0);
+        Gov.exec(address(mod), REOPEN | 1);
+        assertTrue(mod.mintOpen(USDS));
+        assertGt(_mint(bob, USDS, 1_000e18), 0);
+        _pass(1 days);
         mod.rebalance(USDS);
         assertGt(a2.assets(), 0, "the leg earns in the new vault");
         assertTrue(_backed(USDS));
     }
 
-    /// Abandoning drops a pending SET_YIELD (it would call the vault and revert, or bring the dropped one back).
-    function test_abandonDropsThePendingSetYield() public {
+    /// SET_YIELD to another adapter never calls the old vault either: it needs nothing booked (a paying vault is brought
+    /// home by anyone's rebalance once the share is 0).
+    function test_switchingVaultsNeedsNothingBooked_neverCallsTheOldOne() public {
         _fill();
-        _propose(abi.encode(SET_YIELD | 1, address(0), uint16(0), uint16(2_500), uint128(10_000e18), uint16(0)));
-        _abandon(1);
-        (, uint256 eta) = mod.pendingOf(SET_YIELD | 1);
-        assertEq(eta, 0);
+        TroubleVault v2 = new TroubleVault(IERC20(USDS));
+        usds.mint(address(this), 100_000_000e18);
+        usds.approve(address(v2), type(uint256).max);
+        v2.deposit(100_000_000e18, address(0xbeef));
+        ERC4626Adapter a2 = new ERC4626Adapter(address(mod), IERC4626(address(v2)));
+        bytes memory sw = abi.encode(SET_YIELD | 1, address(a2), uint16(7_500), uint16(2_500), uint128(10_000e18), uint16(2_000));
+        _propose(sw); // queued while 26k is booked: the rule is read at execute
+        _pass(48 hours);
+        vm.expectRevert(StableModule.Impaired.selector);
+        Gov.exec(address(mod), SET_YIELD | 1);
+        vm.prank(governor);
+        mod.lowerYield(1, 0);
+        vm.prank(stranger);
+        mod.rebalance(USDS); // anyone brings it home
+        assertEq(mod.leg(1).booked, 0);
+        vault.setBlind(true);
+        vault.setStuck(true); // the old vault dies AFTER it was emptied: the switch cannot notice
+        Gov.exec(address(mod), SET_YIELD | 1);
+        assertEq(mod.leg(1).adapter, address(a2));
+        assertTrue(mod.mintOpen(USDS));
+        mod.rebalance(USDS);
+        assertEq(a2.assets(), 26_000e18);
+    }
+
+    /// A vault that cannot be read backs nothing, and that is ALL it means: a leg whose idle balance alone covers its
+    /// outstanding keeps minting (the read failing is not a state; nothing latches).
+    function test_blindVaultWithIdleCoveringStaysOpen() public {
+        _mint(alice, USDS, 12_000e18);
+        mod.rebalance(USDS); // 2,000 in the vault, 10,000 idle
+        usds.mint(address(mod), 2_100e18); // idle now covers the outstanding by itself
+        vault.setBlind(true);
+        assertTrue(mod.mintOpen(USDS), "an unreadable vault closed a leg that is whole without it");
+        assertGt(_mint(bob, USDS, 1_000e18), 0);
+        assertGt(_redeem(alice, USDS, 1_000e18), 0);
+        assertEq(mod.reserve(USDS), usds.balanceOf(address(mod)), "the unreadable vault counts 0");
     }
 
     // ---------------------------------------------------------------- withdraw reverts
 
-    function test_stuckVault_firstRefusalHaltsThenAbandon() public {
+    function test_stuckVault_callsRevertNothingRecorded() public {
         _fill();
+        bytes32 before = _state();
         vault.setStuck(true);
         assertTrue(mod.mintOpen(USDS), "the views still say it pays");
-        // The keeper's rebalance asks for less than the vault says it releases; the refusal halts the leg (kept).
+        // an exit past idle needs the vault: it reverts with the vault's own reason; nothing is recorded
+        vm.prank(alice);
+        vm.expectRevert(bytes("stuck"));
+        mod.redeem(USDS, 12_000e18, 0, alice);
+        assertEq(_state(), before, "(a) a refused exit wrote something");
+        // (b) an exit idle covers never calls the vault
+        assertGt(_redeem(alice, USDS, 5_000e18), 4_900e18);
+        // the keeper's rebalance after the Safe cut the share: reverts, nothing recorded, the share and the leg as they were
         vm.prank(governor);
         mod.lowerYield(1, 0);
-        assertEq(mod.rebalance(USDS), 0);
-        assertTrue(_halted(1), "(a) a vault that refuses what it said it releases closes minting");
-        assertFalse(mod.mintOpen(USDS));
-        vm.expectRevert(StableModule.MintClosed.selector);
-        vm.prank(bob);
-        mod.mint(USDS, 1_000e18, 0, bob);
-        // (b) SET_YIELD to idle would revert at apply (it empties the vault first): the Safe abandons instead.
-        _abandon(1);
-        assertApproxEqAbs(_bad(), 26_000e18, 50e18);
-        // (c) the queue clears: recovered.
+        before = _state();
+        vm.expectRevert(bytes("stuck"));
+        mod.rebalance(USDS);
+        assertEq(_state(), before, "(a) a refused rebalance wrote something");
+        assertFalse(mod.leg(1).halted);
+        assertEq(_bad(), 0);
+        // (c) the queue clears: the same calls land, no act of the Safe
         vault.setStuck(false);
-        assertEq(mod.recover(address(adapter)), 26_000e18);
-        mod.poke(USDS);
-        _govern(abi.encode(REOPEN | 1));
-        assertTrue(mod.mintOpen(USDS));
-    }
-
-    /// The refusal inside an exit halts minting too (the exit itself is still paid from idle, P10).
-    function test_stuckVault_refusalInsideAnExitHalts() public {
-        _fill();
-        vault.setStuck(true);
-        uint256 out = _redeem(alice, USDS, 10_010e18); // more than idle: the pull is tried and refused
-        assertGt(out, 9_900e18);
-        assertTrue(_halted(1));
-        assertFalse(mod.mintOpen(USDS));
+        assertEq(mod.rebalance(USDS), 0);
+        assertEq(mod.leg(1).booked, 0);
+        assertGt(_redeem(alice, USDS, 20_000e18), 19_800e18);
+        assertTrue(_backed(USDS));
     }
 
     // ---------------------------------------------------------------- withdraw pays short
 
-    function test_shortPayingVault_halts() public {
+    function test_shortPayingVault_revertsNothingRecorded() public {
         _fill();
         vault.setShortBy(100e18);
         vm.prank(governor);
         mod.lowerYield(1, 0);
-        mod.rebalance(USDS); // asks for 26k, gets 25.9k
-        assertTrue(_halted(1), "(a) a short payment closes minting");
-        assertEq(mod.leg(1).booked, 0);
-        assertEq(mod.reserve(USDS), 35_900e18, "the reserve reads what arrived");
-        mod.poke(USDS);
-        assertGt(_bad(), 0, "the short part is reported (less what the leg owned)");
-        assertLe(_bad(), 100e18);
+        bytes32 before = _state();
+        vm.expectRevert(StableModule.VaultStuck.selector);
+        mod.rebalance(USDS); // asks for 26k, would get 25.9k
+        vm.prank(alice);
+        vm.expectRevert(StableModule.VaultStuck.selector);
+        mod.redeem(USDS, 12_000e18, 0, alice);
+        assertEq(_state(), before, "a short payment was accepted or recorded");
+        assertEq(adapter.assets(), 26_000e18, "the shares were not burned for a short payment");
+        vault.setShortBy(0);
+        mod.rebalance(USDS);
+        assertEq(mod.reserve(USDS), 36_000e18);
         assertTrue(_backed(USDS));
     }
 
@@ -168,14 +260,15 @@ contract AuditD1StableVaultTest is StableBase {
 
     function test_underReportingVault_failsClosedAndComesBack() public {
         _fill();
+        bytes32 before = _state();
         vault.setUnits(1, 1e12);
         assertFalse(mod.mintOpen(USDS), "(a) reads short: closed");
         mod.poke(USDS);
-        assertApproxEqAbs(_bad(), 26_000e18, 50e18, "read as a vault loss (fails closed)");
-        _abandon(1);
+        assertEq(_bad(), 0, "no loss is reported from what a vault says (the structure pass): the Safe reports a vault loss");
+        assertEq(_state(), before);
+        assertEq(mod.exitFeeNow(USDS), FEE_MAX, "exits pay feeMax while the reserve reads short");
         vault.setUnits(1, 1);
-        mod.recover(address(adapter));
-        assertGt(mod.owned(USDS), 25_000e18, "the value is back with the leg");
+        assertTrue(mod.mintOpen(USDS), "(c) the value reads again: open, nothing to undo");
     }
 
     // ---------------------------------------------------------------- releases nothing
@@ -200,12 +293,12 @@ contract AuditD1StableVaultTest is StableBase {
         // Refused while the old leg is live, or halted but still owing.
         vm.prank(governor);
         vm.expectRevert(StableModule.BadConfig.selector);
-        mod.propose(abi.encode(ADD_LEG, c));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(ADD_LEG, c));
         vm.prank(governor);
         mod.close(0);
         vm.prank(governor);
         vm.expectRevert(StableModule.BadConfig.selector);
-        mod.propose(abi.encode(ADD_LEG, c));
+        Gov.tlOf(address(mod)).queue(address(mod), abi.encode(ADD_LEG, c));
         // The Safe books the whole leg lost (say the issuer froze it for good, then lifts it): it owes nothing now.
         vm.prank(governor);
         mod.reportLoss(0, type(uint256).max);

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {TreasuryCommon} from "src/common/TreasuryCommon.sol";
 import {Test} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Treasury, ICoverable} from "src/Treasury.sol";
 import {FeeNotes, ITreasuryNotes} from "src/peg/FeeNotes.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract W1NbNUSD is ERC20 {
     constructor() ERC20("imdUSD", "imdUSD") {}
@@ -61,7 +63,7 @@ contract W1NbProofNoteRedeemAheadOfBadDebt is Test {
         usd = new W1NbNUSD();
         usdc = new W1NbNUSDC();
         ledger = new W1NbNLedger(usd);
-        treasury = new Treasury(governor, IERC20(address(usd)), address(this));
+        treasury = new Treasury(Gov.tl(governor), IERC20(address(usd)), address(this));
         ledger.setTreasury(treasury);
         treasury.wire(ICoverable(address(ledger)));
         notes = new FeeNotes(IERC20(address(usd)), IERC20(address(usdc)), ITreasuryNotes(address(treasury)), address(this));
@@ -84,7 +86,7 @@ contract W1NbProofNoteRedeemAheadOfBadDebt is Test {
         assertEq(usd.balanceOf(address(treasury)), 1_000e18);
         assertEq(ledger.totalBadDebt(), 1_000e18);
         // retireReserve refuses while bad debt is booked...
-        vm.expectRevert(Treasury.BadDebtOutstanding.selector);
+        vm.expectRevert(TreasuryCommon.BadDebtOutstanding.selector);
         vm.prank(governor);
         treasury.retireReserve(1);
         // ...a note redemption should hold for the same reason, or at least leave what the bad debt needs.

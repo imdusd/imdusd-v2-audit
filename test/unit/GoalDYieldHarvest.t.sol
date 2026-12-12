@@ -3,6 +3,7 @@ pragma solidity 0.8.38;
 // Goal audit core-yield-harvest F1/F2, on the item's own rig: F1 negative answer = regression; F1 spike and F2 = pins
 // of the stated bounds.
 
+import {LedgerCommon} from "src/common/LedgerCommon.sol";
 import {Modules} from "test/utils/Modules.sol";
 import {Test} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
@@ -21,6 +22,7 @@ import {Join} from "src/Join.sol";
 import {IFeed} from "src/interfaces/IFeed.sol";
 import {RateFeed} from "src/feeds/RateFeed.sol";
 import {Adjust} from "src/interfaces/IPositions.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract YTok is ERC20 {
     constructor(string memory s) ERC20(s, s) {}
@@ -64,7 +66,7 @@ contract YieldHarvestTest is Test {
         usd = new ImdUSD(address(this), 10_000_000e18, address(0));
         params = Modules.newParameters(governor, address(this));
         Pricer pricer = new Pricer(params);
-        treasury = new Treasury(governor, IERC20(address(usd)), address(this));
+        treasury = new Treasury(Gov.tl(governor), IERC20(address(usd)), address(this));
         PositionNFT nft = new PositionNFT(address(this));
         ledger = Modules.newLedger(usd, params, pricer, address(treasury), address(this), IPulse(address(0)), nft);
         nft.bind(address(ledger));
@@ -194,13 +196,13 @@ contract YieldHarvestTest is Test {
             assertLe(rNow, live, "never above live");
             assertLe(rNow, 1e18 + 2 * CAP * (vm.getBlockTimestamp() - start), "within the cap");
             if ((s >> 130) % 2 == 0) {
-                Ledger.Position memory p = ledger.position(id);
+                LedgerCommon.Position memory p = ledger.position(id);
                 uint256 debt = ledger.debtOf(id);
                 uint256 rb = ledger.reserveBacked();
                 uint256 t0 = sTok.balanceOf(address(treasury));
                 vm.prank(bob);
                 ledger.harvest(S, _ids(id));
-                Ledger.Position memory q = ledger.position(id);
+                LedgerCommon.Position memory q = ledger.position(id);
                 uint256 taken = p.collateral - q.collateral;
                 if (rNow > p.yieldMark) assertLe(taken, uint256(p.collateral) * (rNow - p.yieldMark) / rNow, "yield only");
                 else assertEq(taken, 0);

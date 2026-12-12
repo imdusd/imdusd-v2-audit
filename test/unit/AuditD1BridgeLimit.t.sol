@@ -18,7 +18,7 @@ contract AuditD1BridgeLimitTest is ThreeChains {
     }
 
     function _tripped() internal view returns (bool t) {
-        (,, t,,,,) = br[0].breakers(BS);
+        (, t,,,) = br[0].breakers(BS);
     }
 
     function test_aFullWindowInOneTransferDoesNotTrip() public {

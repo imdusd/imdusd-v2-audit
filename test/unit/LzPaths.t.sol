@@ -109,7 +109,7 @@ contract LzPathsTest is TwoChains {
         _limitDiff(a[0], g[0]);
         assertEq(a[2], g[2], "send pin");
         assertEq(a[3], g[3], "receive pin");
-        // SET_DELAY = (kind, eid, cap, delay, breaker, cutoff, version): words 2 and 4 changed, nothing else
+        // SET_DELAY = (kind, eid, cap, delay, breaker, cutoff): words 2 and 4 changed, nothing else
         (uint256[] memory at, uint256[] memory was, uint256[] memory is_) = _wordDiffs(a[1], g[1]);
         assertEq(at.length, 2, "SET_DELAY: two words changed");
         assertEq(at[0], 2);
@@ -247,16 +247,17 @@ contract LzPathsTest is TwoChains {
             _ulnOk(s.receiveUln, s.local);
             assertTrue(e.exec.executor == e.local.executor && s.exec.executor == s.local.executor && e.exec.executor != address(0));
             assertTrue(e.exec.maxMessageSize == 10_000 && s.exec.maxMessageSize == 10_000);
-            // the delay settings, both sides, version 0 and no cutoff
+            // the delay settings, both sides, no cutoff
             _delay(e.items[1], s.local.eid, links[i]);
             _delay(s.items[1], e.local.eid, links[i]);
         }
     }
 
     function _delay(bytes memory item, uint32 eid, LzPaths.Link memory l) internal pure {
-        (uint8 k, uint32 e, uint256 cap, uint256 d, uint256 b, uint256 cut, uint256 ver) =
-            abi.decode(item, (uint8, uint32, uint256, uint256, uint256, uint256, uint256));
-        assertTrue(k == 15 && e == eid && cut == 0 && ver == 0);
+        (uint8 k, uint32 e, uint256 cap, uint256 d, uint256 b, uint256 cut) =
+            abi.decode(item, (uint8, uint32, uint256, uint256, uint256, uint256));
+        assertEq(item.length, 6 * 32);
+        assertTrue(k == 15 && e == eid && cut == 0);
         assertTrue(cap == l.instantCap && d == l.claimDelay && b == l.queueBreaker);
         assertTrue(cap != 0 && d >= 1 hours && b != 0 && cap % 1e12 == 0 && b % 1e12 == 0);
     }
@@ -266,7 +267,7 @@ contract LzPathsTest is TwoChains {
     function test_launchDelayNumbersAreTheContractsDefaults() public {
         _setUpChains();
         if (rh.bridge.peers(HOME_EID) == bytes32(0)) _open(); // a SET_PATH with no SET_DELAY: the bridge's defaults
-        (,,, uint64 breakerSD, uint32 delay,,) = rh.bridge.breakers(HOME_EID);
+        (,, uint64 breakerSD, uint32 delay,) = rh.bridge.breakers(HOME_EID);
         (,, uint64 capSD) = rh.bridge.instantIn(HOME_EID);
         LzPaths.Link[] memory links = LzPaths.links();
         for (uint256 i; i < links.length; ++i) {

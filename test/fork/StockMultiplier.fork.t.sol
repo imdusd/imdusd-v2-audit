@@ -7,6 +7,7 @@ import {MarketCalendar2} from "../../src/stocks/MarketCalendar2.sol";
 import {StockOracle} from "../../src/stocks/StockOracle.sol";
 import {RobinhoodConfig, StocksConfig} from "../../script/DeployConfig.sol";
 import {MockDecimals, MockPhasedFeed} from "../utils/StockOracleMocks.sol";
+import {Gov} from "../utils/Gov.sol";
 
 interface IMultToken {
     function uiMultiplier() external view returns (uint256);
@@ -92,7 +93,7 @@ contract StockMultiplierForkTest is Test {
 
     function test_fork_S1_unrecordedReturnNeverPricesTheOtherUnit() public onFork {
         (uint32[] memory closed, uint32[] memory early) = RobinhoodConfig.nyse2026to2028();
-        MarketCalendar2 cal = new MarketCalendar2(makeAddr("safe"), closed, early);
+        MarketCalendar2 cal = new MarketCalendar2(Gov.tl(makeAddr("safe")), closed, early);
         // the next regular session, 15:00 UTC on a trading day
         uint256 d = _now() / 1 days + 1;
         for (;; ++d) {

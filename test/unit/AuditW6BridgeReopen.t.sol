@@ -3,11 +3,12 @@ pragma solidity 0.8.38;
 
 import {ThreeChains} from "./ThreePaths.t.sol";
 import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 /// A review before wave 6.
-/// D2 property: no reset proposed before a Safe instant act that stops claims (tripBreaker, on a path tripped or not) can
-/// reopen the claims after it: tripBreaker always bumps the trip number, so a pending RESET_BREAKER (alone or with UNPAUSE in
-/// a BATCH) names a stale trip and is refused at apply.
+/// D2 property: no reset queued before a Safe incident batch that stops claims ([cancelAll(bridge), tripBreaker], on a path
+/// tripped or not) reopens the claims after it: the queued reset is dead and nobody else could ever have landed it.
 /// D3 property: pause(eid) drops every pending reopen of that path however the BATCH is laid out; one whose offsets are not
 /// whole words (which abi.decode accepts) is dropped too (the conservative side).
 contract AuditW6BridgeReopenTest is ThreeChains {
@@ -18,30 +19,30 @@ contract AuditW6BridgeReopenTest is ThreeChains {
         _openAll();
     }
 
-    function _trips() internal view returns (bool t, uint32 trips) {
-        (, trips, t,,,,) = br[0].breakers(BS);
+    function _isTripped() internal view returns (bool t) {
+        (, t,,,) = br[0].breakers(BS);
     }
 
-    function test_D2_aSecondTripBreakerOutdatesAPendingReset() public {
+    function test_D2_theIncidentBatchKillsAPendingReset() public {
         vm.startPrank(safe);
         br[0].tripBreaker(BS); // incident 1
-        (, uint32 trips) = _trips();
         br[0].pause(BS);
         bytes[] memory items = new bytes[](2);
-        items[0] = abi.encode(uint8(14), BS, uint256(trips)); // RESET_BREAKER
+        items[0] = abi.encode(uint8(14), BS); // RESET_BREAKER
         items[1] = abi.encode(uint8(5), BS); // UNPAUSE
-        br[0].propose(abi.encode(uint8(6), items));
+        uint256 id = Gov.tlOf(address(br[0])).queue(address(br[0]), abi.encode(uint8(6), items));
         vm.stopPrank();
-        vm.warp(vm.getBlockTimestamp() + 47 hours);
+        vm.warp(vm.getBlockTimestamp() + 48 hours);
+        Gov.strangerCannotExec(address(br[0]), 6);
+        Gov.clear(address(br[0])); // incident 2, on a path already tripped: [cancelAll, tripBreaker]
         vm.prank(safe);
-        br[0].tripBreaker(BS); // incident 2, on a path already tripped
-        (bool t, uint32 trips2) = _trips();
-        assertTrue(t);
-        assertEq(trips2, trips + 1, "a new trip");
-        vm.warp(vm.getBlockTimestamp() + 1 hours);
-        vm.prank(stranger);
-        vm.expectRevert(bytes4(keccak256("BadPayload()")));
-        br[0].applyPending();
+        br[0].tripBreaker(BS);
+        assertTrue(_isTripped());
+        address tl = address(Gov.tlOf(address(br[0])));
+        vm.prank(safe);
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Timelock(tl).execute(id);
+        assertTrue(_isTripped());
         assertTrue(br[0].paused(BS), "the path stays shut");
     }
 
@@ -49,19 +50,21 @@ contract AuditW6BridgeReopenTest is ThreeChains {
     function testFuzz_D3_pauseDropsAnUnpauseHoweverItIsLaidOut(uint8 pad) public {
         pad = uint8(bound(pad, 0, 31));
         vm.startPrank(safe);
+        Gov.clear(address(br[0]));
         br[0].pause(BS);
         bytes memory item = abi.encode(uint8(5), BS);
         bytes memory padding = new bytes(pad);
         bytes memory p = abi.encodePacked(uint256(6), uint256(0x40 + pad), padding, uint256(1), uint256(0x20), uint256(item.length), item);
-        try br[0].propose(p) {} catch {
+        try Gov.tlOf(address(br[0])).queue(address(br[0]), p) {} catch {
             vm.stopPrank();
             return; // refused at propose: nothing pending to hide
         }
         vm.stopPrank();
         vm.warp(vm.getBlockTimestamp() + 48 hours);
+        Gov.clear(address(br[0]));
         vm.prank(safe);
         br[0].pause(BS); // incident 2
-        assertEq(br[0].pendingEta(), 0, "dropped");
+        assertEq(Gov.eta(address(br[0])), 0, "dropped");
         assertTrue(br[0].paused(BS));
     }
 }

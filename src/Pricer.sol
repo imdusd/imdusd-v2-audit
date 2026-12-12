@@ -4,7 +4,7 @@ pragma solidity 0.8.38;
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {ParametersBase} from "./ParametersBase.sol";
 import {Parameters} from "./Parameters.sol";
-import {IFeed} from "./interfaces/IFeed.sol";
+import {PricerCommon} from "./common/PricerCommon.sol";
 
 /// @notice Turns a type's feed pair and depeg breaker into one quote. Stateless.
 /// @dev Which price each action uses, and why:
@@ -27,7 +27,7 @@ import {IFeed} from "./interfaces/IFeed.sol";
 ///    back in the redemption order or reducing risk), liquidation health and liquidation prices use the uncapped `low`,
 ///    and redemption the uncapped `payout`, so a ceiling below market can only refuse new borrowing; it can never make a
 ///    position that is healthy at market liquidatable, nor shelter one that is not.
-contract Pricer {
+contract Pricer is PricerCommon {
     struct Quote {
         uint256 low;
         uint256 high;
@@ -67,18 +67,13 @@ contract Pricer {
         ParametersBase.Risk memory r = params.storedRisk(ilk);
         if (c.token == address(0)) return q;
 
-        (uint256 m,) = c.median.latestValue();
-        bool medianOk = m != 0 && !c.median.isStale();
+        (uint256 m, bool medianOk) = _fresh(c.median);
 
         q.mat = r.mat;
         if (!medianOk) return q;
 
-        // One feed in both slots: the median read above is the spot read, and `medianOk` already holds for it.
-        bool same = address(c.spot) == address(c.median);
-        uint256 s = m;
-        if (!same) (s,) = c.spot.latestValue();
-        bool spotOk = same || (s != 0 && !c.spot.isStale());
-        bool agree = spotOk && Math.mulDiv(m > s ? m - s : s - m, 1e18, m) <= skew;
+        (uint256 s, bool spotOk,) = _spotLeg(c.median, c.spot, m);
+        bool agree = spotOk && _within(m, s, skew);
         if (agree) {
             (q.low, q.high) = (Math.min(m, s), Math.max(m, s));
         } else {
@@ -88,22 +83,9 @@ contract Pricer {
         q.agree = agree;
         q.priced = true;
         q.borrowable = agree && !_depegged(c.pegAggregator, r.pegFloor);
-        uint256 ceiling = params.cap(ilk);
-        q.borrow = ceiling != 0 && ceiling < q.low ? ceiling : q.low;
+        q.borrow = _underCap(q.low, params.cap(ilk));
         if (spotOk && s > m) {
             q.payout = s; // L3: no live leg, so the fresh higher oracle leg sets the payout even past `skew`
         }
-    }
-
-    /// @dev True when the stablecoin's Chainlink answer is below the floor, or unreadable.
-    function _depegged(address aggregator, uint256 floor) private view returns (bool) {
-        if (aggregator == address(0) || floor == 0) return false;
-        (bool ok, bytes memory data) = aggregator.staticcall(abi.encodeWithSignature("latestRoundData()"));
-        (bool okd, bytes memory dd) = aggregator.staticcall(abi.encodeWithSignature("decimals()"));
-        if (!ok || !okd || data.length < 160 || dd.length < 32) return true;
-        (, int256 answer,,,) = abi.decode(data, (uint80, int256, uint256, uint256, uint80));
-        uint256 dec = abi.decode(dd, (uint256));
-        if (answer <= 0 || dec > 36) return true;
-        return uint256(answer) * 10 ** (36 - dec) / 1e18 < floor;
     }
 }

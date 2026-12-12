@@ -14,7 +14,8 @@ interface IYieldAdapter {
     function liquid() external view returns (uint256);
     /// @notice Put `amount` of the stable, already sent to this adapter, into the vault.
     function deposit(uint256 amount) external;
-    /// @notice Take exactly `amount` of the stable out of the vault to `to`. Reverts if the vault does not release it.
+    /// @notice Take exactly `amount` of the stable out of the vault to `to`. Reverts if the vault does not release it. The
+    /// module calls it plainly: a revert here (or a short delivery) reverts the module's call, which records nothing.
     function withdraw(uint256 amount, address to) external;
 }
 
@@ -44,15 +45,17 @@ interface IStableModule {
     /// @notice Pay `amountIn` of `stable`, receive imdUSD at min($1, the feed) less the mint fee. Needs the leg open.
     function mint(address stable, uint256 amountIn, uint256 minOut, address to) external returns (uint256 out);
     /// @notice Pay `amountIn` imdUSD, receive `stable` 1:1 less the exit fee. Never paused; needs liquid reserve only.
-    /// RETURNS 0 WITH NOTHING MOVED (no imdUSD taken, no stable sent) when the leg's vault refused the pull this exit needed
-    /// and idle alone cannot serve it as asked (size or `minOut`): the refusal's halt of the leg's minting stands (wave-6
-    /// stable J0). Integrators must read `out == 0` as "nothing happened", not as a fill. A pull that fails while the call
-    /// had less than the module's PULL_GAS (5,250,000) left reverts `PullGas` instead (a review before wave 7): resend with more gas.
+    /// Pays from the idle balance first and takes only the rest from the leg's vault. NEVER RETURNS 0: it pays `out > 0` or
+    /// reverts with nothing moved. If the vault does not deliver what the exit needs from it, the call reverts and nothing
+    /// is recorded (the structure pass): ask for an amount the idle balance covers (`stable.balanceOf(module)`; such an exit
+    /// never calls the vault), or try again later. `quoteRedeem` / `maxRedeem` assume the vault releases what it says.
     function redeem(address stable, uint256 amountIn, uint256 minOut, address to) external returns (uint256 out);
-    /// @notice Re-read the leg's feed and freeze flag (closes minting, or runs the reopen clock), report a shortfall, and pay
-    /// the module's hub row loss with held imdUSD and this leg's owned value (what `settleLoss()` did; removed for size).
+    /// @notice Re-read the leg's feed and freeze flag (closes minting, or runs the reopen clock), report the shortfall that
+    /// stands on the module's own books (idle + booked under the outstanding; no vault is read for it), and pay the module's
+    /// hub row loss with held imdUSD and this leg's owned value (what `settleLoss()` did; removed for size).
     function poke(address stable) external;
-    /// @notice Move idle <-> vault toward the buffer rule. Returns the new amount in the vault.
+    /// @notice Move idle <-> vault toward the buffer rule. Returns the new amount in the vault. Reverts (recording nothing)
+    /// if the vault does not take or deliver what the move needs.
     function rebalance(address stable) external returns (uint256 inVault);
     /// @notice Recognise the vault's yield, under the leg's rate cap. Returns what was recognised.
     function harvest(address stable) external returns (uint256 recognised);

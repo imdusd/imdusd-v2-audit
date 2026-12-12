@@ -224,13 +224,15 @@ library MainnetConfig {
         c.pegQuoteFeed = CL_USDC_USD;
         c.pegQuoteFeedMaxAge = 1 days + 1 hours;
         // The stable module's launch legs (caps are PLACEHOLDERS, settings for governance). USDC idle,
-        // frozen-account view `isBlacklisted`; USDS with at most 75% in sUSDS behind the idle buffer, no freeze function.
+        // frozen-account view `isBlacklisted`; USDS no freeze function. DAY 1 EVERY LEG IS IDLE (the structure pass,
+        // pass S: no vault is placed at launch; the USDS leg's sUSDS vault at 75% was the earlier plan). A vault is listed
+        // later by SET_YIELD (48 h) with an ERC4626Adapter deployed for the module; the vault path stays in the code.
         c.stableLegs = new DeployTypes.StableLeg[](2);
         c.stableLegs[0] = DeployTypes.StableLeg(
             USDC, CL_USDC_USD, 1 days + 1 hours, bytes4(keccak256("isBlacklisted(address)")), 100_000e18, 25_000e18, 25_000e18, address(0), 0
         ); // PLACEHOLDER(eth: USDC leg cap 100k / daily 25k / target 25k, StableModule constructor)
         c.stableLegs[1] =
-            DeployTypes.StableLeg(USDS, CL_USDS_USD, 1 days + 1 hours, bytes4(0), 50_000e18, 12_500e18, 25_000e18, SUSDS, 7_500); // PLACEHOLDER(eth: USDS leg cap 50k / daily 12.5k / target 25k / 75% in sUSDS, StableModule constructor)
+            DeployTypes.StableLeg(USDS, CL_USDS_USD, 1 days + 1 hours, bytes4(0), 50_000e18, 12_500e18, 25_000e18, address(0), 0); // PLACEHOLDER(eth: USDS leg cap 50k / daily 12.5k / target 25k / idle only, StableModule constructor)
         c.savingsShare = 0.35e18; // 35%, governed 0-50%, 10 points per change
 
         c.feeds = new DeployTypes.FeedNode[](12);

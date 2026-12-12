@@ -6,10 +6,11 @@ import {StableModule} from "../../src/peg/StableModule.sol";
 
 using StableViews for StableModule;
 
-/// An internal review, the regression of the review's proof inverted.
-/// PROPERTY: after the leg's vault share is cut to 0, `maxRedeem` and `quoteRedeem` price an exit as `redeem` does: an exit
-/// larger than idle on idle alone. An exit sized from the views executes for what they quoted; one past `maxRedeem` is quoted
-/// 0. On the code before the fix the views counted the 26k in the vault and `redeem(20k)` returned 0 with nothing moved.
+/// An internal review (the views promised an exit `redeem` returned 0 for, after the vault share was cut to 0).
+/// PROPERTY (unchanged): `maxRedeem` and `quoteRedeem` price an exit as `redeem` does. THE STRUCTURE PASS changed what `redeem`
+/// does: it takes from the vault whatever the share, so after a cut the views still count the vault's liquid part and an exit
+/// past idle sized from them executes for what they quoted. CONVERTED: test_viewsMatchRedeemAfterAYieldCut (it asserted the
+/// views counted idle alone after a cut).
 contract AuditS12StableViewsTest is StableBase {
     address USDS;
 
@@ -30,11 +31,16 @@ contract AuditS12StableViewsTest is StableBase {
         vm.prank(governor);
         mod.lowerYield(1, 0);
         uint256 maxIn = mod.maxRedeem(USDS);
-        assertLt(maxIn, 11_000e18, "maxRedeem: idle (10k) and its fee only");
-        assertGt(before, 30_000e18, "the vault counted while its share stood");
-        (uint256 qOut,) = mod.quoteRedeem(USDS, 20_000e18);
+        assertEq(maxIn, before, "the share does not change what an exit can take");
+        assertGt(before, 30_000e18, "the vault counts");
+        (uint256 q20,) = mod.quoteRedeem(USDS, 20_000e18);
+        uint256 snap = vm.snapshotState();
+        assertEq(_redeem(alice, USDS, 20_000e18), q20, "an exit past idle executes as quoted after the cut");
+        vm.revertToState(snap);
+        (uint256 qOut,) = mod.quoteRedeem(USDS, maxIn + 1);
         assertEq(qOut, 0, "an exit past maxRedeem is quoted 0");
-        // an exit sized from the views executes for what they quote
+        // an exit sized from the views executes for what they quote (alice holds a little less than maxRedeem: her whole balance)
+        maxIn = usd.balanceOf(alice);
         (uint256 q,) = mod.quoteRedeem(USDS, maxIn);
         assertGt(q, 0);
         uint256 bal = usds.balanceOf(alice);

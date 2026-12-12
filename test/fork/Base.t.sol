@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
 import {ForkGuard} from "../utils/ForkGuard.sol";
 
 import {Test, Vm} from "forge-std/Test.sol";
@@ -27,6 +28,7 @@ import {SendParam} from "layerzero-v2/oft/interfaces/IOFT.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {PegRouter} from "../utils/PegSystem.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @dev Stands in for the Base Safe, which does not exist yet.
 contract BaseSafe {}
@@ -58,6 +60,7 @@ abstract contract BaseFork is Test {
         DeployTypes.Config memory c = BaseConfig.get();
         c.governor = safe;
         d = new DeployChain().deployAs(c, deployer);
+        Gov.register(address(d.timelock));
     }
 
     function _aggs() internal pure returns (address[6] memory) {
@@ -219,7 +222,7 @@ contract BaseForkTest is BaseFork {
         assertGe(BaseConfig.CHAIN_LINE, 40_000e18, "the launch types' lines sum under the chain line");
         vm.startPrank(alice);
         IERC20(BaseConfig.CBBTC).approve(address(d.ledger), type(uint256).max);
-        vm.expectRevert(LedgerBase.CeilingExceeded.selector);
+        vm.expectRevert(LedgerCommon.CeilingExceeded.selector);
         d.ledger.open("CBBTC", 0, Adjust(2e8, 10_500e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));
         d.ledger.open("CBBTC", 0, Adjust(2e8, 9_000e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));
         vm.stopPrank();
@@ -232,9 +235,9 @@ contract BaseForkTest is BaseFork {
         MinterHub.NewSpoke[] memory rows = new MinterHub.NewSpoke[](1);
         rows[0] = MinterHub.NewSpoke(address(d.module), BaseConfig.launch().launch.moduleCap, false, 0);
         vm.prank(safe);
-        d.hub.propose(abi.encode(uint8(0x10), rows));
+        Gov.tlOf(address(d.hub)).queue(address(d.hub), abi.encode(uint8(0x10), rows));
         _keepAlive(48 hours);
-        d.hub.applyPending(0x10);
+        Gov.exec(address(d.hub), 0x10);
     }
 
     function test_moduleMintsAndRedeemsRealUsdc() public {
@@ -339,14 +342,14 @@ contract BaseForkTest is BaseFork {
 
     function test_sendOnTheRealEndpoint() public {
         vm.prank(safe);
-        d.params.propose(abi.encode(uint8(4), address(d.bridge)));
+        Gov.tlOf(address(d.params)).queue(address(d.params), abi.encode(uint8(4), address(d.bridge)));
         _keepAlive(48 hours);
-        d.params.applyPending();
+        Gov.exec(address(d.params));
         bytes memory batch = LzPaths.launchBatch(LzChains.BASE, LzChains.ETHEREUM, _b32(makeAddr("ethereum bridge")));
         vm.prank(safe);
-        d.bridge.propose(batch);
+        Gov.tlOf(address(d.bridge)).queue(address(d.bridge), batch);
         _keepAlive(48 hours);
-        d.bridge.applyPending();
+        Gov.exec(address(d.bridge));
         _open("ETH", BaseConfig.WETH, 50e18, 15_000e18);
         vm.deal(alice, 1 ether);
         SendParam memory p = SendParam(LzChains.ETHEREUM_EID, _b32(alice), 10_000e18, 0, "", "", "");

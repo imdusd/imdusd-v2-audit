@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {ParametersCommon} from "../../src/common/ParametersCommon.sol";
 import {Modules} from "test/utils/Modules.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
@@ -14,6 +15,8 @@ import {IFeed} from "../../src/interfaces/IFeed.sol";
 import {Shield} from "../utils/Shield.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 /// @notice sImdUSD: the savers' share of interest, streamed over 7 days.
 contract SavingsTest is System {
     bytes32 constant ETH = "ETH";
@@ -248,32 +251,32 @@ contract SavingsTest is System {
 
     function _setShare(uint64 share) internal {
         vm.prank(governor);
-        params.propose(abi.encode(uint8(5), share));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(5), share));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        params.applyPending();
+        Gov.exec(address(params));
     }
 
     function test_savingsShareBoundsAndTimelock() public {
         assertEq(params.MAX_SAVINGS_SHARE(), 0.5e18);
         // Bound 50%: the genesis value is 50%, so a raise is out of bounds.
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(uint8(5), uint64(0.51e18)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(5), uint64(0.51e18)));
         // At most 10 points per change: 50% -> 39% refused, 50% -> 40% accepted (through the 48h timelock).
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(uint8(5), uint64(0.39e18)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(5), uint64(0.39e18)));
         vm.prank(governor);
-        params.propose(abi.encode(uint8(5), uint64(0.4e18)));
-        vm.expectRevert(abi.encodeWithSelector(Governed.TooEarly.selector, block.timestamp + 48 hours));
-        params.applyPending();
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(5), uint64(0.4e18)));
+        vm.expectRevert(abi.encodeWithSelector(Timelock.TooEarly.selector, block.timestamp + 48 hours));
+        Gov.exec(address(params));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        params.applyPending();
+        Gov.exec(address(params));
         assertEq(params.savingsShare(), 0.4e18);
         // Upward too: 40% -> 50.01% refused (step and bound), back to 50% accepted.
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(uint8(5), uint64(0.5001e18)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(5), uint64(0.5001e18)));
         _setShare(0.5e18);
         assertEq(params.savingsShare(), 0.5e18);
 
@@ -283,8 +286,8 @@ contract SavingsTest is System {
         _setShare(0.2e18);
         _setShare(0.1e18);
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(uint8(5), uint64(0.21e18))); // +11 points from 10%
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(5), uint64(0.21e18))); // +11 points from 10%
         _setShare(0);
         assertEq(params.savingsShare(), 0);
         ethFeed.set(ethFeed.value());
@@ -296,26 +299,26 @@ contract SavingsTest is System {
         assertEq(usd.balanceOf(address(savings)), 1_000e18);
 
         // The vault itself is fixed at genesis.
-        vm.expectRevert(ParametersBase.Sealed.selector);
+        vm.expectRevert(ParametersCommon.Sealed.selector);
         params.setGenesisSavings(address(savings), 0.5e18);
         vm.expectRevert(Governed.NotGovernor.selector);
-        params.propose(abi.encode(uint8(5), uint64(0.1e18)));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(5), uint64(0.1e18)));
     }
 
     function test_genesisSavingsChecks() public {
         Parameters p = Modules.newParameters(governor, address(this));
         // Not wired to a token yet.
-        vm.expectRevert(ParametersBase.BadConfig.selector);
+        vm.expectRevert(ParametersCommon.BadConfig.selector);
         p.setGenesisSavings(address(savings), 0.5e18);
         p.wire(address(ledger), address(usd));
         vm.prank(alice);
-        vm.expectRevert(ParametersBase.Unauthorized.selector);
+        vm.expectRevert(ParametersCommon.Unauthorized.selector);
         p.setGenesisSavings(address(savings), 0.5e18);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
         p.setGenesisSavings(address(savings), 0.51e18); // bound 50%
         // A vault over a different asset.
         SavingsVault wrong = new SavingsVault(IERC20(address(weth)));
-        vm.expectRevert(ParametersBase.BadConfig.selector);
+        vm.expectRevert(ParametersCommon.BadConfig.selector);
         p.setGenesisSavings(address(wrong), 0.5e18);
         p.setGenesisSavings(address(savings), 0.5e18); // 0 -> 50%: the genesis start value is exempt from the 10-point step
         (address v, uint256 s) = p.savingsSplit();

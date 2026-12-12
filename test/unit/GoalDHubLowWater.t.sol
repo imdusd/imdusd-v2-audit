@@ -8,6 +8,7 @@ pragma solidity 0.8.38;
 import {Test} from "forge-std/Test.sol";
 import {ImdUSD} from "src/ImdUSD.sol";
 import {MinterHub} from "src/hub/MinterHub.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract LwStub {}
 
@@ -40,8 +41,8 @@ contract LwSpoke {
     function sandwich(uint256 a) external {
         hub.mint(address(this), a);
         hub.payReserve(a);
-        try hub.applyPending(0x03) {} catch {}
-        try hub.applyPending(0x01) {} catch {}
+        Gov.asGov(address(hub)); try Gov.tlOf(address(hub)).execute(Gov.idOf(address(hub), 0x03)) {} catch {}
+        Gov.asGov(address(hub)); try Gov.tlOf(address(hub)).execute(Gov.idOf(address(hub), 0x01)) {} catch {}
         hub.reportLoss(a);
     }
 }
@@ -62,7 +63,7 @@ contract LwBase is Test {
     function _deploy() internal {
         vm.warp(1_800_000_000);
         usd = new ImdUSD(address(this), 1_000_000e18, address(0));
-        hub = new MinterHub(usd, gov, treasury, 2_000_000e18, FLOOR, FLOOR, MULT);
+        hub = new MinterHub(usd, Gov.tl(gov), treasury, 2_000_000e18, FLOOR, FLOOR, MULT);
         ledger = address(new LwStub());
         usd.wire(ledger, address(hub), address(new LwStub()));
         plain = new LwSpoke(hub);
@@ -71,9 +72,9 @@ contract LwBase is Test {
         rows[0] = MinterHub.NewSpoke(address(plain), ROOM, false, 0);
         rows[1] = MinterHub.NewSpoke(address(exo), uint128(FLOOR), true, 0);
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x10), rows));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x10), rows));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        hub.applyPending(0x10);
+        Gov.exec(address(hub), 0x10);
         vm.prank(ledger);
         usd.mint(address(hub), R); // a real, paid reserve of R (a Ledger borrow to the hub)
     }
@@ -99,9 +100,9 @@ contract HubLowWaterTest is LwBase {
         plain.pay(x); // parked before the propose
         uint128 cap = uint128(FLOOR + (R + x) * MULT);
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x01), cap));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x01), cap));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        hub.applyPending(0x01);
+        Gov.exec(address(hub), 0x01);
         plain.report(x); // un-park after the apply: the reserve burns it, covered_x stays on the row
         uint256 honestCeiling = FLOOR + hub.reserve() * MULT;
         uint256 lift = hub.exoticCap() - honestCeiling;
@@ -115,9 +116,9 @@ contract HubLowWaterTest is LwBase {
         plain.mint(address(plain), x);
         plain.pay(x);
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x01), uint128(FLOOR + (R + x) * MULT)));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x01), uint128(FLOOR + (R + x) * MULT)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        hub.applyPending(0x01);
+        Gov.exec(address(hub), 0x01);
         plain.report(x);
         uint256 lift = hub.exoticCap() - (FLOOR + hub.reserve() * MULT);
         assertLe(lift, x * MULT, "F2 (stated): the ceiling lift is at most room x reserveMultiple");
@@ -132,7 +133,7 @@ contract HubLowWaterTest is LwBase {
         x = bound(x, (R - amt) / 40 + 1, R - amt); // (bounded loop: at most ~41 round trips) // the reserve never goes under R - x >= amt
         plain.mint(address(plain), x); // ordinary outstanding (lent out or held)
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x03), amt)); // release amt of the R the reserve holds
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x03), amt)); // release amt of the R the reserve holds
         plain.roundTrips(x, (R - amt) / x + 1); // one transaction, any block in the 48 h
         assertEq(hub.reserve(), R, "reserve unchanged");
         assertEq(hub.totalCovered(), 0, "nothing left covered");
@@ -141,7 +142,7 @@ contract HubLowWaterTest is LwBase {
         // F1 (stated, liveness only): the mark fell by gross outflow, so the matured release is refused although the reserve
         // never stood under R - x >= amt; nothing moved or was mis-minted. The cure (test_P1_freezeEndsFreeRoundTrips) is freeze.
         vm.expectRevert();
-        hub.applyPending(0x03);
+        Gov.exec(address(hub), 0x03);
         assertEq(hub.reserve(), R, "no imdUSD moved");
         assertEq(usd.balanceOf(treasury), 0);
     }
@@ -151,9 +152,9 @@ contract HubLowWaterTest is LwBase {
         x = bound(x, 1e18, R - amt);
         plain.mint(address(plain), x);
         vm.prank(gov);
-        hub.propose(abi.encode(uint8(0x03), amt));
+        Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x03), amt));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        hub.applyPending(0x03);
+        Gov.exec(address(hub), 0x03);
         assertEq(usd.balanceOf(treasury), amt);
     }
 

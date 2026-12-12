@@ -11,6 +11,7 @@ import {DeployChain} from "../../script/DeployChain.s.sol";
 import {DeployBase} from "../../script/deploy/DeployBase.sol";
 import {DeployTypes} from "../../script/DeployConfig.sol";
 import {LzChains} from "../../script/LzPaths.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract ZeroEndpointBridge {
     address public token;
@@ -35,7 +36,7 @@ contract AuditW5SetBridgeTest is TwoChains {
     function _refused(address candidate) internal {
         vm.prank(safe);
         vm.expectRevert();
-        rh.params.propose(abi.encode(uint8(4), candidate));
+        Gov.tlOf(address(rh.params)).queue(address(rh.params), abi.encode(uint8(4), candidate));
         vm.prank(address(rh.params));
         vm.expectRevert();
         rh.usd.setBridge(candidate);
@@ -56,16 +57,16 @@ contract AuditW5SetBridgeTest is TwoChains {
         ILayerZeroEndpointV2 ep = ILayerZeroEndpointV2(address(rhEp));
         IMintableBurnable usd = IMintableBurnable(address(rh.usd));
         address t = address(rh.treasury);
-        _refused(address(new ImdBridge(ep, usd, makeAddr("notTheSafe"), t))); // governor
-        _refused(address(new ImdBridge(ep, usd, safe, makeAddr("notTheTreasury")))); // treasury
-        _refused(address(new ImdBridge(ep, IMintableBurnable(address(home.usd)), safe, t))); // token
+        _refused(address(new ImdBridge(ep, usd, Gov.tl(makeAddr("notTheSafe")), t))); // governor
+        _refused(address(new ImdBridge(ep, usd, Gov.tl(safe), makeAddr("notTheTreasury")))); // treasury
+        _refused(address(new ImdBridge(ep, IMintableBurnable(address(home.usd)), Gov.tl(safe), t))); // token
     }
 
     /// The endpoint is the one the token was built with, on every chain (day 1: ImdUSD.lzEndpoint replaced the per-chain
     /// constants, which accepted ANY endpoint contract on a chain they did not name).
     function testFuzz_wrongEndpointRefusedOnEveryChain(uint64 chain) public {
         MockLzEndpoint other = new MockLzEndpoint(30_416);
-        ImdBridge b = new ImdBridge(ILayerZeroEndpointV2(address(other)), IMintableBurnable(address(rh.usd)), safe, address(rh.treasury));
+        ImdBridge b = new ImdBridge(ILayerZeroEndpointV2(address(other)), IMintableBurnable(address(rh.usd)), Gov.tl(safe), address(rh.treasury));
         uint256[4] memory ids = [uint256(1), 4663, 8453, (uint256(chain) >> 1) + 1];
         for (uint256 i; i < 4; ++i) {
             vm.chainId(ids[i]);
@@ -77,7 +78,7 @@ contract AuditW5SetBridgeTest is TwoChains {
     function test_zeroEndpointTokenNeverHasABridge() public {
         ImdUSD u = new ImdUSD(address(this), 0, address(0));
         u.wire(address(this), address(this), address(this));
-        ImdBridge b = new ImdBridge(ILayerZeroEndpointV2(address(rhEp)), IMintableBurnable(address(u)), safe, address(rh.treasury));
+        ImdBridge b = new ImdBridge(ILayerZeroEndpointV2(address(rhEp)), IMintableBurnable(address(u)), Gov.tl(safe), address(rh.treasury));
         vm.expectRevert(ImdUSD.InvalidMinter.selector);
         u.setBridge(address(b));
         ZeroEndpointBridge z = new ZeroEndpointBridge(address(u), safe, address(rh.treasury));
@@ -86,7 +87,7 @@ contract AuditW5SetBridgeTest is TwoChains {
         // the control: the same wiring with the endpoint is accepted
         ImdUSD v = new ImdUSD(address(this), 0, address(rhEp));
         v.wire(address(this), address(this), address(this));
-        v.setBridge(address(new ImdBridge(ILayerZeroEndpointV2(address(rhEp)), IMintableBurnable(address(v)), safe, address(rh.treasury))));
+        v.setBridge(address(new ImdBridge(ILayerZeroEndpointV2(address(rhEp)), IMintableBurnable(address(v)), Gov.tl(safe), address(rh.treasury))));
         assertTrue(v.bridge() != address(0));
     }
 
@@ -137,9 +138,9 @@ contract AuditW5SetBridgeTest is TwoChains {
 
     function test_correctlyWiredBridgeAccepted() public {
         vm.prank(safe);
-        rh.params.propose(abi.encode(uint8(4), address(rh.bridge)));
+        Gov.tlOf(address(rh.params)).queue(address(rh.params), abi.encode(uint8(4), address(rh.bridge)));
         _warp(48 hours);
-        rh.params.applyPending();
+        Gov.exec(address(rh.params));
         assertEq(rh.usd.bridge(), address(rh.bridge));
         assertTrue(rh.usd.isMinter(address(rh.bridge)));
         // Day 1: with the bridge set the minters are exactly Ledger, hub and that one bridge.

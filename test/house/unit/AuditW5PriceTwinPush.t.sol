@@ -7,10 +7,10 @@ import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {ParametersBase} from "../../../src/house/ParametersBase.sol";
 import {Pricer} from "../../../src/house/Pricer.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {ProductFeed} from "../../../src/house/feeds/ProductFeed.sol";
 import {RateFeed} from "../../../src/house/feeds/RateFeed.sol";
-import {FeedTraits} from "../../../src/house/feeds/FeedTraits.sol";
+import {FeedTraits} from "../../../src/feeds/FeedTraits.sol";
 import {DoorLeaf, MockProven} from "./PricerTwin.t.sol";
 import {TlRate} from "./AuditW4TwinLag.t.sol";
 

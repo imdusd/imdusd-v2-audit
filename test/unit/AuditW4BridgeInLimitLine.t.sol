@@ -13,7 +13,7 @@ import {LzPaths} from "../../script/LzPaths.sol";
 /// the bridge writes at a path's first SET_PATH:
 ///  (a) THE ONE THAT HOLDS THE LINE: the Safe acts within D, cancelling every queued forgery before it matures (one
 ///      `cancelQueuedSince`), so only the instant part is reachable: C x (1 + D / 1 day) <= the 4663 chain line.
-///  (b) No human action over the 72 h weekend (HOLD_TIME): the instant part 4C plus B through claims. At the launch values
+///  (b) No human action over the 72 h weekend (72 h): the instant part 4C plus B through claims. At the launch values
 ///      this is 140,000 per path (instant cap 10,000, breaker 100,000), ABOVE the 50,000 line: accepted by the
 ///     (whales), 2026-11-25 and 2026-11-30. Recorded so a change shows up. Its instant part alone (4C =
 ///      40,000) stays under the line (the reason the line went 30,000 -> 50,000).
@@ -53,7 +53,7 @@ contract AuditW4BridgeInLimitLineTest is W4Bridge {
         assertGt(noAction, RobinhoodConfig.CHAIN_LINE, "by decision: past the 4663 line with no human action");
     }
 
-    /// (c) the breaker window covers any HOLD_TIME span of queue times, or the breaker bounds less than 72 h.
+    /// (c) the breaker window covers any 72 h span of queue times, or the breaker bounds less than 72 h.
     function test_breakerWindowCoversTheWeekend() public view {
         assertLe(uint256(72 hours), (uint256(4) - 1) * 1 days, "breaker window shorter than the weekend");
     }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../../src/common/LedgerCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
@@ -10,8 +11,9 @@ import {Ledger} from "../../../src/house/Ledger.sol";
 import {LedgerBase} from "../../../src/house/LedgerBase.sol";
 import {ImdDepth} from "../../../src/house/feeds/ImdDepth.sol";
 import {SwarmImdDepthFeed} from "../../../src/house/feeds/SwarmFeeds.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 contract MockDepth {
     uint256 public depth;
@@ -89,7 +91,7 @@ contract DepthMeasuredTest is System {
     /// @dev Propose, then wait 48h while the keeper keeps poking (a silent day would read as zero depth).
     function _gov(bytes memory payload) internal {
         vm.prank(governor);
-        params.propose(payload);
+        Gov.tlOf(address(params)).queue(address(params), payload);
         _days(2);
     }
 
@@ -145,7 +147,7 @@ contract DepthMeasuredTest is System {
         params.postLowerDepth(1); // not the governor
         // Clearing (or raising) the cap waits 48h.
         _gov(abi.encode(params.SET_DEPTH(), uint256(0)));
-        params.applyPending(params.SET_DEPTH());
+        Gov.exec(address(params), params.SET_DEPTH());
         assertEq(params.depthIMD(), 80_100e18);
     }
 
@@ -153,7 +155,7 @@ contract DepthMeasuredTest is System {
         s1.set(80_100e18);
         _days(7);
         _gov(_lineTo(36_733e18)); // 36,733 x 1.2 + 20k <= 64,080
-        params.applyPending(params.SET_RISK());
+        Gov.exec(address(params), params.SET_RISK());
         assertEq(params.risk(SIMD).line, 36_733e18);
         vm.prank(bob);
         uint256 id = ledger.open(SIMD, 0, Adjust(10_000e18, 10_000e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));
@@ -166,7 +168,7 @@ contract DepthMeasuredTest is System {
         assertEq(params.depthIMD(), 0);
         assertEq(params.risk(SIMD).line, 0);
         vm.prank(bob);
-        vm.expectRevert(LedgerBase.CeilingExceeded.selector);
+        vm.expectRevert(LedgerCommon.CeilingExceeded.selector);
         ledger.adjust(id, Adjust(0, 1e18, 0, 0, 0, false, type(uint256).max, address(0)));
         // Repaying still works.
         vm.prank(bob);
@@ -180,11 +182,11 @@ contract DepthMeasuredTest is System {
         bytes memory add = abi.encode(params.ADD_DEPTH_SAMPLER(), address(s3));
         uint8 kind = params.ADD_DEPTH_SAMPLER();
         vm.prank(governor);
-        params.propose(add);
+        Gov.tlOf(address(params)).queue(address(params), add);
         vm.expectRevert();
-        params.applyPending(kind); // not before 48h
+        Gov.exec(address(params), kind); // not before 48h
         _days(2);
-        params.applyPending(kind);
+        Gov.exec(address(params), kind);
         assertEq(depthOracle.samplers().length, 3);
         vm.expectRevert();
         params.removeDepthSampler(address(s3)); // not the governor
@@ -203,7 +205,7 @@ contract DepthMeasuredTest is System {
         leg.setMaxAge(365 days);
         ethUsd.setMaxAge(365 days);
         _gov(abi.encode(params.SET_DEPTH_LEG(), address(leg), address(ethUsd)));
-        params.applyPending(params.SET_DEPTH_LEG());
+        Gov.exec(address(params), params.SET_DEPTH_LEG());
         assertEq(depthOracle.attested(), 40_000e18);
         assertEq(params.depthIMD(), 40_000e18, "min(sampled 80,100, attested 40,000)");
         leg.set(100e18); // attested 200k: the sampler binds
@@ -217,7 +219,7 @@ contract DepthMeasuredTest is System {
         RevertingDepth bad = new RevertingDepth();
         bytes memory add = abi.encode(params.ADD_DEPTH_SAMPLER(), address(bad));
         _gov(add);
-        params.applyPending(params.ADD_DEPTH_SAMPLER());
+        Gov.exec(address(params), params.ADD_DEPTH_SAMPLER());
         _days(7);
         assertEq(depthOracle.sampled(), 80_100e18);
         assertEq(params.depthIMD(), 80_100e18);
@@ -239,7 +241,7 @@ contract DepthMeasuredTest is System {
         s1.set(80_100e18);
         _days(7);
         _gov(_lineTo(36_733e18));
-        params.applyPending(params.SET_RISK());
+        Gov.exec(address(params), params.SET_RISK());
         vm.prank(bob);
         id = ledger.open(SIMD, 0, Adjust(10_000e18, 10_000e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));
     }
@@ -269,7 +271,7 @@ contract DepthMeasuredTest is System {
         s1.set(0);
         assertEq(params.risk(SIMD).line, 0);
         vm.prank(bob);
-        vm.expectRevert(LedgerBase.CeilingExceeded.selector);
+        vm.expectRevert(LedgerCommon.CeilingExceeded.selector);
         ledger.setRate(id, 0.06e18, 0, 0); // inside the cooldown: the premium is new debt
     }
 }

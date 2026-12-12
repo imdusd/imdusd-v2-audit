@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {BackstopCommon} from "../../../src/common/BackstopCommon.sol";
+import {PricerOracleCommon} from "../../../src/common/PricerOracleCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {BackstopBase, BToken} from "./Backstop.t.sol";
 import {HouseRig} from "../utils/HouseRig.sol";
 import {Backstop} from "../../../src/house/backstop/Backstop.sol";
 import {PricerOracle} from "../../../src/house/backstop/PricerOracle.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 /// Goal-2 M05-1/2/3: the edge sleeve's first-loss wait, at sleeve level.
 /// PROPERTY (P2, house-first-loss): a withdrawal request is payable at t iff no edge bad debt is booked at t, t >= its
@@ -148,7 +151,7 @@ contract Goal2EdgeWaitUnit is BackstopBase {
             bool expect = !blocked && vm.getBlockTimestamp() >= mat[u] && vm.getBlockTimestamp() < curEnd[u];
             uint256 snap = vm.snapshotState();
             vm.prank(us[u]);
-            (bool ok,) = address(e2).call(abi.encodeCall(Backstop.withdraw, (us[u])));
+            (bool ok,) = address(e2).call(abi.encodeCall(BackstopCommon.withdraw, (us[u])));
             vm.revertToState(snap);
             ++probes;
             if (expect && vm.getBlockTimestamp() >= mat[u] + 2 days) ++reachHeld;
@@ -262,7 +265,7 @@ contract Goal2EdgeWaitHouse is HouseRig {
     function _refuse() internal {
         vm.mockCall(
             address(oracle),
-            abi.encodeWithSelector(PricerOracle.priceOf.selector, address(simd)),
+            abi.encodeWithSelector(PricerOracleCommon.priceOf.selector, address(simd)),
             abi.encode(uint256(1.5e18), uint256(1.9e18), false)
         );
     }
@@ -310,8 +313,8 @@ contract Goal2EdgeWaitHouse is HouseRig {
 
     function _frankExits(string memory what) internal {
         vm.prank(frank);
-        (bool ok, bytes memory err) = address(edge).call(abi.encodeCall(Backstop.withdraw, (frank)));
-        assertTrue(ok, string.concat(what, err.length >= 4 && bytes4(err) == Backstop.Expired.selector ? ": Expired" : ": other"));
+        (bool ok, bytes memory err) = address(edge).call(abi.encodeCall(BackstopCommon.withdraw, (frank)));
+        assertTrue(ok, string.concat(what, err.length >= 4 && bytes4(err) == BackstopCommon.Expired.selector ? ": Expired" : ": other"));
     }
 
     /// M05-1 (order/econ shape) / FA1: a second wait inside the first wait's window keeps the request claimable.
@@ -380,15 +383,14 @@ contract Goal2EdgeWaitHouse is HouseRig {
         _skip(1 days);
         bytes memory p = abi.encode(params.ADD_SLEEVE_ILK(), SIMD, true, uint128(50_000_000e18), type(uint128).max, uint128(0));
         vm.prank(governor);
-        params.propose(p);
+        Gov.tlOf(address(params)).queue(address(params), p);
         _skip(48 hours); // frank lapses 2 days after the disable: the re-listing lands after
         // carol queues during the gap and is held by the re-listed wait
         uint256 cs = edge.balanceOf(carol);
         vm.prank(carol);
         edge.requestWithdraw(cs);
         _skip(6 days);
-        vm.prank(stranger);
-        params.applyPending(params.ADD_SLEEVE_ILK());
+        Gov.execNotBy(stranger, address(params), params.ADD_SLEEVE_ILK());
         assertGt(edge.owedBadDebt(), 0, "premise: the re-listing opens a wait");
         _skip(2 days); // carol matures inside it
         vm.prank(carol);
@@ -399,7 +401,7 @@ contract Goal2EdgeWaitHouse is HouseRig {
         ledger.reportLoss(SIMD);
         _skip(12);
         vm.prank(frank);
-        vm.expectRevert(Backstop.Expired.selector);
+        vm.expectRevert(BackstopCommon.Expired.selector);
         edge.withdraw(frank); // lapsed before the wait began: not revived
         vm.prank(carol);
         edge.withdraw(carol); // held by the wait: claimable
@@ -452,13 +454,13 @@ contract Goal2EdgeWaitHouse is HouseRig {
         mode = mode % 3;
         if (mode == 0) {
             vm.mockCall(
-                address(oracle), abi.encodeWithSelector(PricerOracle.priceOf.selector, address(simd)), abi.encode(price, price * 2, false)
+                address(oracle), abi.encodeWithSelector(PricerOracleCommon.priceOf.selector, address(simd)), abi.encode(price, price * 2, false)
             );
         }
         if (mode == 1) {
             vm.mockCall(
                 address(oracle),
-                abi.encodeWithSelector(PricerOracle.priceOf.selector, address(simd)),
+                abi.encodeWithSelector(PricerOracleCommon.priceOf.selector, address(simd)),
                 abi.encode(uint256(0), uint256(0), false)
             );
         }

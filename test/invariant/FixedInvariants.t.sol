@@ -63,7 +63,7 @@ contract FixedInvariantsTest is FixedBase, ReachGate {
     function test_theWalkReachesEveryAction() public {
         vm.pauseGasMetering(); // 1,200 actions with every check after each: over a test's gas limit
         for (uint256 k; k < 1200; ++k) {
-            h.act(uint256(keccak256(abi.encode("reach", k))));
+            h.act(uint256(keccak256(abi.encode("reach-g", k))));
             if (h.violations() != 0) break;
         }
         assertEq(h.violations(), 0, h.lastViolation());

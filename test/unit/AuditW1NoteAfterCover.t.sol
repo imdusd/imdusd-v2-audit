@@ -6,6 +6,7 @@ import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Treasury, ICoverable} from "src/Treasury.sol";
 import {FeeNotes, ITreasuryNotes} from "src/peg/FeeNotes.sol";
+import {Gov} from "../utils/Gov.sol";
 
 contract W1NcPToken is ERC20 {
     uint8 private immutable dec;
@@ -52,7 +53,7 @@ contract W1NcProofNotesBeforeBadDebt is Test {
         W1NcPToken usd = new W1NcPToken("imdUSD", 18);
         W1NcPToken usdc = new W1NcPToken("USDC", 6);
         W1NcPLedger ledger = new W1NcPLedger(usd);
-        Treasury t = new Treasury(address(0xBEEF), IERC20(address(usd)), address(this));
+        Treasury t = new Treasury(Gov.tl(address(0xBEEF)), IERC20(address(usd)), address(this));
         t.wire(ICoverable(address(ledger)));
         FeeNotes notes = new FeeNotes(IERC20(address(usd)), IERC20(address(usdc)), ITreasuryNotes(address(t)), address(this));
         t.wireNotes(address(notes));

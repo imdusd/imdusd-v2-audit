@@ -19,6 +19,7 @@ import {IMinterHub} from "../../src/hub/IMinterHub.sol";
 import {Join} from "../../src/Join.sol";
 import {SortedPositions} from "../../src/SortedPositions.sol";
 import {IFeed} from "../../src/interfaces/IFeed.sol";
+import {Gov} from "./Gov.sol";
 
 interface IBridgeNet {
     function netMinted() external view returns (int256);
@@ -43,7 +44,7 @@ abstract contract System is Test {
         usd = new ImdUSD(address(this), 10_000_000e18, address(0));
         params = Modules.newParameters(governor, address(this));
         pricer = new Pricer(params);
-        treasury = new Treasury(governor, IERC20(address(usd)), address(this));
+        treasury = new Treasury(Gov.tl(governor), IERC20(address(usd)), address(this));
         PositionNFT nft_ = new PositionNFT(address(this));
         ledger = Modules.newLedger(usd, params, pricer, address(treasury), address(this), _pulse(), nft_);
         nft_.bind(address(ledger));
@@ -52,7 +53,7 @@ abstract contract System is Test {
         liquidator = new Liquidator(ledger, pricer);
         ledger.wire(address(redeemer), address(liquidator));
         (uint128 total_, uint128 exotic_, uint128 floor_, uint32 multiple_) = _hubNumbers();
-        hub = new MinterHub(usd, governor, address(treasury), total_, exotic_, floor_, multiple_);
+        hub = new MinterHub(usd, Gov.tl(governor), address(treasury), total_, exotic_, floor_, multiple_);
         migrator = new Migrator(v1, usd, IMinterHub(address(hub)));
         usd.wire(address(ledger), address(hub), address(params));
         params.wire(address(ledger), address(usd));

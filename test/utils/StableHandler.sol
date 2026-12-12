@@ -18,6 +18,7 @@ import {MinterHub} from "../../src/hub/MinterHub.sol";
 import {Ledger} from "../../src/Ledger.sol";
 import {Redeemer} from "../../src/Redeemer.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
+import {Gov} from "./Gov.sol";
 
 using StableViews for StableModule;
 
@@ -239,19 +240,9 @@ contract StableHandler is Test {
         StableModule.Leg memory l = mod.leg(leg % 2);
         vm.prank(u);
         try mod.redeem(stable, amount, 0, u) returns (uint256 out) {
-            if (out == 0) {
-                // Wave-6 stable J0: an exit that met a vault refusal and cannot be served as asked returns 0 with nothing
-                // moved, and the halt it wrote stands. Only a refusing vault may do this.
-                // A review (FR3) / wave-7 2-L6 info: a vault leg whose share is 0 (cut by an earlier refusal, or lowerYield(i, 0)) is
-                // not called by exits: one larger than idle returns 0, nothing moved, until a rebalance (stated in lowerYield's
-                // NatSpec). The cut no longer lets a pending SET_YIELD restore the share behind it, so this state now lasts.
-                bool cut = leg % 2 == 1 && l.yieldBps == 0 && l.adapter != address(0);
-                if (!(leg % 2 == 1 && vault.stuck()) && !cut) _fail("J0: an exit returned 0 with no vault refusal");
-                if (!cut && !mod.leg(leg % 2).halted) _fail("J0: a refused exit left the leg open");
-                if (usd.balanceOf(u) != have) _fail("J0: a refused exit moved imdUSD");
-                _check();
-                return;
-            }
+            // The structure pass: an exit pays or reverts; it never returns 0 (the wave-6 J0 "returned 0, leg halted" outcome and
+            // the share cut after a refusal are gone).
+            if (out == 0) _fail("S: an exit returned 0");
             ++redeems;
             paidIn[u] += amount;
             gotOut[u] += out * scale;
@@ -264,8 +255,21 @@ contract StableHandler is Test {
             // (a vault that refuses after promising, a frozen balance).
             bool outside = (leg % 2 == 1 && vault.stuck()) || (leg % 2 == 0 && frozen);
             if (quoted != 0 && !outside) _fail("P5: an exit the quote accepted was refused");
+            // S P2: an exit the idle balance covers is never refused for anything a vault does
+            if (!(leg % 2 == 0 && frozen) && amount / scale <= IERC20(stable).balanceOf(address(mod)) && amount / scale != 0 && quoted != 0) {
+                _fail("S P2: an exit idle covers was refused");
+            }
         }
+        _marks(l, leg);
         _check();
+    }
+
+    /// @dev The structure pass: no call of a user or a stranger writes anything about a vault: the leg's closed flag and its
+    /// vault share are the Safe's (and `poke`'s own-books loss report), whatever the vault did in the call.
+    function _marks(StableModule.Leg memory before, uint256 leg) internal {
+        StableModule.Leg memory a = mod.leg(leg % 2);
+        if (a.halted != before.halted) _fail("S P1: a user's call closed or opened a leg");
+        if (a.yieldBps != before.yieldBps || a.adapter != before.adapter) _fail("S P1: a user's call changed the vault settings");
     }
 
     function borrow(uint256 who, uint256 amount) external {
@@ -340,7 +344,9 @@ contract StableHandler is Test {
     }
 
     function rebalance() external {
+        StableModule.Leg memory l = mod.leg(1);
         try mod.rebalance(address(usds)) {} catch {}
+        _marks(l, 1);
         _check();
     }
 
@@ -367,7 +373,7 @@ contract StableHandler is Test {
 
     function applyAny(uint8 kind) external {
         uint8[6] memory kinds = [0x10, 0x11, 0x20, 0x31, 0x50, 0x51];
-        try mod.applyPending(kinds[kind % 6]) {
+        Gov.asGov(address(mod)); try Gov.tlOf(address(mod)).execute(Gov.idOf(address(mod), kinds[kind % 6])) {
             ++applied;
         } catch {}
         _check();
@@ -417,13 +423,25 @@ contract StableHandler is Test {
 
     function safeTighten(uint256 what, uint256 leg, uint256 x) external {
         vm.startPrank(governor);
-        if (what % 4 == 0) mod.close(leg % 2);
-        else if (what % 4 == 1) mod.lowerCaps(leg % 2, uint128(bound(x, 0, 200_000e18)), uint128(bound(x >> 64, 0, 200_000e18)));
-        else if (what % 4 == 2) mod.lowerYield(1, uint16(bound(x, 0, 8_000)));
-        else if (frozen) mod.reportLoss(0, bound(x, 0, 50_000e18));
+        if (what % 5 == 0) mod.close(leg % 2);
+        else if (what % 5 == 1) mod.lowerCaps(leg % 2, uint128(bound(x, 0, 200_000e18)), uint128(bound(x >> 64, 0, 200_000e18)));
+        else if (what % 5 == 2) mod.lowerYield(1, uint16(bound(x, 0, 8_000)));
+        else if (what % 5 == 3) {
+            if (frozen) mod.reportLoss(0, bound(x, 0, 50_000e18));
+        } else {
+            // The structure pass: a VAULT loss is the Safe's to report (poke reports nothing from a vault's read): the shortfall
+            // the leg reads now, if any.
+            uint256 m = mod.mintedOf(address(usds));
+            uint256 r = mod.reserve(address(usds));
+            if (r < m && !vault.blind()) {
+                mod.reportLoss(1, m - r);
+                ++reports;
+                reported[1] += m - mod.mintedOf(address(usds));
+            }
+        }
         vm.stopPrank();
         // An instant act holds: nothing pending can loosen what it tightened.
-        if (what % 4 == 0 && mod.mintOpen(leg % 2 == 0 ? address(usdc) : address(usds))) _fail("P12: close did not close");
+        if (what % 5 == 0 && mod.mintOpen(leg % 2 == 0 ? address(usdc) : address(usds))) _fail("P12: close did not close");
         _check();
     }
 
@@ -435,7 +453,7 @@ contract StableHandler is Test {
         else if (what % 4 == 2) payload = abi.encode(uint8(0x31), mod.leg(1).adapter, uint16(7_500), uint16(2_500), uint128(10_000e18), uint16(2_000));
         else payload = abi.encode(uint8(0x20 | i), uint128(bound(x, 1e18, 100_000e18)), uint64(bound(x >> 128, 0, 0.004e18)), uint64(bound(x >> 64, 0.004e18, 0.01e18)), uint64(bound(x, 0, 0.01e18)));
         vm.prank(governor);
-        try mod.propose(payload) {} catch {}
+        try Gov.tlOf(address(mod)).queue(address(mod), payload) {} catch {}
         _check();
     }
 }

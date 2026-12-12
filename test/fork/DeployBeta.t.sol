@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
+import {ParametersCommon} from "../../src/common/ParametersCommon.sol";
+import {TreasuryCommon} from "../../src/common/TreasuryCommon.sol";
 import {Test, console2} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC4626} from "@openzeppelin/contracts/interfaces/IERC4626.sol";
@@ -27,6 +30,8 @@ import {StateLibrary} from "v4-core/src/libraries/StateLibrary.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
 import {Backstop} from "../../src/backstop/Backstop.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 interface IAggBeta {
     function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);
@@ -80,6 +85,7 @@ contract DeployBetaForkTest is Test {
         vm.deal(deployer, 10 ether);
         script = new DeployBeta();
         d = script.deployAs(script.config(), deployer);
+        Gov.register(address(d.timelock));
         deployerNonce = vm.getNonce(deployer);
     }
 
@@ -195,9 +201,9 @@ contract DeployBetaForkTest is Test {
         ParametersBase.Risk memory r = d.params.storedRisk("ETH");
         r.line = 400_000e18;
         vm.prank(safe);
-        d.params.propose(abi.encode(uint8(1), bytes32("ETH"), r));
+        Gov.tlOf(address(d.params)).queue(address(d.params), abi.encode(uint8(1), bytes32("ETH"), r));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        d.params.applyPending();
+        Gov.exec(address(d.params));
         assertEq(d.params.storedRisk("ETH").line, 400_000e18);
 
         _freshEth();
@@ -208,7 +214,7 @@ contract DeployBetaForkTest is Test {
         d.ledger.open("ETH", 0, Adjust(1_000e18, 290_000e18, 0.05e18, p, n, false, type(uint256).max, address(0)));
         uint256 debt = d.ledger.debtOf(_pid("ETH", alice));
         assertGt(debt, 290_000e18, "upfront fee counted");
-        vm.expectRevert(LedgerBase.ChainLineExceeded.selector);
+        vm.expectRevert(LedgerCommon.ChainLineExceeded.selector);
         d.ledger.open("ETH", 0, Adjust(0, int256(300_000e18 - debt + 1e18), 0, 0, 0, false, type(uint256).max, address(0)));
         d.ledger.open("ETH", 0, Adjust(0, int256(300_000e18 - debt) * 99 / 100, 0, 0, 0, false, type(uint256).max, address(0)));
         vm.stopPrank();
@@ -226,7 +232,7 @@ contract DeployBetaForkTest is Test {
         (uint256 p, uint256 n) = d.ledger.sorted().findInsertPosition(ilk, 0.05e18);
         // The line counts the upfront fee (7 days at 5%): the most that can be drawn is 50k / (1 + 0.000959).
         uint256 most = uint256(50_000e18) * 365 days / (365 days + 0.05e18 * 7 days / 1e18) / 1e18 * 1e18;
-        vm.expectRevert(LedgerBase.CeilingExceeded.selector);
+        vm.expectRevert(LedgerCommon.CeilingExceeded.selector);
         d.ledger.open(ilk, 0, Adjust(1_000e18, int256(most + 1e18), 0.05e18, p, n, false, type(uint256).max, address(0)));
         d.ledger.open(ilk, 0, Adjust(1_000e18, int256(most), 0.05e18, p, n, false, type(uint256).max, address(0)));
         vm.stopPrank();
@@ -264,24 +270,24 @@ contract DeployBetaForkTest is Test {
         d.usd.wire(address(d.ledger), address(d.hub), address(d.params));
         vm.expectRevert(ImdUSD.Unauthorized.selector);
         d.usd.mint(deployer, 1);
-        vm.expectRevert(ParametersBase.Sealed.selector);
+        vm.expectRevert(ParametersCommon.Sealed.selector);
         d.params.addGenesisIlk("NEW", c0, r0);
         // Day 1: the Migrator's cap is its hub row; only the Safe proposes it, and kind 3 (the old line) is retired.
         MinterHub.NewSpoke[] memory rows_ = new MinterHub.NewSpoke[](1);
         rows_[0] = MinterHub.NewSpoke(address(d.migrator), 1, true, 0);
         bytes memory openLine = abi.encode(d.hub.ADD_SPOKE(), rows_);
         vm.expectRevert(Governed.NotGovernor.selector);
-        d.hub.propose(openLine);
+        Gov.tlOf(address(d.hub)).queue(address(d.hub), openLine);
         vm.stopPrank();
         vm.prank(safe);
-        vm.expectRevert(ParametersBase.UnknownKind.selector);
-        d.params.propose(abi.encode(uint8(3), uint256(1)));
+        vm.expectRevert(ParametersCommon.UnknownKind.selector);
+        Gov.tlOf(address(d.params)).queue(address(d.params), abi.encode(uint8(3), uint256(1)));
         vm.startPrank(deployer);
         vm.expectRevert(Governed.NotGovernor.selector);
-        d.treasury.propose(abi.encode(address(d.usd), deployer, uint256(1)));
-        vm.expectRevert(Treasury.AlreadyWired.selector);
+        Gov.tlOf(address(d.treasury)).queue(address(d.treasury), abi.encode(address(d.usd), deployer, uint256(1)));
+        vm.expectRevert(TreasuryCommon.AlreadyWired.selector);
         d.treasury.wire(ICoverable(address(d.ledger)));
-        vm.expectRevert(LedgerBase.AlreadyWired.selector);
+        vm.expectRevert(LedgerCommon.AlreadyWired.selector);
         d.ledger.wire(deployer, deployer);
         for (uint256 i; i < d.joins.length; ++i) {
             vm.expectRevert(Join.AlreadyWired.selector);
@@ -306,8 +312,8 @@ contract DeployBetaForkTest is Test {
         }
         assertEq(
             found,
-            11 + 2 + d.joins.length + _createdFeeds() + 1 + 2 + 2,
-            "every create accounted for (core incl. the MinterHub, + 2 modules + PositionNFT + PricerOracle, the blue sleeve, the stable module and its sUSDS adapter)"
+            1 + 11 + 2 + d.joins.length + _createdFeeds() + 1 + 2 + 1,
+            "every create accounted for (the Timelock, core incl. the MinterHub, + 2 modules + PositionNFT + PricerOracle, the blue sleeve, the stable module: no adapter, day 1 every leg is idle)"
         );
     }
 
@@ -324,6 +330,7 @@ contract DeployBetaForkTest is Test {
     address constant CREATE2_DEPLOYER = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
 
     function _isBetaContract(address a) internal view returns (bool) {
+        if (a == address(d.timelock)) return true; // the structure pass: the chain's Timelock, the deployer's first creation
         address[11] memory core = [
             address(d.usd),
             address(d.params),
@@ -338,7 +345,7 @@ contract DeployBetaForkTest is Test {
             address(d.notes)
         ];
         for (uint256 i; i < core.length; ++i) if (a == core[i]) return true;
-        if (a == address(d.module) || a == d.module.leg(1).adapter) return true; // the stable module + its adapter
+        if (a == address(d.module)) return true; // the stable module (no adapter at launch: every leg idle)
         // Audit wave 3: the delegatecall modules are deployed by the script, not inside their parents' constructors.
         if (a == address(d.params.rules()) || a == d.ledger.settlement()) return true;
         for (uint256 i; i < d.joins.length; ++i) if (a == address(d.joins[i])) return true;
@@ -434,15 +441,15 @@ contract DeployBetaForkTest is Test {
         rows_[0] = MinterHub.NewSpoke(address(d.migrator), uint128(line), true, 0);
         bytes memory open = abi.encode(d.hub.ADD_SPOKE(), rows_);
         vm.prank(safe);
-        d.hub.propose(open);
+        Gov.tlOf(address(d.hub)).queue(address(d.hub), open);
         vm.warp(vm.getBlockTimestamp() + 48 hours - 1);
-        vm.expectRevert(abi.encodeWithSelector(Governed.TooEarly.selector, vm.getBlockTimestamp() + 1));
-        d.hub.applyPending();
+        vm.expectRevert(abi.encodeWithSelector(Timelock.TooEarly.selector, vm.getBlockTimestamp() + 1));
+        Gov.exec(address(d.hub));
         vm.prank(V1_HOLDER);
         vm.expectRevert(Migrator.OverLine.selector);
         d.migrator.toV2(amount);
         vm.warp(vm.getBlockTimestamp() + 1);
-        d.hub.applyPending();
+        Gov.exec(address(d.hub));
         assertEq(d.hub.room(address(d.migrator)), line);
 
         uint256 v1Before = v1.balanceOf(V1_HOLDER);
@@ -485,24 +492,21 @@ contract DeployBetaForkTest is Test {
         items[0] = abi.encode(d.params.SET_RISK(), bytes32("WSTETH"), sr);
         bytes memory cap = abi.encode(d.params.BATCH(), items);
         vm.prank(safe);
-        d.params.propose(cap);
+        Gov.tlOf(address(d.params)).queue(address(d.params), cap);
         ParametersBase.Risk memory r = d.params.storedRisk("ETH");
         uint128 oldLine = r.line;
         r.line = 2 * oldLine;
         bytes memory raise = abi.encode(d.params.SET_RISK(), bytes32("ETH"), r);
-        vm.prank(safe);
-        vm.expectRevert(Governed.ProposalPending.selector);
-        d.params.propose(raise);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        d.params.applyPending();
+        Gov.exec(address(d.params));
         assertEq(d.params.storedRisk("WSTETH").line, 75_000e18, "the batch applied");
 
         // 3. ETH ceiling x2 after two weeks of no incident.
         vm.warp(vm.getBlockTimestamp() + 5 days);
         vm.prank(safe);
-        d.params.propose(raise);
+        Gov.tlOf(address(d.params)).queue(address(d.params), raise);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        d.params.applyPending();
+        Gov.exec(address(d.params));
         ParametersBase.Risk memory after_ = d.params.storedRisk("ETH");
         assertEq(after_.line, 100_000e18, "ETH line 100k");
         after_.line = oldLine;
@@ -515,7 +519,7 @@ contract DeployBetaForkTest is Test {
         IERC20(Mainnet.WETH).forceApprove(address(d.ledger), 1_000e18);
         (uint256 p, uint256 n) = d.ledger.sorted().findInsertPosition("ETH", 0.05e18);
         uint256 most = uint256(100_000e18) * 365 days / (365 days + 0.05e18 * 7 days / 1e18) / 1e18 * 1e18; // fee incl.
-        vm.expectRevert(LedgerBase.CeilingExceeded.selector);
+        vm.expectRevert(LedgerCommon.CeilingExceeded.selector);
         d.ledger.open("ETH", 0, Adjust(1_000e18, int256(most + 1e18), 0.05e18, p, n, false, type(uint256).max, address(0)));
         d.ledger.open("ETH", 0, Adjust(1_000e18, int256(most), 0.05e18, p, n, false, type(uint256).max, address(0)));
         vm.stopPrank();

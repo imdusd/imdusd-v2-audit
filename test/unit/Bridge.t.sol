@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
+import {ParametersCommon} from "../../src/common/ParametersCommon.sol";
 import {LzPaths} from "../../script/LzPaths.sol";
 
 import {TwoChains} from "../utils/TwoChains.sol";
@@ -16,6 +18,8 @@ import {SetConfigParam} from "layerzero-v2/protocol/interfaces/IMessageLibManage
 import {SendParam, OFTReceipt} from "layerzero-v2/oft/interfaces/IOFT.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 /// @notice The OFT path and the chain line on two offline chains built by the real deploy script.
 contract BridgeTest is TwoChains {
@@ -63,8 +67,8 @@ contract BridgeTest is TwoChains {
         assertEq(rh.bridge.peers(HOME_EID), _peer(home.bridge));
         // the minter is set once: a second SET_BRIDGE is refused at propose (audit wave 1), and ImdUSD itself refuses one
         vm.prank(safe);
-        vm.expectRevert(ParametersBase.BadConfig.selector);
-        rh.params.propose(abi.encode(uint8(4), address(rh.bridge)));
+        vm.expectRevert(ParametersCommon.BadConfig.selector);
+        Gov.tlOf(address(rh.params)).queue(address(rh.params), abi.encode(uint8(4), address(rh.bridge)));
         vm.prank(address(rh.params));
         vm.expectRevert(ImdUSD.AlreadySet.selector);
         rh.usd.setBridge(address(rh.bridge));
@@ -73,27 +77,27 @@ contract BridgeTest is TwoChains {
     function test_pathBoundsAndBatch() public {
         vm.startPrank(safe);
         vm.expectRevert(ImdBridge.OutOfBounds.selector);
-        rh.bridge.propose(_path(HOME_EID, _peer(home.bridge), 250_000_001e18, 1)); // MAX_LIMIT 250,000,000
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), _path(HOME_EID, _peer(home.bridge), 250_000_001e18, 1)); // MAX_LIMIT 250,000,000
         vm.expectRevert(ImdBridge.OutOfBounds.selector);
-        rh.bridge.propose(abi.encode(uint8(1), HOME_EID, _peer(home.bridge), 1e18, uint256(30 minutes), 1e18, uint256(1 days), bytes("")));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), abi.encode(uint8(1), HOME_EID, _peer(home.bridge), 1e18, uint256(30 minutes), 1e18, uint256(1 days), bytes("")));
         vm.expectRevert(ImdBridge.BadPayload.selector);
-        rh.bridge.propose(_path(RH_EID, _peer(home.bridge), 1e18, 1e18)); // own eid
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), _path(RH_EID, _peer(home.bridge), 1e18, 1e18)); // own eid
         vm.expectRevert(ImdBridge.BadPayload.selector);
-        rh.bridge.propose(_path(HOME_EID, bytes32(0), 1e18, 1e18));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), _path(HOME_EID, bytes32(0), 1e18, 1e18));
         bytes[] memory nested = new bytes[](1);
         nested[0] = abi.encode(uint8(6), new bytes[](0));
         vm.expectRevert(ImdBridge.BadPayload.selector);
-        rh.bridge.propose(abi.encode(uint8(6), nested));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), abi.encode(uint8(6), nested));
         // a path alone (no pinned, configured libraries) is refused (audit wave 4)
         vm.expectRevert(abi.encodeWithSelector(ImdBridge.Unconfigured.selector, HOME_EID));
-        rh.bridge.propose(_path(HOME_EID, _peer(home.bridge), OUT_LIMIT, IN_LIMIT));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), _path(HOME_EID, _peer(home.bridge), OUT_LIMIT, IN_LIMIT));
         // a batch: the path, both pins and the DVN configs in one 48h window
-        rh.bridge.propose(_openBatch(_path(HOME_EID, _peer(home.bridge), OUT_LIMIT, IN_LIMIT), HOME_EID, rhSendLib, rhRecvLib));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), _openBatch(_path(HOME_EID, _peer(home.bridge), OUT_LIMIT, IN_LIMIT), HOME_EID, rhSendLib, rhRecvLib));
         vm.stopPrank();
-        vm.expectRevert(abi.encodeWithSelector(Governed.TooEarly.selector, vm.getBlockTimestamp() + 48 hours));
-        rh.bridge.applyPending();
+        vm.expectRevert(abi.encodeWithSelector(Timelock.TooEarly.selector, vm.getBlockTimestamp() + 48 hours));
+        Gov.exec(address(rh.bridge));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        rh.bridge.applyPending();
+        Gov.exec(address(rh.bridge));
         assertEq(rh.bridge.peers(HOME_EID), _peer(home.bridge));
         assertEq(rhEp.configCalls(address(rh.bridge)), 2, "DVN config only through the timelock, by the OApp itself");
         assertEq(rh.bridge.availableOut(HOME_EID), OUT_LIMIT);
@@ -184,13 +188,13 @@ contract BridgeTest is TwoChains {
         vm.prank(safe);
         rh.bridge.pause(HOME_EID);
         vm.prank(safe);
-        rh.bridge.propose(_path(HOME_EID, _peer(home.bridge), OUT_LIMIT, 1_000e18));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), _path(HOME_EID, _peer(home.bridge), OUT_LIMIT, 1_000e18));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        rh.bridge.applyPending();
+        Gov.exec(address(rh.bridge));
         vm.prank(safe);
-        rh.bridge.propose(abi.encode(uint8(5), HOME_EID));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), abi.encode(uint8(5), HOME_EID));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        rh.bridge.applyPending();
+        Gov.exec(address(rh.bridge));
         vm.warp(vm.getBlockTimestamp() + 1 days); // audit wave 5: a reopened path's instant allowance refills over a day
         deal(address(home.usd), alice, 2_000e18, true); // test-only supply on home (no supply equation asserted here)
         _send(home.bridge, RH_EID, alice, 800e18);
@@ -236,9 +240,9 @@ contract BridgeTest is TwoChains {
         _send(home.bridge, RH_EID, alice, 1_000e18);
         assertFalse(homeEp.deliver(0));
         vm.prank(safe);
-        rh.bridge.propose(abi.encode(uint8(5), HOME_EID));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), abi.encode(uint8(5), HOME_EID));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        rh.bridge.applyPending();
+        Gov.exec(address(rh.bridge));
         // audit wave 5: a reopened path's instant allowance starts empty, so what runs at the reopening queues for D
         assertTrue(homeEp.deliver(0));
         assertEq(rh.usd.balanceOf(alice), 5_000e18);
@@ -274,14 +278,14 @@ contract BridgeTest is TwoChains {
     function test_beforeSetBridgeNothingMints() public {
         // a path opened without the minter: a delivery cannot mint, so it stays in flight
         vm.startPrank(safe);
-        rh.bridge.propose(_openBatch(_path(HOME_EID, _peer(home.bridge), OUT_LIMIT, IN_LIMIT), HOME_EID, rhSendLib, rhRecvLib));
-        home.bridge.propose(_openBatch(_path(RH_EID, _peer(rh.bridge), IN_LIMIT, OUT_LIMIT), RH_EID, homeSendLib, homeRecvLib));
-        home.params.propose(abi.encode(uint8(4), address(home.bridge)));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), _openBatch(_path(HOME_EID, _peer(home.bridge), OUT_LIMIT, IN_LIMIT), HOME_EID, rhSendLib, rhRecvLib));
+        Gov.tlOf(address(home.bridge)).queue(address(home.bridge), _openBatch(_path(RH_EID, _peer(rh.bridge), IN_LIMIT, OUT_LIMIT), RH_EID, homeSendLib, homeRecvLib));
+        Gov.tlOf(address(home.params)).queue(address(home.params), abi.encode(uint8(4), address(home.bridge)));
         vm.stopPrank();
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        rh.bridge.applyPending();
-        home.bridge.applyPending();
-        home.params.applyPending();
+        Gov.exec(address(rh.bridge));
+        Gov.exec(address(home.bridge));
+        Gov.exec(address(home.params));
         deal(address(home.usd), alice, 1_000e18, true);
         _send(home.bridge, RH_EID, alice, 1_000e18);
         // a review before wave 5b: before SET_BRIDGE the path's instant allowance has not started, so the delivery QUEUES (visible, waits
@@ -303,7 +307,7 @@ contract BridgeTest is TwoChains {
         assertFalse(home.params.chainCapped(), "mainnet-shaped: uncapped");
         _borrow(rh.ledger, ETH, 100e18, 20_000e18);
         vm.prank(alice);
-        vm.expectRevert(LedgerBase.ChainLineExceeded.selector);
+        vm.expectRevert(LedgerCommon.ChainLineExceeded.selector);
         rh.ledger.open(OTHER, 0, Adjust(100_000e18, 10_001e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));
         _borrow(rh.ledger, OTHER, 100_000e18, 9_900e18); // + both upfront fees stays under the 30k chain line
         // a type line alone would have allowed it on the uncapped chain
@@ -316,17 +320,17 @@ contract BridgeTest is TwoChains {
 
     function test_chainLineGovernance() public {
         vm.startPrank(safe);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        rh.params.propose(abi.encode(uint8(11), uint256(50_000_001e18)));
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        home.params.propose(abi.encode(uint8(11), uint256(1e18))); // never capped: cannot be capped later either
-        rh.params.propose(abi.encode(uint8(11), uint256(60_000e18)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(rh.params)).queue(address(rh.params), abi.encode(uint8(11), uint256(50_000_001e18)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(home.params)).queue(address(home.params), abi.encode(uint8(11), uint256(1e18))); // never capped: cannot be capped later either
+        Gov.tlOf(address(rh.params)).queue(address(rh.params), abi.encode(uint8(11), uint256(60_000e18)));
         vm.stopPrank();
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        rh.params.applyPending();
+        Gov.exec(address(rh.params));
         assertEq(rh.params.chainLine(), 60_000e18);
         vm.prank(deployer);
-        vm.expectRevert(ParametersBase.Sealed.selector);
+        vm.expectRevert(ParametersCommon.Sealed.selector);
         rh.params.setGenesisChainLine(1);
     }
 
@@ -334,9 +338,9 @@ contract BridgeTest is TwoChains {
 
     function _setFee(ImdBridge b, uint32 eid, uint256 bps) internal {
         vm.prank(safe);
-        b.propose(abi.encode(uint8(7), eid, bps));
+        Gov.tlOf(address(b)).queue(address(b), abi.encode(uint8(7), eid, bps));
         _warp(48 hours);
-        b.applyPending();
+        Gov.exec(address(b));
     }
 
     function test_feeStartsAtZeroBoundedAndTimelocked() public {
@@ -344,19 +348,19 @@ contract BridgeTest is TwoChains {
         assertEq(rh.bridge.treasury(), address(rh.treasury));
         vm.startPrank(safe);
         vm.expectRevert(ImdBridge.OutOfBounds.selector);
-        rh.bridge.propose(abi.encode(uint8(7), HOME_EID, uint256(26)));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), abi.encode(uint8(7), HOME_EID, uint256(26)));
         vm.expectRevert(ImdBridge.BadPayload.selector);
-        rh.bridge.propose(abi.encode(uint8(7), RH_EID, uint256(10))); // own eid
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), abi.encode(uint8(7), RH_EID, uint256(10))); // own eid
         vm.stopPrank();
         vm.prank(alice);
         vm.expectRevert();
-        rh.bridge.propose(abi.encode(uint8(7), HOME_EID, uint256(10)));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), abi.encode(uint8(7), HOME_EID, uint256(10)));
         vm.prank(safe);
-        rh.bridge.propose(abi.encode(uint8(7), HOME_EID, uint256(25)));
-        vm.expectRevert(abi.encodeWithSelector(Governed.TooEarly.selector, vm.getBlockTimestamp() + 48 hours));
-        rh.bridge.applyPending();
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), abi.encode(uint8(7), HOME_EID, uint256(25)));
+        vm.expectRevert(abi.encodeWithSelector(Timelock.TooEarly.selector, vm.getBlockTimestamp() + 48 hours));
+        Gov.exec(address(rh.bridge));
         _warp(48 hours);
-        rh.bridge.applyPending();
+        Gov.exec(address(rh.bridge));
         assertEq(rh.bridge.feeBps(HOME_EID), 25);
         assertEq(rh.bridge.feeBps(uint32(30184)), 0, "per destination");
     }

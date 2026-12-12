@@ -2,6 +2,7 @@
 pragma solidity 0.8.38;
 
 import {W4Bridge} from "../utils/W4Bridge.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Wave 4 LOW (audit 34e546c2): re-pinning the library a path already uses passes _check but reverts at application
 /// (EndpointV2 LZ_SameValue), failing the whole BATCH after 48h.
@@ -30,17 +31,17 @@ contract AuditW4BridgeRepinSameTest is W4Bridge {
     function test_reproposedPinAfterAStrangerApplyLands() public {
         address lib2 = address(new LibStub());
         vm.prank(safe);
-        rh.propose(_b(_recvCfg(lib2, HOME, 0x1000), _pinRecv(HOME, lib2, 0)));
+        Gov.tlOf(address(rh)).queue(address(rh), _b(_recvCfg(lib2, HOME, 0x1000), _pinRecv(HOME, lib2, 0)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        rh.applyPending(); // stranger
+        Gov.exec(address(rh)); // stranger
         vm.startPrank(safe);
         rh.pause(HOME);
-        rh.cancel();
-        rh.propose(_b(_recvCfg(lib2, HOME, 0x1000), _pinRecv(HOME, lib2, 0)));
+        Gov.cancel(address(rh));
+        Gov.tlOf(address(rh)).queue(address(rh), _b(_recvCfg(lib2, HOME, 0x1000), _pinRecv(HOME, lib2, 0)));
         vm.stopPrank();
         assertTrue(rh.paused(HOME));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        rh.applyPending();
+        Gov.exec(address(rh));
         assertEq(rh.receiveLibrary(HOME), lib2);
     }
 }

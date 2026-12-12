@@ -4,7 +4,7 @@ pragma solidity 0.8.38;
 // Goal audit CLP-1, the house twin of test_CLP1_operatorSameRateKeepsNoPremium: an operator holding SET_RATE alone
 // cannot keep a charged change's top-up premium alive with same-rate calls (FAILS before the fix).
 import {HouseRig} from "test/house/utils/HouseRig.sol";
-import {PositionNFT} from "src/house/PositionNFT.sol";
+import {PositionNFT} from "src/PositionNFT.sol";
 
 contract GoalDHouseSameRateTest is HouseRig {
     function setUp() public {

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
+import {ParametersCommon} from "../../src/common/ParametersCommon.sol";
+import {TreasuryCommon} from "../../src/common/TreasuryCommon.sol";
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -31,6 +34,8 @@ import {TickMath} from "v4-core/src/libraries/TickMath.sol";
 import {StateLibrary} from "v4-core/src/libraries/StateLibrary.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 interface IAgg {
     function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);
@@ -61,6 +66,7 @@ contract DeployForkTest is Test {
         _store(c);
         deployer_ = new Deploy();
         d = deployer_.deployAs(c, deployer);
+        Gov.register(address(d.timelock));
     }
 
     function _store(DeployTypes.Config memory c) internal {
@@ -100,7 +106,7 @@ contract DeployForkTest is Test {
     /// every config nothing converts v1 at genesis; the row arrives by the hub's own 48 h ADD_SPOKE (SafeBatch file 3).
     function test_hubDeploysEmptyAndTheMigratorCannotMint() public {
         assertEq(d.hub.spokeCount(), 0, "no rows at genesis");
-        assertEq(d.hub.pendingKinds(), 0);
+        assertEq(Gov.kinds(address(d.hub)), 0);
         assertEq(d.hub.totalCap(), cfg.hub.totalCap);
         assertEq(d.hub.exoticCap(), cfg.hub.exoticCap);
         assertEq(d.hub.exoticFloor(), cfg.hub.exoticFloor);
@@ -151,7 +157,8 @@ contract DeployForkTest is Test {
         assertEq(d.hook.quote(), Mainnet.USDC);
         assertEq(d.hook.sink(), address(d.module), "the toll goes to the stable module");
         assertEq(d.module.legCount(), 2, "USDC and USDS");
-        assertEq(d.module.leg(1).adapter != address(0), true, "the USDS leg has its sUSDS adapter");
+        assertEq(d.module.leg(1).adapter, address(0), "day 1 the USDS leg is idle too: no vault is placed");
+        assertEq(d.module.leg(1).yieldBps, 0);
         assertEq(d.hub.indexOf(address(d.module)), 0, "no hub row at genesis: it mints nothing");
         assertEq(address(d.hook.poolManager()), cfg.poolManager);
         assertTrue(d.hook.initialized());
@@ -203,42 +210,42 @@ contract DeployForkTest is Test {
         vm.expectRevert(ImdUSD.Unauthorized.selector);
         d.usd.setBridge(address(d.ledger));
 
-        vm.expectRevert(ParametersBase.AlreadyWired.selector);
+        vm.expectRevert(ParametersCommon.AlreadyWired.selector);
         d.params.wire(address(d.ledger), address(d.usd));
-        vm.expectRevert(ParametersBase.Sealed.selector);
+        vm.expectRevert(ParametersCommon.Sealed.selector);
         d.params.addGenesisIlk("NEW", c0, r0);
-        vm.expectRevert(ParametersBase.Sealed.selector);
+        vm.expectRevert(ParametersCommon.Sealed.selector);
         d.params.setGenesisSavings(address(d.savings), 0.8e18);
         vm.expectRevert(Governed.NotGovernor.selector); // the hub: no wirer, no genesis path; the deployer is a stranger
-        d.hub.propose(abi.encode(uint8(0), type(uint128).max)); // SET_TOTAL_CAP
+        Gov.tlOf(address(d.hub)).queue(address(d.hub), abi.encode(uint8(0), type(uint128).max)); // SET_TOTAL_CAP
         vm.expectRevert(Governed.NotGovernor.selector);
         d.hub.lowerTotalCap(0);
-        vm.expectRevert(ParametersBase.Sealed.selector);
+        vm.expectRevert(ParametersCommon.Sealed.selector);
         d.params.setGenesisNotes(address(d.notes));
-        vm.expectRevert(ParametersBase.Sealed.selector);
+        vm.expectRevert(ParametersCommon.Sealed.selector);
         d.params.seal(); // a second seal would restart every type's redemption fee at the cap
         bytes memory openSeries = abi.encode(d.params.OPEN_NOTE_SERIES(), uint64(30 days), uint32(300), uint128(1_000e18));
         vm.expectRevert(Governed.NotGovernor.selector);
-        d.params.propose(openSeries);
+        Gov.tlOf(address(d.params)).queue(address(d.params), openSeries);
         vm.expectRevert(FeeNotes.Unauthorized.selector);
         d.notes.open(30 days, 300, 1_000e18);
-        vm.expectRevert(Treasury.AlreadyWired.selector);
+        vm.expectRevert(TreasuryCommon.AlreadyWired.selector);
         d.treasury.wireNotes(address(d.notes));
-        vm.expectRevert(Treasury.Unauthorized.selector);
+        vm.expectRevert(TreasuryCommon.Unauthorized.selector);
         d.treasury.payNote(deployer, 1);
-        vm.expectRevert(Treasury.Unauthorized.selector);
+        vm.expectRevert(TreasuryCommon.Unauthorized.selector);
         d.treasury.noteRevenue(bytes32("ETH"), 1);
         vm.expectRevert(Governed.NotGovernor.selector);
-        d.params.propose(abi.encode(uint8(5), uint64(0)));
+        Gov.tlOf(address(d.params)).queue(address(d.params), abi.encode(uint8(5), uint64(0)));
         vm.expectRevert(Governed.NotGovernor.selector);
-        d.params.cancel();
+        Gov.cancel(address(d.params));
 
-        vm.expectRevert(Treasury.AlreadyWired.selector);
+        vm.expectRevert(TreasuryCommon.AlreadyWired.selector);
         d.treasury.wire(ICoverable(address(d.ledger)));
         vm.expectRevert(Governed.NotGovernor.selector);
-        d.treasury.propose(abi.encode(address(d.usd), deployer, uint256(1)));
+        Gov.tlOf(address(d.treasury)).queue(address(d.treasury), abi.encode(address(d.usd), deployer, uint256(1)));
 
-        vm.expectRevert(LedgerBase.AlreadyWired.selector);
+        vm.expectRevert(LedgerCommon.AlreadyWired.selector);
         d.ledger.wire(deployer, deployer);
         for (uint256 i; i < d.joins.length; ++i) {
             vm.expectRevert(Join.AlreadyWired.selector);
@@ -254,9 +261,9 @@ contract DeployForkTest is Test {
 
     function test_safeGovernsThroughTheTimelock() public {
         vm.prank(safe);
-        d.params.propose(abi.encode(uint8(5), uint64(0.3e18)));
+        Gov.tlOf(address(d.params)).queue(address(d.params), abi.encode(uint8(5), uint64(0.3e18)));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        d.params.applyPending();
+        Gov.exec(address(d.params));
         assertEq(d.params.savingsShare(), 0.3e18);
     }
 
@@ -281,11 +288,11 @@ contract DeployForkTest is Test {
 
         bytes memory open = abi.encode(d.params.OPEN_NOTE_SERIES(), uint64(30 days), uint32(300), uint128(50_000e18));
         vm.prank(safe);
-        d.params.propose(open);
-        vm.expectRevert(abi.encodeWithSelector(Governed.TooEarly.selector, vm.getBlockTimestamp() + 48 hours));
-        d.params.applyPending();
+        Gov.tlOf(address(d.params)).queue(address(d.params), open);
+        vm.expectRevert(abi.encodeWithSelector(Timelock.TooEarly.selector, vm.getBlockTimestamp() + 48 hours));
+        Gov.exec(address(d.params));
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        d.params.applyPending();
+        Gov.exec(address(d.params));
         assertEq(d.notes.count(), 1, "series opened by the timelock");
         FeeNotes.Series memory s = d.notes.series(1);
         assertEq(s.discountBps, 300);

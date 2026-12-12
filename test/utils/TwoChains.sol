@@ -13,6 +13,7 @@ import {ImdBridge} from "../../src/bridge/ImdBridge.sol";
 import {MockERC20, MockFeed} from "./Mocks.sol";
 import {MockLzEndpoint, MockMessageLib} from "./MockLzEndpoint.sol";
 import {SetConfigParam} from "layerzero-v2/protocol/interfaces/IMessageLibManager.sol";
+import {Gov} from "./Gov.sol";
 
 /// @notice Two v2 deployments in one EVM, each built by the REAL `script/Deploy.s.sol`: "home" (mainnet-shaped: no Pulse, no
 /// chain line) and "rh" (Robinhood-shaped: Pulse 15 min / 1 h, chain line 30k), an ETH type on each (mock feeds), and an
@@ -71,7 +72,9 @@ abstract contract TwoChains is Test {
         rhRecvLib = address(new MockMessageLib());
         Deploy script = new DeployChain();
         home = script.deployAs(_config(false, address(homeEp)), deployer);
+        Gov.register(address(home.timelock));
         rh = script.deployAs(_config(true, address(rhEp)), deployer);
+        Gov.register(address(rh.timelock));
     }
 
     function _config(bool robinhood, address endpoint) internal view returns (DeployTypes.Config memory c) {
@@ -120,19 +123,19 @@ abstract contract TwoChains is Test {
     /// @dev The Safes' launch acts on both chains (two 48h windows: Parameters, then each bridge).
     function _open() internal {
         vm.startPrank(safe);
-        home.params.propose(abi.encode(uint8(4), address(home.bridge)));
-        rh.params.propose(abi.encode(uint8(4), address(rh.bridge)));
+        Gov.tlOf(address(home.params)).queue(address(home.params), abi.encode(uint8(4), address(home.bridge)));
+        Gov.tlOf(address(rh.params)).queue(address(rh.params), abi.encode(uint8(4), address(rh.bridge)));
         vm.stopPrank();
         _warp(48 hours);
-        home.params.applyPending();
-        rh.params.applyPending();
+        Gov.exec(address(home.params));
+        Gov.exec(address(rh.params));
         vm.startPrank(safe);
-        home.bridge.propose(_openBatch(_path(RH_EID, _peer(rh.bridge), IN_LIMIT, OUT_LIMIT), RH_EID, homeSendLib, homeRecvLib));
-        rh.bridge.propose(_openBatch(_path(HOME_EID, _peer(home.bridge), OUT_LIMIT, IN_LIMIT), HOME_EID, rhSendLib, rhRecvLib));
+        Gov.tlOf(address(home.bridge)).queue(address(home.bridge), _openBatch(_path(RH_EID, _peer(rh.bridge), IN_LIMIT, OUT_LIMIT), RH_EID, homeSendLib, homeRecvLib));
+        Gov.tlOf(address(rh.bridge)).queue(address(rh.bridge), _openBatch(_path(HOME_EID, _peer(home.bridge), OUT_LIMIT, IN_LIMIT), HOME_EID, rhSendLib, rhRecvLib));
         vm.stopPrank();
         _warp(48 hours);
-        home.bridge.applyPending();
-        rh.bridge.applyPending();
+        Gov.exec(address(home.bridge));
+        Gov.exec(address(rh.bridge));
         _warp(1 days); // a review before wave 5b: the instant allowance starts empty at the path's opening; start from a full one
     }
 

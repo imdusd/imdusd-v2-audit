@@ -10,7 +10,7 @@ import {MockSeatNFT, MockAgentAdapter} from "../utils/SeatMocks.sol";
 import {Ledger} from "../../../src/house/Ledger.sol";
 import {Liquidator} from "../../../src/house/Liquidator.sol";
 import {ImdUSD} from "../../../src/ImdUSD.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {SeatJoin} from "../../../src/house/seats/SeatJoin.sol";
 import {IImdAgentAdapter} from "../../../src/house/seats/SeatAccount.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";

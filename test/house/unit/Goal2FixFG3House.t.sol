@@ -5,7 +5,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {Adjust} from "../../../src/house/Ledger.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {_pid} from "../utils/Pid.sol";
 
 /// A rate source as the house RateFeed reads to the Ledger: the capped rate and the highest rate it ever accepted.

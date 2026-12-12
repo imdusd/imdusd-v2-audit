@@ -18,6 +18,7 @@ import {PegHook} from "../../src/peg/PegHook.sol";
 import {SafeStandIn} from "./Robinhood.t.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice The imdUSD/USDG peg pool + PegHook as DeployRobinhood builds them, on the REAL 4663 Uniswap v4
 /// PoolManager with REAL USDG. Liquidity is added, swaps run through the hook, a swap past the ±0.25% band pays the surcharge
@@ -40,6 +41,7 @@ contract RobinhoodPegForkTest is RobinhoodFork {
         c.governor = safe;
         DeployChain script = new DeployChain();
         d = script.deployAs(c, deployer);
+        Gov.register(address(d.timelock));
         salt = script.pegHookSalt();
         _freshChainlink();
         router = new PegRouter(PM);

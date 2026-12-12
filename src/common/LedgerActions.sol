@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.38;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
+import {Join} from "../Join.sol";
+import {IERC4626Min} from "../interfaces/IERC4626Min.sol";
+import {Adjust} from "../interfaces/IPositions.sol";
+import {ParametersCommon} from "./ParametersCommon.sol";
+import {LedgerCommon, IRateSource} from "./LedgerCommon.sol";
+
+/// @dev A settlement module's immutables, checked against the Ledger's own at construction.
+interface ISettlementModule {
+    function token() external view returns (address);
+    function params() external view returns (address);
+    function pricer() external view returns (address);
+    function treasury() external view returns (address);
+    function wirer() external view returns (address);
+    function pulse() external view returns (address);
+    function nft() external view returns (address);
+}
+
+/// @notice The Ledger's public surface the core and the house share (LedgerCommon's docstring: positions, interest, supply, yield).
+/// It declares no state. Each Ledger adds its own module actions and overrides the hooks at the end.
+abstract contract LedgerActions is LedgerCommon {
+    using SafeERC20 for IERC20;
+    using SafeCast for uint256;
+
+    /// @notice The settlement module this Ledger delegate-calls (fixed).
+    address public immutable settlement;
+
+    error BadSettlement();
+
+    /// @param settlement_ The LedgerSettlement module, deployed beforehand by the deployer for this Ledger's address and its
+    /// SortedPositions' (audit wave 3: deployed here it put its whole creation code in this contract's init code). Its
+    /// immutables must be this Ledger's: the ones fixed by arguments are checked here; `ledger` and `sorted` depend on this
+    /// contract's address, so the deployment checks them (DeployBase), and a module made for another Ledger refuses every
+    /// call (`onlyLedger`: DirectCall) and another list refuses its writes (SortedPositions is this Ledger's only).
+    constructor(address settlement_, address pricer_) {
+        ISettlementModule m = ISettlementModule(settlement_);
+        if (
+            settlement_.code.length == 0 || m.token() != address(token) || m.params() != address(_risks)
+                || m.pricer() != pricer_ || m.treasury() != treasury || m.wirer() != wirer || m.pulse() != address(pulse)
+                || m.nft() != address(nft)
+        ) revert BadSettlement();
+        settlement = settlement_;
+    }
+
+    // ================================================================ positions
+
+    /// @notice The id of `owner`'s position number `salt` in `ilk`, before or after it exists.
+    function positionId(address owner, bytes32 ilk, uint256 salt) public pure returns (uint256) {
+        return uint256(keccak256(abi.encode(owner, ilk, salt)));
+    }
+
+    /// @notice Open your position `positionId(msg.sender, ilk, salt)` if it does not exist yet, then change it by `a`.
+    /// On an existing id (even one you no longer own) it is `adjust`.
+    function open(bytes32 ilk, uint256 salt, Adjust calldata a) external nonReentrant returns (uint256 id) {
+        id = _create(msg.sender, ilk, salt);
+        _adjust(id, a, msg.sender, false);
+    }
+
+    /// @notice Change a position: as its owner, or as an operator with the rights the change needs.
+    function adjust(uint256 id, Adjust calldata a) external nonReentrant {
+        _adjust(id, a, msg.sender, false);
+    }
+
+    /// @notice PositionNFT only, after verifying the owner's signature (`openFor`, `borrowFor`): change position `id` (or,
+    /// with `id == 0`, `owner`'s position `positionId(owner, ilk, salt)`, created if new) by `a` on `actor`'s funds. The
+    /// signature covers the change, so no rights are needed; the owner must own the position.
+    function execute(address owner, bytes32 ilk, uint256 salt, uint256 id, Adjust calldata a, address actor)
+        external
+        nonReentrant
+        returns (uint256)
+    {
+        if (msg.sender != address(nft)) revert Unauthorized();
+        if (id == 0) id = _create(owner, ilk, salt);
+        if (nft.ownerOf(id) != owner) revert NotOwner();
+        _adjust(id, a, actor, true);
+        return id;
+    }
+
+    /// @notice Add collateral to any position (anyone may make a position safer). Not on holder-bound types.
+    function addFor(uint256 id, uint256 amount, bool viaAsset) external nonReentrant {
+        Adjust memory a;
+        a.dCollateral = amount.toInt256();
+        a.viaAsset = viaAsset;
+        _adjust(id, a, msg.sender, true);
+    }
+
+    /// @notice Repay someone else's debt (anyone may make a position safer).
+    function repayFor(uint256 id, uint256 amount) external nonReentrant {
+        Adjust memory a;
+        // Any amount at or above int256 max means "all of it"; the repayment clamps to the debt in _adjust
+        a.dDebt = amount >= uint256(type(int256).max) ? -type(int256).max : -amount.toInt256();
+        _adjust(id, a, msg.sender, true);
+    }
+
+    /// @notice Change a position's rate (its owner, or an operator with SET_RATE). A change within RATE_COOLDOWN of this
+    /// position's last change adds RATE_COOLDOWN of interest at the old rate to the debt (only the owner may pay it); after
+    /// the cooldown it is free. The cooldown is per id: a fresh position is not bound by it (see RATE_COOLDOWN)
+    /// (LedgerSettlement.setRate: moved out for size, audit wave 1).
+    function setRate(uint256, uint64, uint256, uint256) external {
+        _settle();
+    }
+
+    /// @notice Harvest yield into debt for a batch of positions of one type. Permissionless; also runs on every touch.
+    function harvest(bytes32 ilk, uint256[] calldata ids) external nonReentrant {
+        Cfg memory c = _config(ilk);
+        if (c.yieldRate == address(0)) revert NotYieldBearing();
+        Px memory q = _quote(ilk);
+        IlkState storage s = ilkState[ilk];
+        _accrue(ilk, s);
+        for (uint256 i; i < ids.length; ++i) {
+            if (ilkOf(ids[i]) != ilk) revert WrongType();
+            Position storage p = _positions[ids[i]];
+            uint256 debt = _debtOf(p);
+            uint256 oldDebt = p.debt;
+            uint256 newDebt = _harvest(ilk, ids[i], c, q, s, p, debt);
+            if (newDebt != debt) {
+                _record(s, p, oldDebt, p.rate, newDebt, p.rate);
+                if (c.redeemable) _relist(ilk, ids[i], oldDebt != 0, newDebt != 0, false, 0, 0);
+            }
+        }
+    }
+
+    /// @notice PositionNFT only: a position changed hands. Holder-bound custody (the house's seats) moves with it, and no position
+    /// can change hands in the middle of a Ledger call.
+    function onTransfer(uint256 id, address from, address to) external nonReentrant {
+        if (msg.sender != address(nft)) revert Unauthorized();
+        _moved(id, from, to);
+    }
+
+    /// @dev One change to position `id` by `actor`. `authorized`: a signature by the owner covers it (openFor, borrowFor),
+    /// or the change only makes the position safer (addFor, repayFor); otherwise the actor is the owner or holds the rights.
+    function _adjust(uint256 id, Adjust memory a, address actor, bool authorized) private {
+        bytes32 ilk = _ilkOf(id);
+        address owner = nft.ownerOf(id);
+        address to = a.to == address(0) ? owner : a.to;
+        Cfg memory c = _config(ilk);
+        bool self = actor == owner || authorized;
+        if (!self) nft.checkRights(id, actor, _rightsFor(a, to == owner));
+        _checkHolder(c, a, actor == owner, to == owner);
+        ParametersCommon.RiskCore memory r = _risks.storedRisk(ilk);
+        // Read only by the harvest (yield types) and by the health check below: a deposit or a repay on another type needs no price.
+        Px memory q;
+        if (c.yieldRate != address(0) || a.dDebt > 0 || a.dCollateral < 0) q = _quote(ilk);
+        Position storage p = _positions[id];
+        IlkState storage s = ilkState[ilk];
+
+        _accrue(ilk, s);
+        // Listed in the redemption order exactly while the RECORDED debt is non-zero: read it before the
+        // harvest, which may pay the debt off entirely.
+        uint256 oldDebt = p.debt;
+        uint64 oldRate = p.rate;
+        uint256 debt = _harvest(ilk, id, c, q, s, p, _debtOf(p));
+        bool hadDebt = debt != 0;
+
+        // collateral in
+        if (a.dCollateral > 0) {
+            uint256 amount = uint256(a.dCollateral);
+            if (a.viaAsset) {
+                IERC20(IERC4626Min(c.token).asset()).safeTransferFrom(actor, c.join, amount);
+                amount = Join(c.join).wrap(amount);
+            } else {
+                IERC20(c.token).safeTransferFrom(actor, c.join, amount);
+            }
+            if (c.yieldRate != address(0)) _blendMark(c.yieldRate, p, amount);
+            p.collateral += amount.toUint128();
+            s.collateral += amount.toUint128();
+        }
+
+        // debt
+        if (a.dDebt > 0) {
+            uint256 amount = uint256(a.dDebt);
+            // F3's unbacked brake, judged on the state before this borrow (goal audit brake-exotic-margin-F1): the upfront fee
+            // and the premium below are minted to the Treasury, and `_checkBrake` reads the Treasury's imdUSD as cover, so
+            // checked after them a borrow's own fee (backed only by the same new debt) lifted the brake it was stopped by.
+            // `setRate` checks before its premium mint for the same reason. (The house books interest and its brake reads no
+            // balance: it checks at the end, `_brakeFirst`.)
+            if (_brakeFirst()) _checkBrake();
+            // F1 (Liquity v2): every debt increase pays RATE_COOLDOWN of interest on the amount at the TYPE'S average rate,
+            // read before this borrow; on an empty type, at the borrower's own rate. A rate drop through a fresh position
+            // (repay, move the collateral, reborrow lower) therefore costs 7 days at the market's average rate, not at the old
+            // rate; on a type where the borrower is (nearly) alone that average is the new rate he chose.
+            {
+                uint256 fee = _upfrontFee(s, amount, hadDebt ? p.rate : a.rate, _debtOf(p) - debt);
+                if (fee > a.maxUpfrontFee) revert UpfrontFeeTooHigh(fee);
+                if (fee != 0) {
+                    debt += fee;
+                    s.debt += fee.toUint128();
+                    _mintInterest(ilk, fee); // line + health are checked below, with the borrow
+                    emit UpfrontFee(id, ilk, fee);
+                }
+            }
+            if (hadDebt) {
+                // Goal audit GLP-7: new debt is never issued below the floor in force. A position under a raised floor is
+                // moved to it when it borrows more (its own risk-taking act; no premium, the cooldown untouched: the house
+                // `lift` rule). An untouched position keeps its rate: a floor raise reaches it only through its next borrow.
+                if (p.rate < r.rateFloor) {
+                    p.rate = r.rateFloor;
+                    emit RateSet(id, ilk, r.rateFloor, 0);
+                }
+            } else {
+                if (a.rate < r.rateFloor || a.rate > MAX_RATE) revert RateOutOfRange();
+                // Reopening: the kept rate (0 if the position never had debt, or was liquidated) is the "old rate" of
+                // setRate. Another rate inside the cooldown is a charged change (either direction): the old rate
+                // becomes `premiumRate` and the cooldown restarts; after the cooldown the change is free and leaves none.
+                if (a.rate != oldRate) {
+                    // Choosing the rate is a rate change: an operator needs SET_RATE for it too.
+                    if (!self) nft.checkRights(id, actor, RIGHT_SET_RATE);
+                    bool charged = oldRate != 0 && block.timestamp < p.lastRateChange + RATE_COOLDOWN;
+                    p.premiumRate = charged ? (p.premiumRate != 0 ? p.premiumRate : oldRate) : 0; // first of a chain
+                    p.lastRateChange = uint40(block.timestamp);
+                }
+                p.rate = a.rate;
+            }
+            // C2: every debt added inside the cooldown of a charged rate change (a reopen or a top-up alike) pays
+            // RATE_COOLDOWN of interest on it at the rate before that change, so a dust reopen followed by a top-up,
+            // or a repay-to-zero and same-rate reopen, costs what one reopen of the whole amount does.
+            uint256 premium;
+            if (p.premiumRate != 0 && block.timestamp < p.lastRateChange + RATE_COOLDOWN) {
+                premium = _premium(amount, p.premiumRate);
+            }
+            if (premium != 0) {
+                debt += premium;
+                s.debt += premium.toUint128();
+                _mintInterest(ilk, premium); // line + health are checked below, with the borrow
+                emit RateSet(id, ilk, p.rate, premium);
+            }
+            debt += amount;
+            s.debt += amount.toUint128();
+            // F3: bad debt keeps its room in the type's line (a hole never re-lends).
+            if (uint256(s.debt) + s.badDebt > _line(ilk, r)) revert CeilingExceeded();
+            _checkLines(ilk);
+            _checkRoom(ilk);
+            if (!_brakeFirst()) _checkBrake();
+            _mintDebt(to, amount);
+        } else if (a.dDebt < 0) {
+            uint256 amount = uint256(-a.dDebt);
+            if (amount > debt) amount = debt; // repay-all clamps (no race with accrual or a 1-wei repayFor)
+            debt -= amount;
+            s.debt -= amount.toUint128();
+            _payDebt(ilk, actor, amount);
+        }
+        // Only a call that moves debt is held to the minimum: harvested yield may legitimately leave a
+        // position under dust, and its owner must still be able to add collateral.
+        if (a.dDebt != 0 && debt != 0 && debt < r.dust) revert DustDebt();
+
+        // collateral out
+        if (a.dCollateral < 0) {
+            uint256 amount = uint256(-a.dCollateral);
+            if (amount > p.collateral) revert InsufficientCollateral();
+            p.collateral -= amount.toUint128();
+            s.collateral -= amount.toUint128();
+            if (a.viaAsset) Join(c.join).unwrap(to, amount);
+            else Join(c.join).exit(to, amount);
+        }
+
+        // Anything that could make the position less safe is measured at the borrow price (low, under the type's cap);
+        // A withdrawal that repays enough not to lower the ratio is de-risking, and the cap does not stop it.
+        if (debt != 0 && (a.dDebt > 0 || a.dCollateral < 0)) {
+            if (!q.borrowable) revert NotPriced();
+            if (!_healthy(p.collateral, debt, _adjustPrice(a, p.collateral, debt, q), q.mat)) revert Unhealthy();
+            // A risk-increasing action rebinds to the newest version; a de-risking repay-and-withdraw does not (audit wave 1: it
+            // bound the position to a version still in its grace, while an untouched one kept the week to repair).
+            if (!_deRisking(a, p.collateral, debt)) p.version = uint32(_risks.riskVersion(ilk));
+        }
+
+        _record(s, p, oldDebt, oldRate, debt, p.rate);
+        if (c.redeemable) _relist(ilk, id, oldDebt != 0, debt != 0, p.rate != oldRate, a.prevHint, a.nextHint);
+        _settled(c, id, a);
+        emit Adjusted(id, ilk, a.dCollateral, a.dDebt, debt);
+    }
+
+    /// @dev The price an adjust is measured at, from the position's state after it: the cap applies unless the call only
+    /// shrinks the position (repays and withdraws) and leaves collateral/debt no lower than before.
+    function _adjustPrice(Adjust memory a, uint256 collateral, uint256 debt, Px memory q)
+        private
+        pure
+        returns (uint256)
+    {
+        return _deRisking(a, collateral, debt) ? q.low : q.borrow;
+    }
+
+    /// @dev A repay-and-withdraw that does not lower the collateral ratio.
+    function _deRisking(Adjust memory a, uint256 collateral, uint256 debt) private pure returns (bool) {
+        if (a.dDebt >= 0 || a.dCollateral >= 0) return false;
+        uint256 before = collateral + uint256(-a.dCollateral);
+        return collateral * (debt + uint256(-a.dDebt)) >= before * debt;
+    }
+
+    /// @dev The rights an operator needs for `a`; withdrawals and borrows to the owner need the narrower right.
+    function _rightsFor(Adjust memory a, bool toOwner) private pure returns (uint8 need) {
+        if (a.dCollateral > 0) need |= RIGHT_ADD;
+        if (a.dCollateral < 0) need |= toOwner ? RIGHT_WITHDRAW : RIGHT_WITHDRAW_ANY;
+        if (a.dDebt > 0) need |= toOwner ? RIGHT_BORROW : RIGHT_BORROW_ANY;
+        if (a.dDebt < 0) need |= RIGHT_REPAY;
+    }
+
+    /// @dev Create `positionId(owner, ilk, salt)` if it does not exist yet.
+    function _create(address owner, bytes32 ilk, uint256 salt) private returns (uint256 id) {
+        id = positionId(owner, ilk, salt);
+        if (_positions[id].ilkIndex == 0) {
+            _config(ilk);
+            uint16 i = _ilkIndex[ilk];
+            if (i == 0) {
+                _ilkList.push(ilk);
+                i = uint16(_ilkList.length);
+                _ilkIndex[ilk] = i;
+            }
+            _positions[id].ilkIndex = i;
+            nft.mint(owner, id);
+            emit Opened(id, ilk, owner, salt);
+        }
+    }
+
+    // ================================================================ system
+
+    /// @notice Burn your imdUSD (the house: an allowance to this Ledger) against a type's bad debt. The Treasury's `cover` calls this.
+    function cover(bytes32 ilk, uint256 amount) external nonReentrant {
+        IlkState storage s = ilkState[ilk];
+        if (amount > s.badDebt) amount = s.badDebt;
+        s.badDebt -= amount.toUint128();
+        totalBadDebt -= amount;
+        _burnAgainst(msg.sender, amount);
+        _badDebtMoved(); // goal-2 M05-3: a cover (anyone's) that clears the last bad debt ends the house's first-loss wait
+        emit Covered(ilk, amount);
+    }
+
+    /// @notice Burn your imdUSD (the house: an allowance to this Ledger) against `reserveBacked` (its burn path).
+    function retire(uint256 amount) external nonReentrant {
+        if (amount > reserveBacked) amount = reserveBacked;
+        reserveBacked -= amount;
+        _burnAgainst(msg.sender, amount);
+        emit Retired(amount);
+    }
+
+    /// @notice Settle a type's interest into the Treasury. Permissionless.
+    function accrue(bytes32 ilk) external nonReentrant {
+        _accrue(ilk, ilkState[ilk]);
+    }
+
+    // ================================================================ module actions (in LedgerSettlement)
+
+    /// @dev Run this call in LedgerSettlement on this contract's storage and return (or revert) exactly what it did.
+    function _settle() internal {
+        address m = settlement;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            calldatacopy(ptr, 0, calldatasize())
+            let ok := delegatecall(gas(), m, ptr, calldatasize(), 0, 0)
+            let n := returndatasize()
+            returndatacopy(ptr, 0, n)
+            if iszero(ok) { revert(ptr, n) }
+            return(ptr, n)
+        }
+    }
+
+    // ================================================================ views
+
+    /// @notice A position's recorded rate: what SortedPositions orders it by (the list keeps no copy: gas review).
+    function rateOf(uint256 id) external view returns (uint64) {
+        return _positions[id].rate;
+    }
+
+    function position(uint256 id) external view returns (Position memory) {
+        return _positions[id];
+    }
+
+    /// @notice Current debt including interest accrued since the last touch (before any pending harvest).
+    function debtOf(uint256 id) external view returns (uint256) {
+        return _debtOf(_positions[id]);
+    }
+
+    /// @notice The upfront fee a borrow of `amount` would pay now, for a new position opening at `rate` (an existing
+    /// position's own rate only matters on an empty type). Add a margin before passing it as `maxUpfrontFee`.
+    function upfrontFeeFor(bytes32 ilk, uint256 amount, uint64 rate) external view returns (uint256) {
+        return _upfrontFee(ilkState[ilk], amount, rate, 0);
+    }
+
+    /// @notice A type's debt including interest not yet minted.
+    function ilkDebt(bytes32 ilk) external view returns (uint256) {
+        IlkState storage s = ilkState[ilk];
+        return s.debt + Math.mulDiv(s.weighted, block.timestamp - s.lastAccrual, YEAR * 1e18, Math.Rounding.Ceil);
+    }
+
+    /// @notice The debt one liquidation of `id` at `price` would repay now: the whole debt on a type that closes
+    /// in full, or what restores `mat + targetBuffer`. 0 if already at the target. Measured after the pending harvest, which
+    /// the liquidation runs first, with the position's bound record (buffer and dust included: goal audit GLP-3).
+    /// Goal audit 2 LRC-2: the debt it CLOSES, repaid + bad: a position worth less than its debt at `price` reads its whole
+    /// debt here, while the liquidation repays the collateral's worth and books the rest as bad debt.
+    function liquidationNeed(uint256 id, uint256 price) external view returns (uint256) {
+        (, ParametersCommon.LiqRisk memory lr, bool auction, uint256 collateral, uint256 debt) = _liqView(id);
+        return _liquidationNeed(collateral, debt, price, lr.mat, lr.chop, auction ? 0 : lr.buffer, lr.dust);
+    }
+
+    /// @notice Liquidation health, at the position's bound risk record (mat, the skew of its price, the yieldFee
+    /// of its pending harvest), after that harvest (which the liquidation runs first; every borrower touch runs it before its
+    /// own health check too).
+    function healthy(uint256 id) external view returns (bool ok, bool priced) {
+        (Px memory q, ParametersCommon.LiqRisk memory lr,, uint256 collateral, uint256 debt) = _liqView(id);
+        return (_healthy(collateral, debt, q.low, lr.mat), q.priced);
+    }
+
+    /// @dev What liquidation reads for `id`: the bound record, the quote at its skew, and the position after its pending
+    /// harvest at its yieldFee.
+    function _liqView(uint256 id)
+        private
+        view
+        returns (Px memory q, ParametersCommon.LiqRisk memory lr, bool auction, uint256 collateral, uint256 debt)
+    {
+        bytes32 ilk = ilkOf(id);
+        Position storage p = _positions[id];
+        (lr, q) = _liqQuote(ilk, p);
+        Cfg memory c = _cfg(ilk);
+        auction = _auctioned(c);
+        (collateral, debt) = _afterHarvest(c, lr.yieldFee, q, p);
+    }
+
+    // ================================================================ hooks (each Ledger)
+
+    /// @dev Mint a borrow's `amount` to `to`.
+    function _mintDebt(address to, uint256 amount) internal virtual;
+
+    /// @dev Take `amount` of imdUSD from `from` against bad debt or reserve-backed supply already struck off the books.
+    function _burnAgainst(address from, uint256 amount) internal virtual;
+
+    /// @dev Whether a borrow's brake is judged before its fee and premium are accounted for (core: they are minted to the Treasury,
+    /// whose balance the brake reads) or after every other bound.
+    function _brakeFirst() internal pure virtual returns (bool);
+
+    /// @dev A holder-bound type (house seats): who may add and take collateral.
+    function _checkHolder(Cfg memory c, Adjust memory a, bool byOwner, bool toOwner) internal pure virtual {}
+
+    /// @dev After an adjust is recorded.
+    function _settled(Cfg memory c, uint256 id, Adjust memory a) internal virtual {}
+
+    /// @dev A position changed hands.
+    function _moved(uint256 id, address from, address to) internal virtual {}
+}

@@ -8,6 +8,8 @@ import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
 import {MockERC20} from "./Mocks.sol";
 import {MockStakedImd} from "./MockStakedImd.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {Gov} from "./Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 /// @notice Every actor of the threat model, one action per call, with I1-I7 checked after each. A broken property is
 /// RECORDED (violations, lastViolation), never reverted, so `fail_on_revert = false` cannot hide it.
@@ -428,16 +430,21 @@ contract FixedHandler is Test {
 
     // ------------------------------------------------------------------ governance in any order
 
+    /// @dev The structure pass: the Safe's incident batch is [timelock.cancel(what would undo the act) or cancelAll, the act];
+    /// a bare withdrawal is `Timelock.cancel(id)`. Neither can revert (test/unit/Timelock.t.sol).
     function _safeLower(uint256 r) internal {
-        vm.startPrank(governor);
         uint256 w = r % 6;
         uint128 pr = fl.lendPrice();
         FixedLoans.Limits memory x = fl.limits();
+        if (w == 0) Gov.drop(address(fl), 1);
+        else if (w == 1 || w == 2) Gov.drop(address(fl), 3);
+        else if (w == 3) Gov.clear(address(fl));
+        else Gov.drop(address(fl), uint8(1 + (r >> 8) % 4));
+        vm.startPrank(governor);
         if (w == 0) _try(abi.encodeCall(fl.lowerLendPrice, (uint128(uint256(pr) * (70 + (r >> 8) % 40) / 100))));
         else if (w == 1) _try(abi.encodeCall(fl.lowerDailyLimit, (uint128(uint256(x.dailyLimit) * (60 + (r >> 8) % 60) / 100))));
         else if (w == 2) _try(abi.encodeCall(fl.lowerSurgeLimit, (uint128(uint256(x.surgeLimit) * (60 + (r >> 8) % 60) / 100))));
         else if (w == 3) _try(abi.encodeCall(fl.pause, ()));
-        else _try(abi.encodeWithSignature("cancel(uint8)", uint8(1 + (r >> 8) % 4)));
         vm.stopPrank();
         if (fl.lendPrice() > pr || fl.limits().dailyLimit > x.dailyLimit || fl.limits().surgeLimit > x.surgeLimit) {
             _bad("an instant act loosened a number");
@@ -478,7 +485,7 @@ contract FixedHandler is Test {
             p = abi.encode(uint8(4));
         }
         vm.prank(governor);
-        try fl.propose(p) {
+        try Gov.tlOf(address(fl)).queue(address(fl), p) {
             ++ok[19];
         } catch {}
     }
@@ -500,9 +507,8 @@ contract FixedHandler is Test {
         uint8 k = uint8(1 + r % 4);
         FixedLoans.Limits memory x = fl.limits();
         uint128 pr = fl.lendPrice();
-        (, uint256 eta) = fl.pendingOf(k);
-        vm.prank(stranger);
-        try fl.applyPending(k) {
+        (, uint256 eta) = Gov.pendingOf(address(fl), k);
+        Gov.asGov(address(fl)); try Gov.tlOf(address(fl)).execute(Gov.idOf(address(fl), k)) {
             ++ok[20];
             if (vm.getBlockTimestamp() < eta || eta == 0) _bad("applied before its 48 h");
             if (uint256(fl.lendPrice()) * 10_000 > uint256(pr) * 12_500) _bad("a raise over +25% of the price at apply");
@@ -519,19 +525,19 @@ contract FixedHandler is Test {
         FixedLoans.Limits memory x = fl.limits();
         vm.startPrank(governor);
         if (fl.paused()) {
-            try fl.propose(abi.encode(uint8(4))) {} catch {}
+            try Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(4))) {} catch {}
         }
         if (fl.lendPrice() < 0.6e18) {
-            try fl.propose(abi.encode(uint8(1), uint128(uint256(fl.lendPrice()) * 124 / 100))) {} catch {}
+            try Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(1), uint128(uint256(fl.lendPrice()) * 124 / 100))) {} catch {}
         }
         if (x.dailyLimit < 800e18 || x.surgeLimit < 2_500e18) {
             (x.dailyLimit, x.surgeLimit, x.minDebt) = (x.dailyLimit + 500e18, x.surgeLimit + 1_500e18, 50e18);
-            try fl.propose(abi.encode(uint8(3), x)) {} catch {}
+            try Gov.tlOf(address(fl)).queue(address(fl), abi.encode(uint8(3), x)) {} catch {}
         }
         (,, bool frozen,, uint128 cap,, uint128 bad, uint128 mark, uint128 cov) = hub.rows(1);
-        if (mark != 0) try hub.propose(abi.encode(uint8(0x51), uint128(0))) {} catch {}
-        if (frozen) try hub.propose(abi.encode(uint8(0x31))) {} catch {}
-        if (cap < 10_000e18) try hub.propose(abi.encode(uint8(0x21), uint128(10_000e18))) {} catch {}
+        if (mark != 0) try Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x51), uint128(0))) {} catch {}
+        if (frozen) try Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x31))) {} catch {}
+        if (cap < 10_000e18) try Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x21), uint128(10_000e18))) {} catch {}
         vm.stopPrank();
         if (bad != 0) {
             vm.prank(stranger);
@@ -553,10 +559,10 @@ contract FixedHandler is Test {
         if (w == 0) hub.freeze(1);
         else if (w == 1) hub.lowerCap(1, uint128((r >> 8) % 10_000e18));
         else if (w == 2) hub.markLoss(1, uint128((r >> 8) % 500e18));
-        else if (w == 3) try hub.propose(abi.encode(uint8(0x31))) {} catch {}
-        else if (w == 4) try hub.propose(abi.encode(uint8(0x21), uint128(10_000e18))) {} catch {}
-        else if (w == 5) try hub.propose(abi.encode(uint8(0x51), uint128(0))) {} catch {}
-        else try hub.propose(abi.encode(uint8(0x41), uint16((r >> 8) % 5_001))) {} catch {}
+        else if (w == 3) try Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x31))) {} catch {}
+        else if (w == 4) try Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x21), uint128(10_000e18))) {} catch {}
+        else if (w == 5) try Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x51), uint128(0))) {} catch {}
+        else try Gov.tlOf(address(hub)).queue(address(hub), abi.encode(uint8(0x41), uint16((r >> 8) % 5_001))) {} catch {}
         vm.stopPrank();
         ++ok[21];
     }
@@ -564,7 +570,7 @@ contract FixedHandler is Test {
     function _hubApply(uint256 r) internal {
         uint8[4] memory ks = [uint8(0x51), 0x31, 0x21, 0x41];
         for (uint256 k; k < 4; ++k) {
-            try hub.applyPending(ks[(r + k) % 4]) {
+            Gov.asGov(address(hub)); try Gov.tlOf(address(hub)).execute(Gov.idOf(address(hub), ks[(r + k) % 4])) {
                 ++ok[22];
             } catch {}
         }

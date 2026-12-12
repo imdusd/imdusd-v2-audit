@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {BackstopCommon} from "../../src/common/BackstopCommon.sol";
+import {ParametersCommon} from "../../src/common/ParametersCommon.sol";
+import {PricerOracleCommon} from "../../src/common/PricerOracleCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
 import {ParametersBase} from "../../src/ParametersBase.sol";
-import {GovernedByKind} from "../../src/GovernedByKind.sol";
+import {Governed} from "../../src/Governed.sol";
 import {Backstop} from "../../src/backstop/Backstop.sol";
 import {ILedgerCover, IBackstopOracle} from "../../src/backstop/IBackstop.sol";
 import {PricerOracle} from "../../src/backstop/PricerOracle.sol";
@@ -13,6 +16,8 @@ import {IFeed} from "../../src/interfaces/IFeed.sol";
 import {LedgerBase} from "../../src/LedgerBase.sol";
 import {Join} from "../../src/Join.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 /// @notice A type listed after launch can still get a standing bid. PricerOracle maps NEW tokens only, and after
 /// its seal only through Parameters' timelocked ADD_SLEEVE_ILK; uncovering is instant by the governor.
@@ -60,22 +65,22 @@ contract SleeveListingTest is System {
     function _list(bytes32 ilk) internal {
         bytes memory p = abi.encode(params.ADD_SLEEVE_ILK(), ilk);
         vm.prank(governor);
-        params.propose(p);
+        Gov.tlOf(address(params)).queue(address(params), p);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        params.applyPending(params.ADD_SLEEVE_ILK());
+        Gov.exec(address(params), params.ADD_SLEEVE_ILK());
     }
 
     function test_oracleMapsNewTokensOnlyAndOnlyThroughParametersAfterSeal() public {
-        vm.expectRevert(PricerOracle.Unauthorized.selector);
+        vm.expectRevert(PricerOracleCommon.Unauthorized.selector);
         oracle.setIlk(address(wbtc), WBTC); // the deployer has no power after the seal
         vm.prank(address(params));
         oracle.setIlk(address(wbtc), WBTC);
         assertEq(oracle.ilkOf(address(wbtc)), WBTC);
         vm.prank(address(params));
-        vm.expectRevert(PricerOracle.Exists.selector);
+        vm.expectRevert(PricerOracleCommon.Exists.selector);
         oracle.setIlk(address(wbtc), LATE); // never repointed
         vm.prank(address(params));
-        vm.expectRevert(PricerOracle.Exists.selector);
+        vm.expectRevert(PricerOracleCommon.Exists.selector);
         oracle.setIlk(address(weth), WBTC);
     }
 
@@ -92,12 +97,12 @@ contract SleeveListingTest is System {
     function test_addSleeveIlkValidation() public {
         uint8 k = params.ADD_SLEEVE_ILK(); // read first: an expectRevert must hit propose itself
         vm.startPrank(governor);
-        vm.expectRevert(ParametersBase.UnknownIlk.selector);
-        params.propose(abi.encode(k, bytes32("NOPE")));
-        vm.expectRevert(ParametersBase.BadConfig.selector); // ETH is already in blue
-        params.propose(abi.encode(k, ETH));
-        vm.expectRevert(ParametersBase.BadConfig.selector); // SIMD too: a live listing is never listed twice
-        params.propose(abi.encode(k, SIMD));
+        vm.expectRevert(ParametersCommon.UnknownIlk.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, bytes32("NOPE")));
+        vm.expectRevert(ParametersCommon.BadConfig.selector); // ETH is already in blue
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, ETH));
+        vm.expectRevert(ParametersCommon.BadConfig.selector); // SIMD too: a live listing is never listed twice
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, SIMD));
         vm.stopPrank();
     }
 
@@ -109,14 +114,14 @@ contract SleeveListingTest is System {
         assertEq(blue.MAX_ILKS(), 12, "ParametersRules.SLEEVE_MAX_ILKS");
         uint8 k = params.ADD_SLEEVE_ILK();
         assertEq(blue.ilkCount(), 2);
-        vm.mockCall(address(blue), abi.encodeWithSelector(Backstop.ilkCount.selector), abi.encode(blue.MAX_ILKS()));
+        vm.mockCall(address(blue), abi.encodeWithSelector(BackstopCommon.ilkCount.selector), abi.encode(blue.MAX_ILKS()));
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, WBTC));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, WBTC));
     }
 
     function test_disableSleeveIlkIsInstantAndGovernorOnly() public {
-        vm.expectRevert(GovernedByKind.NotGovernor.selector);
+        vm.expectRevert(Governed.NotGovernor.selector);
         params.disableSleeveIlk(ETH);
         vm.prank(governor);
         params.disableSleeveIlk(ETH);
@@ -139,8 +144,8 @@ contract SleeveListingTest is System {
         blue.ilkList(2); // not listed twice
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.BadConfig.selector); // live again: not re-listable
-        params.propose(abi.encode(k, SIMD));
+        vm.expectRevert(ParametersCommon.BadConfig.selector); // live again: not re-listable
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, SIMD));
     }
 
     // ---------------------------------------------------------------- listing checked at propose
@@ -157,8 +162,8 @@ contract SleeveListingTest is System {
         assertEq(blue.tokenCount(), blue.MAX_TOKENS(), "blue is full");
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, WBTC));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, WBTC));
     }
 
 
@@ -195,7 +200,7 @@ contract SleeveListingTest is System {
         params.lowerCap(two, m / 100 - 1);
         assertEq(params.cap(two), m / 100 - 1);
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
         params.lowerCap(two, (m / 100 - 1) / 100 - 1);
     }
 
@@ -208,9 +213,9 @@ contract SleeveListingTest is System {
             _risk(1.5e18, 1_000_000e18)
         );
         vm.prank(governor);
-        params.propose(add);
+        Gov.tlOf(address(params)).queue(address(params), add);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        params.applyPending(params.ADD_ILK());
+        Gov.exec(address(params), params.ADD_ILK());
         spot.set(2000e18);
         MockFeed(address(params.config(ilk).median)).set(2000e18);
     }
@@ -237,35 +242,36 @@ contract SleeveListingTest is System {
         vm.mockCallRevert(address(c.median), abi.encodeWithSelector(IFeed.latestValue.selector), "feed down");
         uint8 k = params.SET_CAP();
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(k, ETH, uint256(2_001e18)));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, ETH, uint256(2_001e18)));
         vm.prank(governor);
-        params.propose(abi.encode(k, ETH, uint256(2_000e18)));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, ETH, uint256(2_000e18)));
     }
 
     /// Second re-check: the instant disable cancels a pending re-list of that type, or anyone's applyPending turns the bid on.
     function test_R2_disableCancelsPendingRelist() public {
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.startPrank(governor);
+        Gov.clear(address(params));
         params.disableSleeveIlk(SIMD);
-        params.propose(abi.encode(k, SIMD));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, SIMD));
+        Gov.clear(address(params));
         params.disableSleeveIlk(SIMD); // the incident
         vm.stopPrank();
-        (, uint256 eta) = params.pendingOf(k);
+        (, uint256 eta) = Gov.pendingOf(address(params), k);
         assertEq(eta, 0, "cancelled");
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        vm.prank(makeAddr("anyone"));
-        vm.expectRevert(GovernedByKind.NothingPending.selector);
-        params.applyPending(k);
+        vm.expectRevert(Timelock.NothingPending.selector);
+        Gov.exec(address(params), k);
     }
 
     function test_R2_disableLeavesAnotherTypesListing() public {
         uint8 k = params.ADD_SLEEVE_ILK();
         vm.startPrank(governor);
-        params.propose(abi.encode(k, WBTC));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, WBTC));
         params.disableSleeveIlk(ETH);
         vm.stopPrank();
-        (, uint256 eta) = params.pendingOf(k);
+        (, uint256 eta) = Gov.pendingOf(address(params), k);
         assertGt(eta, 0, "another type's listing stays");
     }
 

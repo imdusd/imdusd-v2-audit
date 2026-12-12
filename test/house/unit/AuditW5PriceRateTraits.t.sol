@@ -3,10 +3,10 @@ pragma solidity 0.8.38;
 
 import {Test} from "forge-std/Test.sol";
 import {MockFeed} from "../utils/Mocks.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {ProductFeed} from "../../../src/house/feeds/ProductFeed.sol";
 import {RateFeed} from "../../../src/house/feeds/RateFeed.sol";
-import {FeedTraits} from "../../../src/house/feeds/FeedTraits.sol";
+import {FeedTraits} from "../../../src/feeds/FeedTraits.sol";
 import {DoorLeaf, MockProven} from "./PricerTwin.t.sol";
 
 /// @dev An ERC-4626-shaped rate source with no traits (sIMD's vault, sUSDS, wstETH answer none).

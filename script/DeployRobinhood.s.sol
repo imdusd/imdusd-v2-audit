@@ -13,7 +13,7 @@ import {DeployTypes, RobinhoodConfig} from "./DeployConfig.sol";
 /// After it (the Safe): SET_BRIDGE on Parameters (48h) here and on mainnet; ImdBridge SET_PATH on
 /// both = LzPaths.launchBatch (each side) (peer + limits, both library pins, executor + DVN config; 48h); buy the first IMD price, spot and NHI
 /// attestations for the three swarm feeds (consumer chain 4663) and check them against mainnet before any IMD deposit.
-/// The bridge has NO GUARDIAN: only the 4663 Safe pauses, holds and voids (instant); the ops watcher alerts
+/// The bridge has NO GUARDIAN: only the 4663 Safe pauses and refuses (instant); the ops watcher alerts
 /// the signers when a `Received` nonce here has no `Sent` at the peer (audit wave 4). Paging the signers is an off-chain duty.
 contract DeployRobinhood is DeployChain {
     error GovernorNotAContract(address governor);

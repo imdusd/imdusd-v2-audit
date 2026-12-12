@@ -2,6 +2,7 @@
 pragma solidity 0.8.38;
 
 import {W5Bridge} from "../utils/W5Bridge.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Wave-5 audit 74838ad4, LOW 4 (judge; economics): a cap change did not checkpoint the instant meter, so the time
 /// before a raise decayed at the NEW cap: a raise freed up to the old cap more than its headroom.
@@ -21,7 +22,7 @@ contract AuditW5BridgeCapCheckpointTest is W5Bridge {
         assertTrue(ok);
         assertEq(rh.availableInstant(HOME), 0, "full");
         _warp(2 hours);
-        rh.applyPending();
+        Gov.exec(address(rh));
         uint256 expected = 240_000e18 - (C - C * 2 / 24);
         assertLe(rh.availableInstant(HOME), expected, "raise freed more than its headroom");
     }
@@ -50,7 +51,7 @@ contract AuditW5BridgeCapCheckpointTest is W5Bridge {
             gap = bound(gap, 0, 1 days);
             _warp(1 + gap);
             uint256 before = rh.availableInstant(HOME);
-            rh.applyPending();
+            Gov.exec(address(rh));
             uint256 after_ = rh.availableInstant(HOME);
             assertLe(after_, before + (newCap > C ? newCap - C : 0), "a cap change freed more than its headroom");
             t = bound(t, 0, 3 days);

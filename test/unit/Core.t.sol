@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LiquidatorCommon} from "../../src/common/LiquidatorCommon.sol";
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
+import {ParametersCommon} from "../../src/common/ParametersCommon.sol";
 import {Modules} from "test/utils/Modules.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC3156FlashBorrower} from "@openzeppelin/contracts/interfaces/IERC3156FlashBorrower.sol";
@@ -20,6 +23,8 @@ import {IFeed} from "../../src/interfaces/IFeed.sol";
 import {Pricer} from "../../src/Pricer.sol";
 import {Adjust} from "../../src/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 contract FlashTaker is IERC3156FlashBorrower {
     function onFlashLoan(address, address token, uint256 amount, uint256 fee, bytes calldata)
@@ -193,7 +198,7 @@ contract CoreTest is System {
 
     function test_unhealthyBorrowReverts() public {
         // 10 ETH at $2000 = $20,000; at 140% the most is 14,285.7
-        vm.expectRevert(LedgerBase.Unhealthy.selector);
+        vm.expectRevert(LedgerCommon.Unhealthy.selector);
         vm.prank(alice);
         ledger.open(ETH, 0, Adjust(10e18, 14_300e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));
         _open(alice, ETH, 10e18, 14_265e18, 0.05e18); // + its upfront fee (~13.7) stays under the 14,285.7 maximum
@@ -201,13 +206,13 @@ contract CoreTest is System {
 
     function test_ceilingDustAndRateFloor() public {
         vm.prank(alice);
-        vm.expectRevert(LedgerBase.DustDebt.selector);
+        vm.expectRevert(LedgerCommon.DustDebt.selector);
         ledger.open(ETH, 0, Adjust(10e18, 50e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));
         vm.prank(alice);
-        vm.expectRevert(LedgerBase.RateOutOfRange.selector);
+        vm.expectRevert(LedgerCommon.RateOutOfRange.selector);
         ledger.open(ETH, 0, Adjust(10e18, 500e18, 0.001e18, 0, 0, false, type(uint256).max, address(0)));
         vm.prank(alice);
-        vm.expectRevert(LedgerBase.CeilingExceeded.selector);
+        vm.expectRevert(LedgerCommon.CeilingExceeded.selector);
         ledger.open(ETH, 0, Adjust(1000e18, 1_000_001e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));
     }
 
@@ -428,7 +433,7 @@ contract CoreTest is System {
     function test_maxUpfrontFeeReverts() public {
         uint256 fee = ledger.upfrontFeeFor(ETH, 10_000e18, 0.05e18);
         vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(LedgerBase.UpfrontFeeTooHigh.selector, fee));
+        vm.expectRevert(abi.encodeWithSelector(LedgerCommon.UpfrontFeeTooHigh.selector, fee));
         ledger.open(ETH, 0, Adjust(10e18, 10_000e18, 0.05e18, 0, 0, false, fee - 1, address(0)));
         vm.prank(alice);
         ledger.open(ETH, 0, Adjust(10e18, 10_000e18, 0.05e18, 0, 0, false, fee, address(0)));
@@ -514,11 +519,11 @@ contract CoreTest is System {
         ledger.open(ETH, 0, Adjust(1e18, 0, 0, 0, 0, false, type(uint256).max, address(0))); // pure deposit
         ledger.open(ETH, 0, Adjust(1e18, -1_000e18, 0, 0, 0, false, type(uint256).max, address(0))); // both
         // Anything that needs a price still refuses.
-        vm.expectRevert(LedgerBase.NotPriced.selector);
+        vm.expectRevert(LedgerCommon.NotPriced.selector);
         ledger.open(ETH, 0, Adjust(0, 100e18, 0, 0, 0, false, type(uint256).max, address(0)));
-        vm.expectRevert(LedgerBase.NotPriced.selector);
+        vm.expectRevert(LedgerCommon.NotPriced.selector);
         ledger.open(ETH, 0, Adjust(-1e18, 0, 0, 0, 0, false, type(uint256).max, address(0)));
-        vm.expectRevert(LedgerBase.NotPriced.selector);
+        vm.expectRevert(LedgerCommon.NotPriced.selector);
         ledger.setRate(_pid(ETH, alice), 0.03e18, 0, 0); // a drop inside the cooldown needs the health check
         vm.stopPrank();
 
@@ -676,7 +681,7 @@ contract CoreTest is System {
 
     function test_healthyCannotBeLiquidated() public {
         _open(alice, ETH, 10e18, 10_000e18, 0.05e18);
-        vm.expectRevert(Liquidator.Healthy.selector);
+        vm.expectRevert(LiquidatorCommon.Healthy.selector);
         liquidator.liquidate(_pid(ETH, alice));
     }
 
@@ -688,10 +693,10 @@ contract CoreTest is System {
         // Spot drops 10% (> 5% skew), median holds: borrowing stops...
         ethSpot.set(1800e18);
         vm.prank(dave);
-        vm.expectRevert(LedgerBase.NotPriced.selector);
+        vm.expectRevert(LedgerCommon.NotPriced.selector);
         ledger.open(ETH, 0, Adjust(0, 1e18, 0, 0, 0, false, type(uint256).max, address(0)));
         // ...and Alice is measured on the median ($2000, 142.8%), so she cannot be liquidated by the spot.
-        vm.expectRevert(Liquidator.Healthy.selector);
+        vm.expectRevert(LiquidatorCommon.Healthy.selector);
         liquidator.liquidate(_pid(ETH, alice));
     }
 
@@ -700,7 +705,7 @@ contract CoreTest is System {
         ledger.open(SUSDC, 0, Adjust(10_000e6, 5_000e18, 0.02e18, 0, 0, true, type(uint256).max, address(0)));
         usdcPeg.set(0.97e8);
         vm.prank(alice);
-        vm.expectRevert(LedgerBase.NotPriced.selector);
+        vm.expectRevert(LedgerCommon.NotPriced.selector);
         ledger.open(SUSDC, 0, Adjust(0, 10e18, 0, 0, 0, false, type(uint256).max, address(0)));
     }
 
@@ -867,26 +872,26 @@ contract CoreTest is System {
         ParametersBase.Risk memory r = params.risk(ETH);
         r.chop = 0.3e18;
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.OutOfBounds.selector);
-        params.propose(abi.encode(uint8(1), ETH, r));
+        vm.expectRevert(ParametersCommon.OutOfBounds.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(1), ETH, r));
 
         r.chop = 0.12e18;
         r.mat = 1.5e18;
         vm.prank(governor);
-        params.propose(abi.encode(uint8(1), ETH, r));
-        vm.expectRevert(abi.encodeWithSelector(Governed.TooEarly.selector, block.timestamp + 48 hours));
-        params.applyPending();
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(1), ETH, r));
+        vm.expectRevert(abi.encodeWithSelector(Timelock.TooEarly.selector, block.timestamp + 48 hours));
+        Gov.exec(address(params));
         vm.warp(block.timestamp + 48 hours);
-        params.applyPending(); // anyone
+        Gov.exec(address(params)); // anyone
         assertEq(params.risk(ETH).mat, 1.5e18);
 
         vm.expectRevert(Governed.NotGovernor.selector);
-        params.propose(abi.encode(uint8(1), ETH, r));
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(uint8(1), ETH, r));
         ParametersBase.Config memory c = params.config(ETH);
-        vm.expectRevert(ParametersBase.Sealed.selector); // the deployer, after seal
+        vm.expectRevert(ParametersCommon.Sealed.selector); // the deployer, after seal
         params.addGenesisIlk(bytes32("X"), c, r);
         vm.prank(alice);
-        vm.expectRevert(ParametersBase.Unauthorized.selector);
+        vm.expectRevert(ParametersCommon.Unauthorized.selector);
         params.addGenesisIlk(bytes32("X"), c, r);
     }
 
@@ -955,7 +960,7 @@ contract CoreTest is System {
         _open(alice, ETH, 10e18, 10_000e18, 0.05e18);
         vm.warp(vm.getBlockTimestamp() + 30 days); // every feed stale
         vm.prank(alice);
-        vm.expectRevert(LedgerBase.NotPriced.selector);
+        vm.expectRevert(LedgerCommon.NotPriced.selector);
         ledger.open(ETH, 0, Adjust(-1e18, 0, 0, 0, 0, false, type(uint256).max, address(0)));
     }
 

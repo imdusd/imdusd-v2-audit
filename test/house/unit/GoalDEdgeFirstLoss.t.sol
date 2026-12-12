@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
+import {BackstopCommon} from "src/common/BackstopCommon.sol";
+import {PricerOracleCommon} from "src/common/PricerOracleCommon.sol";
 import "forge-std/Test.sol";
 import {HouseRig} from "test/house/utils/HouseRig.sol";
 import {Backstop} from "src/house/backstop/Backstop.sol";
@@ -18,12 +20,12 @@ contract ScratchHouseEdgeFL is HouseRig {
         uint256 sh = edge.balanceOf(carol);
         vm.prank(carol); edge.requestWithdraw(sh);
         _skip(7 days + 2 days + bound(lapse, 1, 60 days)); // lapsed, no wait at any time
-        vm.prank(carol); vm.expectRevert(Backstop.Expired.selector); edge.withdraw(carol);
+        vm.prank(carol); vm.expectRevert(BackstopCommon.Expired.selector); edge.withdraw(carol);
         simdFeed.set(1.5e18);
         vm.prank(eve); liquidator.liquidate(ib); // books bad debt AND reports it in the same tx
         assertEq(ledger.totalBadDebt(), 0, "report landed in the liquidation");
         vm.prank(carol);
-        (bool ok,) = address(edge).call(abi.encodeCall(Backstop.withdraw, (carol)));
+        (bool ok,) = address(edge).call(abi.encodeCall(BackstopCommon.withdraw, (carol)));
         assertFalse(ok, "a lapsed request was revived by a report that ended no wait");
     }
     // ---------------- verifier's version of HEFL-2: the item's test never reached its premise (the sleeve held no sIMD, so
@@ -59,7 +61,7 @@ contract ScratchHouseEdgeFL is HouseRig {
         assertEq(ledger.totalBadDebt(), 0, "report landed in the liquidation");
         _skip(1 days + 12 hours); // past the request's own window, inside report + CLAIM_WINDOW
         vm.prank(carol);
-        vm.expectRevert(Backstop.Expired.selector);
+        vm.expectRevert(BackstopCommon.Expired.selector);
         edge.withdraw(carol);
     }
 
@@ -72,12 +74,12 @@ contract ScratchHouseEdgeFL is HouseRig {
         simdFeed.set(5e18);
         uint256 ib = _open(bob, SIMD, 3_000e18, 6_000e18, 0.05e18);
         simdFeed.set(1.5e18);
-        vm.mockCall(address(oracle), abi.encodeWithSelector(PricerOracle.priceOf.selector, address(simd)),
+        vm.mockCall(address(oracle), abi.encodeWithSelector(PricerOracleCommon.priceOf.selector, address(simd)),
             abi.encode(uint256(1.5e18), uint256(1.9e18), false)); // priced, refused (one leg above skew)
         vm.prank(eve); liquidator.liquidate(ib);
         assertGt(ledger.totalBadDebt(), 0, "premise: the report waits (FirstLossOwed)");
         _skip(bound(waitLen, 1 hours, 30 days));
-        vm.mockCall(address(oracle), abi.encodeWithSelector(PricerOracle.priceOf.selector, address(simd)),
+        vm.mockCall(address(oracle), abi.encodeWithSelector(PricerOracleCommon.priceOf.selector, address(simd)),
             abi.encode(uint256(0), uint256(0), false)); // the median leg went stale: unpriced, low 0
         held = edge.coll(address(simd));
         vm.expectRevert(); // still waits: not retired, not dust
@@ -109,7 +111,7 @@ contract ScratchHouseEdgeFL is HouseRig {
         simdFeed.set(5e18);
         uint256 ib = _open(bob, SIMD, 3_000e18, 6_000e18, 0.05e18);
         simdFeed.set(1.5e18);
-        vm.mockCall(address(oracle), abi.encodeWithSelector(PricerOracle.priceOf.selector, address(simd)),
+        vm.mockCall(address(oracle), abi.encodeWithSelector(PricerOracleCommon.priceOf.selector, address(simd)),
             abi.encode(uint256(1.5e18), uint256(1.9e18), false));
         vm.prank(eve); liquidator.liquidate(ib);
         assertGt(ledger.totalBadDebt(), 0, "premise: a wait");
@@ -118,7 +120,7 @@ contract ScratchHouseEdgeFL is HouseRig {
         ledger.reportLoss(SIMD); // the wait ends
         assertEq(ledger.totalBadDebt(), 0);
         vm.prank(carol);
-        vm.expectRevert(Backstop.Expired.selector); // lapsed before the wait began: not revived
+        vm.expectRevert(BackstopCommon.Expired.selector); // lapsed before the wait began: not revived
         edge.withdraw(carol);
         vm.prank(frank);
         edge.withdraw(frank); // the wait held it: a window after the report

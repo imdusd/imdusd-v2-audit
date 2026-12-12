@@ -7,11 +7,12 @@ import {MockStockOracle} from "../utils/MockMorpho.sol";
 import {MarketParams, IMorpho} from "../../src/vendor/morpho/IMorpho.sol";
 import {IMinterHub} from "../../src/hub/IMinterHub.sol";
 import {MorphoLender} from "../../src/morpho/MorphoLender.sol";
-import {GovernedByKind} from "../../src/GovernedByKind.sol";
+import {Governed} from "../../src/Governed.sol";
 import {StockOracle} from "../../src/stocks/StockOracle.sol";
 import {MarketCalendar2} from "../../src/stocks/MarketCalendar2.sol";
 import {MockStockRegistry, MockStockToken} from "../utils/StockMocks.sol";
 import {MockPhasedFeed} from "../utils/StockOracleMocks.sol";
+import {Gov} from "../utils/Gov.sol";
 
 /// @notice Goal audit 2 SO-2. PROPERTY (P4 of the stock-oracle sheet, F8): every market a stock
 /// lender lists is priced by an oracle that reads the chain's Pulse, so nothing prices through a sequencer grace. Routes that
@@ -30,7 +31,7 @@ contract Goal2LenderPulseTest is LenderBase {
     /// The delivered proof (SoApprovePulseTest), refused now at propose.
     function test_SO2_approveRefusesAStockOracleWithoutThePulse() public {
         uint32[] memory none = new uint32[](0);
-        MarketCalendar2 real = new MarketCalendar2(governor, none, none);
+        MarketCalendar2 real = new MarketCalendar2(Gov.tl(governor), none, none);
         vm.etch(calendar, address(real).code);
         MockStockRegistry reg = new MockStockRegistry();
         MockStockToken stk = new MockStockToken("STK", reg);
@@ -54,7 +55,7 @@ contract Goal2LenderPulseTest is LenderBase {
         seeder.create(p, 1e18, 10e18, 1e18);
         vm.prank(governor);
         vm.expectRevert(MorphoLender.BadMarket.selector);
-        lender.propose(abi.encode(APPROVE, p, uint128(100_000e18)));
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(APPROVE, p, uint128(100_000e18)));
         // the same oracle built with the chain's Pulse is approvable
         vm.etch(pulse, address(new QuietPulse()).code);
         c.pulse = pulse;
@@ -66,7 +67,7 @@ contract Goal2LenderPulseTest is LenderBase {
         stk.approve(address(seeder), 10e18);
         seeder.create(q, 1e18, 10e18, 1e18);
         vm.prank(governor);
-        lender.propose(abi.encode(APPROVE, q, uint128(100_000e18)));
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(APPROVE, q, uint128(100_000e18)));
     }
 
     /// Propose AND apply, any Pulse the oracle reads, a rebind in between (a mis-built or swapped oracle): a market is
@@ -80,14 +81,15 @@ contract Goal2LenderPulseTest is LenderBase {
         vm.prank(governor);
         if (atPropose != pulse) {
             vm.expectRevert(MorphoLender.BadMarket.selector);
-            lender.propose(abi.encode(APPROVE, p, uint128(1_000e18)));
+            Gov.tlOf(address(lender)).queue(address(lender), abi.encode(APPROVE, p, uint128(1_000e18)));
             return;
         }
-        lender.propose(abi.encode(APPROVE, p, uint128(1_000e18)));
+        Gov.tlOf(address(lender)).queue(address(lender), abi.encode(APPROVE, p, uint128(1_000e18)));
         o.bind(governor, calendar, atApply);
         _pass(48 hours);
-        vm.prank(stranger);
-        (bool ok,) = address(lender).call(abi.encodeWithSignature("applyPending(uint8)", APPROVE));
+        vm.prank(governor);
+        (address to_, bytes memory data_) = Gov.route(address(lender), abi.encodeWithSignature("applyPending(uint8)", APPROVE));
+        (bool ok,) = to_.call(data_);
         assertEq(ok, atApply == pulse, "applies iff the oracle reads the lender's Pulse");
         assertEq(lender.indexOf(_id(p)) != 0, atApply == pulse, "listed iff it reads the Pulse");
     }
@@ -95,8 +97,8 @@ contract Goal2LenderPulseTest is LenderBase {
     /// The constructor: a stock lender (calendar) needs a Pulse, a blue-chip lender (no calendar) takes none.
     function testFuzz_SO2_constructorPairsCalendarAndPulse(address cal, address pul) public {
         bool ok = (cal == address(0)) == (pul == address(0));
-        if (!ok) vm.expectRevert(GovernedByKind.ZeroAddress.selector);
-        MorphoLender l = new MorphoLender(morpho, IMinterHub(address(hub)), treasury, governor, address(irm), allocator, cal, pul);
+        if (!ok) vm.expectRevert(Governed.ZeroAddress.selector);
+        MorphoLender l = new MorphoLender(morpho, IMinterHub(address(hub)), treasury, Gov.tl(governor), address(irm), allocator, cal, pul);
         if (ok) {
             assertEq(l.pulse(), pul);
             assertEq(l.STOCK_ORACLES(), cal != address(0));

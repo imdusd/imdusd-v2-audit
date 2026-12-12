@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "src/common/LedgerCommon.sol";
 import {Modules} from "test/house/utils/Modules.sol";
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -10,13 +11,14 @@ import {ParametersBase} from "src/house/ParametersBase.sol";
 import {Parameters} from "src/house/Parameters.sol";
 import {Pricer} from "src/house/Pricer.sol";
 import {Treasury, ICoverable} from "src/house/Treasury.sol";
-import {PositionNFT} from "src/house/PositionNFT.sol";
+import {PositionNFT} from "src/PositionNFT.sol";
 import {Ledger, IPulse} from "src/house/Ledger.sol";
 import {LedgerBase} from "src/house/LedgerBase.sol";
 import {Liquidator} from "src/house/Liquidator.sol";
-import {Join} from "src/house/Join.sol";
-import {IFeed} from "src/house/interfaces/IFeed.sol";
+import {Join} from "src/Join.sol";
+import {IFeed} from "src/interfaces/IFeed.sol";
 import {Adjust} from "src/house/interfaces/IPositions.sol";
+import {Gov} from "../../utils/Gov.sol";
 
 contract W1PlPLToken is ERC20 {
     constructor() ERC20("WETH", "WETH") {}
@@ -60,7 +62,7 @@ contract W1PlProofPremiumLaunder is Test {
         usd = new ImdUSD(address(this), 10_000_000e18, address(0));
         params = Modules.newParameters(governor, address(this));
         pricer = new Pricer(params);
-        treasury = new Treasury(governor, IERC20(address(usd)), address(this));
+        treasury = new Treasury(Gov.tl(governor), IERC20(address(usd)), address(this));
         PositionNFT nft_ = new PositionNFT(address(this));
         ledger = Modules.newLedger(usd, params, pricer, address(treasury), address(this), IPulse(address(0)), nft_);
         nft_.bind(address(ledger));
@@ -115,7 +117,7 @@ contract W1PlProofPremiumLaunder is Test {
         ledger.setRate(id, 0.02e18, 0, 0);
         ledger.setRate(id, 0.01e18, 0, 0);
         vm.stopPrank();
-        LedgerBase.Position memory p = ledger.position(id);
+        LedgerCommon.Position memory p = ledger.position(id);
         assertEq(p.rate, 0.01e18);
         uint256 dust = p.debt;
         uint256 paidSoFar = dust - 101e18; // the two tiny premiums (about 0.19 + 0.04 imdUSD)

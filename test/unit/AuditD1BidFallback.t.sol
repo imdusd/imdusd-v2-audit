@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LiquidatorCommon} from "../../src/common/LiquidatorCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {System} from "../utils/System.sol";
 import {MockERC20, MockFeed} from "../utils/Mocks.sol";
@@ -112,7 +113,7 @@ contract AuditD1BidFallbackTest is System {
     }
 
     function test_standingBidIsSelfOnly() public {
-        vm.expectRevert(Liquidator.NotSelf.selector);
+        vm.expectRevert(LiquidatorCommon.NotSelf.selector);
         liquidator.standingBid(1, BTC, 1e18, 1, address(blue), address(this));
     }
 }

@@ -3,7 +3,7 @@ pragma solidity 0.8.38;
 
 import {Test} from "forge-std/Test.sol";
 import {RateFeed} from "src/house/feeds/RateFeed.sol";
-import {IFeed} from "src/house/interfaces/IFeed.sol";
+import {IFeed} from "src/interfaces/IFeed.sol";
 
 /// @dev An ERC-4626-like rate source whose rate can be set (a loss realised and reversed, a transient misreport).
 contract W1RateSource {

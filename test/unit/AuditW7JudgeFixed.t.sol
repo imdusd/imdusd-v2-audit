@@ -6,6 +6,8 @@ import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {FixedLoans} from "../../src/spokes/FixedLoans.sol";
 import {IMinterHub} from "../../src/hub/IMinterHub.sol";
+import {Gov} from "../utils/Gov.sol";
+import {Timelock} from "../../src/gov/Timelock.sol";
 
 contract W7FTok is ERC20 {
     constructor() ERC20("T", "T") {}
@@ -57,7 +59,7 @@ contract W7FHub {
 
 /// WAVE 7, panel 3 (fixed loans), judge job 4d56c477-4266-4883-bf12-a7783bc8b0c8. The test contract is the
 /// governor (the Safe); a "signed Safe transaction" is a call from it that anyone may trigger.
-/// L2  P6: the FL file's risk-reducing lower lands whatever matured change a stranger applies in front of it.
+/// L2  P6: the FL file lands whatever a stranger tries in front of it (a stranger cannot land a matured change).
 /// L3  P3: a borrower can bind the numbers she read: an apply + the Safe's signed affirm executed in front never give her a
 ///     term, grace or sale curve she was not quoted (open and extend).
 /// L4  C12: an extension is refused only for a set of numbers that refuses it (the last affirmed, or those in force), never
@@ -84,7 +86,7 @@ contract AuditW7JudgeFixedTest is Test {
         hub = new W7FHub();
         usd = hub.tok();
         coll = new W7FTok();
-        f = new FixedLoans(IMinterHub(address(hub)), IERC20(address(coll)), address(0x7EA5), address(this), 1e18, _terms(14 days, 1 days), _limits(50e18));
+        f = new FixedLoans(IMinterHub(address(hub)), IERC20(address(coll)), address(0x7EA5), Gov.tl(address(this)), 1e18, _terms(14 days, 1 days), _limits(50e18));
         skip(1 days);
         coll.mint(borrower, 1_000e18);
         vm.startPrank(borrower);
@@ -95,21 +97,24 @@ contract AuditW7JudgeFixedTest is Test {
 
     // ---------------------------------------------------------------- L2
 
-    /// The judge's case: built with nothing pending, then the Safe proposes SET_TERMS while the file is being signed; it
-    /// matures and a stranger applies it in front of the file. The lower must land.
-    function test_L2_flFileLowerLandsAfterALaterProposalMatures() public {
+    /// The judge's case, converted (the structure pass: `lowerAndAffirm` is removed): built with nothing queued,
+    /// then the Safe queues SET_TERMS while the file is being signed; it matures and a stranger TRIES to land it in front of
+    /// the file (refused: only the Safe executes). The file [lowerLendPrice, affirm(h)] lands whole, on the numbers read.
+    function test_L2_flFileLandsWhateverAStrangerTriesInFront() public {
         f.affirm(f.configHash());
         uint128 p = 0.8e18;
         bytes32 h = keccak256(abi.encode(p, f.terms(), f.limits())); // the FL file, built now
-        f.propose(abi.encode(uint8(2), _terms(60 days, 1 days))); // proposed while it is being signed
+        Gov.tlOf(address(f)).queue(address(f), abi.encode(uint8(2), _terms(60 days, 1 days))); // queued while it is being signed
         skip(48 hours);
-        vm.prank(stranger);
-        f.applyPending(2);
-        // the file: one call (wave-7) carrying the lower and the affirm of the built hash
+        Gov.strangerCannotExec(address(f), 2);
+        f.lowerLendPrice(p);
+        f.affirm(h);
+        assertEq(f.lendPrice(), p, "the lower landed");
+        assertEq(f.affirmedAt(), block.timestamp, "the affirm of the numbers read landed");
+        assertEq(f.terms().term, 14 days, "terms nobody executed");
+        // the one-call form is gone
         (bool ok,) = address(f).call(abi.encodeWithSignature("lowerAndAffirm(uint128,bytes32)", p, h));
-        ok;
-        assertEq(f.lendPrice(), p, "the lower was reverted with the affirm");
-        assertEq(f.affirmedAt(), 0, "an affirm of numbers nobody read");
+        assertFalse(ok);
     }
 
     // ---------------------------------------------------------------- L3
@@ -118,12 +123,11 @@ contract AuditW7JudgeFixedTest is Test {
     /// affirm of it in front of her open. Bound to what she read, her open is refused (ConfigChanged), never a 1-day loan.
     function test_L3_openBoundToWhatSheReadIsRefusedAfterAnApplyAndSignedAffirmInFront() public {
         f.affirm(f.configHash());
-        f.propose(abi.encode(uint8(2), _terms(1 days, 12 hours)));
+        Gov.tlOf(address(f)).queue(address(f), abi.encode(uint8(2), _terms(1 days, 12 hours)));
         skip(48 hours);
         bytes32 read = f.configHash(); // she reads the 14-day terms and quotes
         (, , uint256 out) = f.quote(100e18);
-        vm.prank(stranger);
-        f.applyPending(2);
+        Gov.execNotBy(stranger, address(f), 2);
         bytes32 after_ = keccak256(abi.encode(f.lendPrice(), f.terms(), f.limits()));
         f.affirm(after_); // the Safe's signed affirm, executed by the stranger
         vm.prank(borrower);
@@ -142,12 +146,12 @@ contract AuditW7JudgeFixedTest is Test {
         f.affirm(f.configHash());
         vm.prank(borrower);
         uint256 id = f.open(100e18, 0);
-        f.propose(abi.encode(uint8(2), _terms(1 days, 12 hours)));
-        skip(12 days); // 2 days before expiry: inside her window
+        skip(5 days);
+        Gov.tlOf(address(f)).queue(address(f), abi.encode(uint8(2), _terms(1 days, 12 hours)));
+        skip(7 days); // 2 days before expiry: inside her window (and inside the Timelock's 7 days past the ETA)
         (bool okR, bytes memory h0) = address(f).staticcall(abi.encodeWithSignature("extendHash()"));
         bytes32 read = okR ? abi.decode(h0, (bytes32)) : bytes32(0);
-        vm.prank(stranger);
-        f.applyPending(2);
+        Gov.execNotBy(stranger, address(f), 2);
         f.affirm(f.configHash()); // the signed affirm of the 1-day term, executed in front
         vm.prank(borrower);
         (bool ok, bytes memory err) = address(f).call(abi.encodeWithSignature("extend(uint256,uint256,bytes32)", id, MAX, read));
@@ -167,13 +171,11 @@ contract AuditW7JudgeFixedTest is Test {
         f.affirm(f.configHash());
         skip(7 days);
         f.affirm(f.configHash());
-        f.propose(abi.encode(uint8(1), uint128(1e18)));
-        f.propose(abi.encode(uint8(3), _limits(90e18)));
+        Gov.tlOf(address(f)).queue(address(f), abi.encode(uint8(1), uint128(1e18)));
+        Gov.tlOf(address(f)).queue(address(f), abi.encode(uint8(3), _limits(90e18)));
         skip(5 days);
-        vm.startPrank(stranger);
-        f.applyPending(1);
-        f.applyPending(3);
-        vm.stopPrank();
+        Gov.execNotBy(stranger, address(f), 1);
+        Gov.execNotBy(stranger, address(f), 3);
         vm.prank(borrower);
         try f.extend(id, MAX) returns (uint256) {}
         catch (bytes memory err) {
@@ -192,12 +194,11 @@ contract AuditW7JudgeFixedTest is Test {
         uint256 id = f.open(60e18, 0); // expiry in 14 days
         f.lowerLendPrice(0.5e18);
         skip(9 days);
-        f.propose(abi.encode(uint8(3), _limits(10e18))); // matures at day 11
+        Gov.tlOf(address(f)).queue(address(f), abi.encode(uint8(3), _limits(10e18))); // matures at day 11
         skip(1 days);
         f.affirm(f.configHash()); // day 10: affirmed lend 0.5, minimum 50 (paid down to 30 < 50)
         skip(1 days + 1);
-        vm.prank(stranger);
-        f.applyPending(3); // in force: minimum 10 (30 >= 10)
+        Gov.execNotBy(stranger, address(f), 3); // in force: minimum 10 (30 >= 10)
         skip(1 days); // inside her window, the affirm still live
         vm.prank(borrower);
         vm.expectRevert(FixedLoans.TooSmall.selector);
@@ -211,12 +212,11 @@ contract AuditW7JudgeFixedTest is Test {
         vm.prank(borrower);
         uint256 id = f.open(80e18, 0); // expiry in 14 days; affirmed minimum 50
         skip(9 days);
-        f.propose(abi.encode(uint8(3), _limits(90e18))); // matures at day 11
+        Gov.tlOf(address(f)).queue(address(f), abi.encode(uint8(3), _limits(90e18))); // matures at day 11
         skip(1 days);
         f.affirm(f.configHash()); // day 10: affirmed lend 1.0, minimum 50 (80 >= 50)
         skip(1 days + 1);
-        vm.prank(stranger);
-        f.applyPending(3); // in force: minimum 90 (80 < 90)
+        Gov.execNotBy(stranger, address(f), 3); // in force: minimum 90 (80 < 90)
         skip(1 days);
         vm.prank(borrower);
         vm.expectRevert(FixedLoans.TooSmall.selector);

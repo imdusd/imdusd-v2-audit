@@ -2,7 +2,7 @@
 pragma solidity 0.8.38;
 
 import "forge-std/Test.sol";
-import {RateManager, IManagedLedger} from "src/house/managers/RateManager.sol";
+import {RateManager, IManagedLedger} from "src/managers/RateManager.sol";
 
 contract W1PrLedger {
     address public nft = address(0xBEEF);

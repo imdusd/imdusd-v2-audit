@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LiquidatorCommon} from "../../../src/common/LiquidatorCommon.sol";
+import {LedgerCommon} from "../../../src/common/LedgerCommon.sol";
+import {ParametersCommon} from "../../../src/common/ParametersCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Treasury} from "../../../src/house/Treasury.sol";
 import {IERC3156FlashBorrower} from "@openzeppelin/contracts/interfaces/IERC3156FlashBorrower.sol";
@@ -17,10 +20,12 @@ import {LedgerBase} from "../../../src/house/LedgerBase.sol";
 import {Liquidator} from "../../../src/house/Liquidator.sol";
 import {ImdUSD} from "../../../src/ImdUSD.sol";
 import {Pricer} from "../../../src/house/Pricer.sol";
-import {SavingsVault} from "../../../src/house/SavingsVault.sol";
-import {IFeed} from "../../../src/house/interfaces/IFeed.sol";
+import {SavingsVault} from "../../../src/SavingsVault.sol";
+import {IFeed} from "../../../src/interfaces/IFeed.sol";
 import {Adjust} from "../../../src/house/interfaces/IPositions.sol";
 import {_pid} from "../utils/Pid.sol";
+import {Gov} from "../../utils/Gov.sol";
+import {Timelock} from "../../../src/gov/Timelock.sol";
 
 /// @notice Regressions from an earlier internal review (ledger): L1, L2, I8, F3, M1, C1, C2, C4, liq L3, peg F2.
 /// Each test FAILS before the fixes and PASSES after them.
@@ -80,7 +85,7 @@ contract ReviewLedgerTest is CoreTest {
         assertTrue(params.sealed_());
         uint256 at = params.sealedAt();
         vm.warp(block.timestamp + 3 days);
-        vm.expectRevert(ParametersBase.Sealed.selector);
+        vm.expectRevert(ParametersCommon.Sealed.selector);
         params.seal();
         assertEq(params.sealedAt(), at, "listedAt (and every type's base-rate start) unchanged");
     }
@@ -174,7 +179,7 @@ contract ReviewLedgerTest is CoreTest {
         vm.warp(t0 + 25 hours);
         _refresh();
         vm.prank(dave);
-        vm.expectRevert(Liquidator.MarkExpired.selector);
+        vm.expectRevert(LiquidatorCommon.MarkExpired.selector);
         liquidator.bite(_pid(SIMD, alice));
     }
 
@@ -186,13 +191,13 @@ contract ReviewLedgerTest is CoreTest {
         uint8 k = params.SET_UNBACKED_BRAKE();
         uint8 batch = params.BATCH();
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.UnknownKind.selector);
-        params.propose(abi.encode(k, uint64(0.02e18)));
+        vm.expectRevert(ParametersCommon.UnknownKind.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(k, uint64(0.02e18)));
         bytes[] memory items = new bytes[](1);
         items[0] = abi.encode(k, uint64(0.02e18));
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.UnknownKind.selector);
-        params.propose(abi.encode(batch, items));
+        vm.expectRevert(ParametersCommon.UnknownKind.selector);
+        Gov.tlOf(address(params)).queue(address(params), abi.encode(batch, items));
     }
 
     function test_review_F3_lowerLineInstantForEveryType() public {
@@ -203,13 +208,13 @@ contract ReviewLedgerTest is CoreTest {
         // not a lowering = a no-op, never a revert (the value stands; checked below)
         params.lowerLine(SIMD, before);
         vm.prank(governor);
-        vm.expectRevert(ParametersBase.UnknownIlk.selector);
+        vm.expectRevert(ParametersCommon.UnknownIlk.selector);
         params.lowerLine("NOPE", 0);
         vm.prank(governor);
         params.lowerLine(SIMD, 0);
         assertEq(params.risk(SIMD).line, 0);
         vm.prank(bob);
-        vm.expectRevert(LedgerBase.CeilingExceeded.selector);
+        vm.expectRevert(LedgerCommon.CeilingExceeded.selector);
         ledger.open(SIMD, 0, Adjust(1_000e18, 1_000e18, 0.05e18, 0, 0, false, type(uint256).max, address(0)));
         assertEq(params.risk(ETH).line, 1_000_000e18, "other types untouched");
     }
@@ -220,31 +225,28 @@ contract ReviewLedgerTest is CoreTest {
         uint256 lull0 = params.maxLull();
         bytes memory raise = abi.encode(params.SET_MAX_LULL(), uint64(2 hours)); // (the unbacked brake until wave 6)
         vm.prank(governor);
-        params.propose(raise);
-        uint256 eta = params.pendingEta();
+        Gov.tlOf(address(params)).queue(address(params), raise);
+        uint256 eta = Gov.eta(address(params));
         assertEq(eta, block.timestamp + 48 hours);
-        // Applicable through the whole 14 days past the ETA...
-        vm.warp(eta + 14 days);
+        // Applicable through the whole 7 days past the ETA...
+        vm.warp(eta + 7 days);
         uint256 snap = vm.snapshotState();
-        params.applyPending();
+        Gov.exec(address(params));
         assertEq(params.maxLull(), 2 hours);
         // ...and not one second later.
         vm.revertToState(snap);
-        vm.warp(eta + 14 days + 1);
-        vm.expectRevert(abi.encodeWithSelector(Governed.Expired.selector, eta));
-        params.applyPending();
+        vm.warp(eta + 7 days + 1);
+        vm.expectRevert(abi.encodeWithSelector(Timelock.Expired.selector, eta));
+        Gov.exec(address(params));
         assertEq(params.maxLull(), lull0, "unchanged");
-        assertEq(params.pendingEta(), eta, "still occupies the slot: the governor must cancel it");
+        assertEq(Gov.eta(address(params)), eta, "still occupies the slot: the governor must cancel it");
         vm.prank(governor);
-        vm.expectRevert(Governed.ProposalPending.selector);
-        params.propose(raise);
+        Gov.cancel(address(params));
+        assertEq(Gov.eta(address(params)), 0);
         vm.prank(governor);
-        params.cancel();
-        assertEq(params.pendingEta(), 0);
-        vm.prank(governor);
-        params.propose(raise);
+        Gov.tlOf(address(params)).queue(address(params), raise);
         vm.warp(vm.getBlockTimestamp() + 48 hours); // (via_ir caches block.timestamp across the warps above)
-        params.applyPending();
+        Gov.exec(address(params));
         assertEq(params.maxLull(), 2 hours, "a fresh proposal runs its own 48h and applies");
     }
 

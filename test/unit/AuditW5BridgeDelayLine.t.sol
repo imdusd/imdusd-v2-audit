@@ -6,7 +6,7 @@ import {RobinhoodConfig} from "../../script/DeployConfig.sol";
 import {LzPaths} from "../../script/LzPaths.sol";
 
 /// @notice RULE: a split forgery mints AT ONCE at most C + C x t / 1 day on a
-/// path; over the 72 h weekend the Safe may take (HOLD_TIME) that is 4C, and at the LAUNCH cap (LzPaths.INSTANT_CAP,
+/// path; over the 72 h weekend the Safe may take (72 h) that is 4C, and at the LAUNCH cap (LzPaths.INSTANT_CAP,
 /// 5,000) it must stay within the 4663 chain line. Queued forgeries are the Safe's to pause or cancel within the delay;
 /// this bounds what no Safe action can reach. C, D and B are governable per path (no bound on C and B);
 /// the BOUNDS that do hold are on the delay: never zero (the Safe's window) and at most 7 days.
@@ -28,7 +28,7 @@ contract AuditW5BridgeDelayLineTest is W4Bridge {
         uint256 d = LzPaths.CLAIM_DELAY;
         assertGe(d, uint256(1 hours));
         assertLe(d, uint256(7 days));
-        assertLt(d, rh.TIMELOCK());
+        assertLt(d, (48 hours));
         // the fields hold far past "millions a day": 64-bit shared decimals for C and B
         assertGe(uint256(type(uint64).max) * uint256(1e12), 1e12 * 1e18, "cap/breaker hold a trillion imdUSD");
     }

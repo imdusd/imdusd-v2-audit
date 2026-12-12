@@ -27,8 +27,8 @@ import {Governed} from "../Governed.sol";
 ///  - `closeDay` (governor, no delay): close a weekday from today to 3 days ahead whose regular session has NOT STARTED (an
 ///    internal review, the closeDay rule: under design S a closed day unprices every stock market at once, so a session
 ///    under way is never cut short: no compromised Safe can stop today's liquidations). It only removes priced time before
-///    it begins. It drops a pending SET_DAYS that lists the day as open or early-close, so nothing anyone applies re-opens it
-///    (wave-7 judge L5).
+///    it begins. A queued SET_DAYS that lists the day as open or early-close is withdrawn in the Timelock (the Safe's batch
+///    [timelock.cancelAll(calendar), closeDay]; only the Safe could execute it anyway: wave-7 judge L5, the structure pass).
 ///  - SET_DAYS / SET_OFFSETS (48 h timelock): only for days strictly after today (UTC), whose window has therefore not
 ///    begun: no window that has begun, and no close that has happened, is ever reclassified by the timelock.
 contract MarketCalendar2 is Governed {
@@ -79,7 +79,7 @@ contract MarketCalendar2 is Governed {
     event DaySet(uint256 indexed day, uint8 status);
     event OffsetsSet(uint64[] table);
 
-    constructor(address governor_, uint32[] memory closed, uint32[] memory early) Governed(governor_) {
+    constructor(address timelock_, uint32[] memory closed, uint32[] memory early) Governed(timelock_) {
         seed = keccak256(abi.encode(closed, early));
         for (uint256 i; i < closed.length; ++i) _set(closed[i], CLOSED_DAY);
         for (uint256 i; i < early.length; ++i) _set(early[i], EARLY_CLOSE);
@@ -236,23 +236,6 @@ contract MarketCalendar2 is Governed {
     function closeDay(uint32 day) external onlyGovernor {
         uint256 open = uint256(day) * 1 days + offsetOf(day) + OPEN_SEC;
         if (block.timestamp >= open || day > block.timestamp / 1 days + FAST_CLOSE_DAYS) revert BadDay(day);
-        // wave-7 judge L5: drop a pending SET_DAYS that lists this day with another status, so no stranger's `applyPending`
-        // re-opens it (every instant tightening drops the proposal that would undo it; an unrelated proposal stays). The WHOLE
-        // SET_DAYS is dropped, its other days included (goal audit GTP-2, by design: one pending slot; the operator runbook: re-propose them)
-        if (pendingEta != 0) {
-            bytes memory pl = pending;
-            if (abi.decode(pl, (uint8)) == SET_DAYS) {
-                (, uint8 st, uint32[] memory list) = abi.decode(pl, (uint8, uint8, uint32[]));
-                if (st != CLOSED_DAY) {
-                    for (uint256 i; i < list.length; ++i) {
-                        if (list[i] == day) {
-                            _cancelPending();
-                            break;
-                        }
-                    }
-                }
-            }
-        }
         _set(day, CLOSED_DAY);
     }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.38;
 
+import {LedgerCommon} from "../../src/common/LedgerCommon.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {System} from "../utils/System.sol";
@@ -289,7 +290,7 @@ contract MainnetForkTest is System {
             abi.encode(uint80(1), int256(0.97e8), block.timestamp, block.timestamp, uint80(1))
         );
         vm.prank(alice);
-        vm.expectRevert(LedgerBase.NotPriced.selector);
+        vm.expectRevert(LedgerCommon.NotPriced.selector);
         ledger.open(SUSDC, 0, Adjust(0, 100e18, 0, 0, 0, false, type(uint256).max, address(0)));
     }
 
