@@ -230,7 +230,7 @@ contract GovGatesBridgeTest is W5Bridge, GovGates {
         p[1] = abi.encodeCall(rh.instantIn, (HOME));
         p[2] = abi.encodeCall(rh.voided, (keccak256("forged")));
         p[3] = abi.encodeCall(rh.breakers, (HOME)); // no counter left in it (the structure pass): every instant act is idempotent
-        p[4] = abi.encodeCall(rh.refusals, (HOME, bytes32(uint256(1)), 99, keccak256("replay")));
+        p[4] = abi.encodeCall(rh.refusals, (HOME, 99, keccak256("replay")));
     }
 }
 

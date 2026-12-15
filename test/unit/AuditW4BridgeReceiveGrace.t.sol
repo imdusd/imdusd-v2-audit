@@ -50,13 +50,16 @@ contract AuditW4BridgeReceiveGraceTest is W4Bridge {
         Gov.execId(address(rh), early); // and the one queued before the move, at execute
         assertTrue(rh.paused(HOME));
         vm.roll(block.number + 1_001);
-        // a review of the structure pass: past the grace, the move must still stand REOPEN_GAP (48 h) before the path reopens
+        // wave 8b L16: an UNPAUSE queued before the grace stays refused after it ends (it used to land in the first block
+        // after the old library's last, given REOPEN_GAP: that was the defect); the Safe re-queues once the grace is over
         uint256 moved = vm.getBlockTimestamp();
-        vm.expectRevert(abi.encodeWithSelector(ImdBridge.ReopenTooSoon.selector, HOME, moved + 48 hours));
+        vm.expectRevert(abi.encodeWithSelector(ImdBridge.GraceRunning.selector, HOME, until));
         Gov.execId(address(rh), early);
         assertTrue(rh.paused(HOME));
+        vm.prank(safe);
+        uint256 late = Gov.tlOf(address(rh)).queue(address(rh), abi.encode(uint8(5), HOME));
         vm.warp(moved + 48 hours);
-        Gov.execId(address(rh), early);
+        Gov.execId(address(rh), late);
         assertFalse(rh.paused(HOME));
     }
 }

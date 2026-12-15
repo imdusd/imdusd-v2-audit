@@ -127,27 +127,31 @@ contract Goal2StockOracleTest is StockOracleBase {
         assertEq(_priced(x), 2 * uint256(P));
     }
 
-    /// W7: an unreadable effectiveAt (the issuer upgrades the token away from it) is not a freeze by itself; the sync records
-    /// bound the price (the keeper syncs every pass while a change is pending).
-    function test_SO1_W7_unreadableEffectiveAtFallsBackToSyncRecords() public {
+    /// W7: an unreadable effectiveAt (the issuer upgrades the token away from it) FAILS CLOSED since wave 8b L2 (it was "not a
+    /// freeze by itself", and an unsynced A -> B -> A then let B-unit rounds price): the market reads frozen, `sync` records
+    /// only `heldAt`, and nothing prices until the getter answers and the feed prints after the latest change.
+    function test_SO1_W7_unreadableEffectiveAtFailsClosed() public {
         _print(monOpen + 1 minutes, P);
         _print(monOpen + 2 minutes, P);
         _at(monOpen + 10 minutes);
         vm.mockCallRevert(address(token), abi.encodeWithSignature("effectiveAt()"), "upgraded away");
-        assertEq(_priced(o), uint256(P), "no freeze by itself");
+        _unpriced(o, StockOracle.Frozen.selector);
         token.updateMultiplier(2e18, vm.getBlockTimestamp());
         token.updateMultiplier(1e18, vm.getBlockTimestamp() + 20 minutes);
         _print(monOpen + 12 minutes, 2 * P);
         _print(monOpen + 14 minutes, 2 * P);
         _at(monOpen + 29 minutes);
-        o.sync(); // the keeper, while frozen
+        o.sync(); // the keeper, while frozen: records heldAt only
+        assertEq(o.heldAt(), vm.getBlockTimestamp());
         _at(monOpen + 30 minutes);
+        o.sync();
+        _unpriced(o, StockOracle.Frozen.selector);
+        vm.clearMockedCalls();
         o.sync();
         _unpriced(o, StockOracle.NotYet.selector);
         _print(monOpen + 31 minutes, P);
         _print(monOpen + 32 minutes, P);
         assertEq(_priced(o), uint256(P));
-        vm.clearMockedCalls();
     }
 
     // ================================================================ SO-1 property over orderings
@@ -185,10 +189,13 @@ contract Goal2StockOracleTest is StockOracleBase {
                 vm.prank(stranger);
                 try o.sync() {} catch {} // never reverts on this code (regressions above); the property is the price's
             } else if (act == 7) {
+                _fz = o.freezeId();
                 vm.prank(governor);
-                try o.proposeForce() {} catch {}
+                try o.proposeForce(_fz) {} catch {}
             } else {
-                try o.forceRelease() {} catch {}
+                _fz = o.freezeId();
+                vm.prank(governor);
+                try o.forceRelease(_fz) {} catch {}
             }
             if (act == 8 && due > now_) {
                 // the SO-1 shape: the pending change takes effect and, in the same block (before any keeper's sync), the

@@ -664,7 +664,7 @@ contract BridgeAttackHandler is Test {
         if (lim == 0 || rh.availableIn(HOME) >= amount) return false;
         if (rh.peers(HOME) != sender || rh.paused(HOME) || rh.voided(h)) return false;
         if (!rh.configured(rh.receiveLibrary(HOME), HOME)) return false;
-        (bool refused,) = rh.refusals(HOME, sender, nonce, h);
+        (bool refused,) = rh.refusals(HOME, nonce, h);
         return !refused;
     }
 

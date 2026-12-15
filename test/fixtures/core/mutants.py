@@ -52,7 +52,7 @@ ROWS = [
     ("L-borrow fee cap ignored", LA, "if (fee > a.maxUpfrontFee) revert UpfrontFeeTooHigh(fee);", "", 'test_maxUpfrontFeeReverts'),
     ("L-borrow C2 premium skipped", LA, "                premium = _premium(amount, p.premiumRate);", "                premium = 0;", 'test_review_C2_topUpInsideCooldownPaysTheOldRate|test_flashRepayAndReopenLowerPaysPremium'),
     ("L-borrow rate floor ignored", LA, "if (a.rate < r.rateFloor || a.rate > MAX_RATE) revert RateOutOfRange();", "if (a.rate > MAX_RATE) revert RateOutOfRange();", 'test_ceilingDustAndRateFloor'),
-    ("L-dust debt allowed", LA, "if (a.dDebt != 0 && debt != 0 && debt < r.dust) revert DustDebt();", "", 'test_ceilingDustAndRateFloor'),
+    ("L-dust debt allowed", LA, "            if (debt < dust_) revert DustDebt();", "", 'test_ceilingDustAndRateFloor'),
     ("L-health not checked", LA, "if (!_healthy(p.collateral, debt, _adjustPrice(a, p.collateral, debt, q), q.mat)) revert Unhealthy();", "", 'test_unhealthyBorrowReverts'),
     ("L-unpriced borrow allowed", LA, "            if (!q.borrowable) revert NotPriced();\n            if (!_healthy(p.collateral, debt, _adjustPrice", "            if (!_healthy(p.collateral, debt, _adjustPrice", 'test_depegBlocksBorrowing|test_firstBlockAfterAnOutageRefusesABorrow'),
     ("L-repay burns nothing", LA, '            _payDebt(ilk, actor, amount);\n', '', 'invariant_supplyEquation|test_borrowAndRepay'),

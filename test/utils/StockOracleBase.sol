@@ -12,6 +12,7 @@ import {Gov} from "./Gov.sol";
 /// @notice One mock stock token, feed and calendar with two design-S oracles on them, `o` (SESSION_ROUNDS off) and `oS`
 /// (SESSION_ROUNDS on), JUMP 5%, and the week of Fri 2026-10-16 to Wed 2026-10-21 (EDT, no holiday) as named instants.
 abstract contract StockOracleBase is Test {
+    uint32 internal _fz; // wave 8b L1: the freeze id the force calls name (read before any prank)
     uint256 internal constant SCALE = 1e28;
     uint256 internal constant JUMP = 500;
     uint256 internal constant MAX_ANSWER = 1e13; // $100,000

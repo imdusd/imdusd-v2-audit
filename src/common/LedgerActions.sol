@@ -246,8 +246,17 @@ abstract contract LedgerActions is LedgerCommon {
             _payDebt(ilk, actor, amount);
         }
         // Only a call that moves debt is held to the minimum: harvested yield may legitimately leave a
-        // position under dust, and its owner must still be able to add collateral.
-        if (a.dDebt != 0 && debt != 0 && debt < r.dust) revert DustDebt();
+        // position under dust, and its owner must still be able to add collateral. Wave 8b L9: a repay is a repair, held to
+        // the dust of the record the position is bound to when that is lower (a raise inside its RISK_GRACE); a borrow
+        // keeps the stored dust (and rebinds below).
+        if (a.dDebt != 0 && debt != 0) {
+            uint256 dust_ = r.dust;
+            if (a.dDebt < 0) {
+                uint256 bd = _risks.boundRisk(ilk, p.version).dust;
+                if (bd < dust_) dust_ = bd;
+            }
+            if (debt < dust_) revert DustDebt();
+        }
 
         // collateral out
         if (a.dCollateral < 0) {
@@ -269,7 +278,10 @@ abstract contract LedgerActions is LedgerCommon {
             if (!_deRisking(a, p.collateral, debt)) p.version = uint32(_risks.riskVersion(ilk));
         }
 
-        _record(s, p, oldDebt, oldRate, debt, p.rate);
+        // Wave 8b L10: a call that moved nothing (a zero repayFor / addFor, an empty adjust) and harvested nothing keeps the
+        // recorded debt and its clock, as `harvest` does, so nobody compounds another's interest for free. Residual (stated):
+        // any call that moves 1 wei still records accrued interest into the base (simple interest per touch).
+        if (a.dDebt != 0 || a.dCollateral != 0 || debt != _debtOf(p)) _record(s, p, oldDebt, oldRate, debt, p.rate);
         if (c.redeemable) _relist(ilk, id, oldDebt != 0, debt != 0, p.rate != oldRate, a.prevHint, a.nextHint);
         _settled(c, id, a);
         emit Adjusted(id, ilk, a.dCollateral, a.dDebt, debt);

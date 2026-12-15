@@ -249,6 +249,7 @@ contract ReplayRunner is Test {
 /// recorded multiplier step is released by `sync`. The model's accuracy against Yahoo's 1-minute bars (the design report's table) is in
 /// test/fixtures/stock-oracle/summary.json; the contract reproduces the model instant by instant.
 contract StockOracleReplayTest is Test {
+    uint32 internal _fz; // wave 8b L1: the freeze id the force calls name (read before any prank)
     /// @dev The ticker's MIN_ANSWER as deployed (StocksConfig).
     function _minAnswer(string memory name) internal pure returns (uint256) {
         StocksConfig.Ticker[] memory t = StocksConfig.tickers();
@@ -350,10 +351,13 @@ contract StockOracleReplayTest is Test {
         run.priceAt(NOV02_OPEN - 7 days);
         run.token().scheduleMultiplier(before, 0);
         o.sync();
+        _fz = o.freezeId();
         vm.prank(address(0x5AFE));
-        o.proposeForce();
+        o.proposeForce(_fz);
         vm.warp(NOV02_OPEN - 7 days + 48 hours);
-        o.forceRelease();
+        _fz = o.freezeId();
+        vm.prank(address(0x5AFE));
+        o.forceRelease(_fz);
         assertGt(run.priceAt(NOV02_OPEN - 4 days + 1 hours), 0, "Thu 10-29 11:30 is priced");
         // the step
         vm.warp(sched);
@@ -363,10 +367,13 @@ contract StockOracleReplayTest is Test {
         o.sync();
         assertTrue(o.pendingRelease(), "strict rule");
         for (uint256 x = NOV02_OPEN; x < NOV02_OPEN + 2 days; x += 30 minutes) assertEq(run.priceAt(x), 0, "frozen");
+        _fz = o.freezeId();
         vm.prank(address(0x5AFE));
-        o.proposeForce();
+        o.proposeForce(_fz);
         vm.warp(vm.getBlockTimestamp() + 48 hours);
-        o.forceRelease();
+        _fz = o.freezeId();
+        vm.prank(address(0x5AFE));
+        o.forceRelease(_fz);
         uint256 x2 = NOV02_OPEN + 4 days + 1 hours; // Fri 11-06 10:30, after the release at 09:00
         assertGt(run.priceAt(x2), 0, "priced in the session after the release");
     }

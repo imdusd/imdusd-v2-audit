@@ -1,6 +1,6 @@
 # imdUSD v2: audit snapshot
 
-## Day 1 (this snapshot: the structure pass)
+## Day 1 (this snapshot: the wave-8b fixes on the structure pass)
 
 This snapshot is the DAY-1 build of v2, "hub and spokes". It changes the single-Ledger design that the later sections
 describe (as audited in waves 1-5b); where the two differ, this section is right. No launch date is set and nothing
@@ -59,17 +59,22 @@ here is deployed.
 - **Bridge** (`src/bridge/ImdBridge.sol`): the wave-5 bridge, with several routes. Topology is a star: every chain links
   to Ethereum only (`script/LzPaths.sol` declares chains and paths; `script/launch/BridgeBatch.s.sol` writes each path's
   Safe files). Every limit, meter, breaker and delay is per path. A forged payload is refused before it executes by two plain switches
-  (`voidPayload(hash)` everywhere, `refuse(srcEid, sender, nonce, hash)` at one nonce), each lifted only by its own 48 h
+  (`voidPayload(hash)` everywhere, `refuse(srcEid, sender, nonce, hash)` at one nonce, keyed by path, nonce and hash: the
+  sender is only logged), each lifted only by its own 48 h
   change; hold, RELEASE / DROP and the endpoint acts are gone (see "Structure pass").
 - **Governance.** A 2-of-3 Safe per chain (no guardian, no separate freezer): every loosening is queued by the Safe in the chain's one `Timelock`
   (`src/gov/Timelock.sol`), waits 48 h in public and lands only when the Safe executes it (within 7 days of its ETA),
   validated again at execute; every tightening is instant and drops nothing queued.
 
-**Structure pass** (this snapshot, the fifteenth commit; see "Structure pass"): governance through one Timelock per
+**Wave 8b fixes** (this snapshot, the sixteenth commit; see "Wave 8b fixes"): the public wave-8b audit's 2 mediums and
+17 lows and info findings (four panels on `3756d88`), each fixed in code with a regression test or, for four, stated in
+NatSpec and in "Known issues after wave 8b".
+
+**Structure pass** (the fifteenth commit, `3756d88`; see "Structure pass"): governance through one Timelock per
 chain, a stateless stable-module vault path, one Ledger for the core and the house, and the bridge's refusals as two plain
 switches; the Known issues refreshed for it ("Known issues after the structure pass").
 
-**Bridge re-proposal fix** (in this snapshot, found before the structure pass; see "Bridge re-proposal fix"): one bridge fix found while
+**Bridge re-proposal fix** (in the fifteenth commit, found before the structure pass; see "Bridge re-proposal fix"): one bridge fix found while
 framing the next audit panels (W8-D1), and three corrected Known-issues lines.
 
 **Goal-audit-2 fixes** (the fourteenth commit, `71c3edf`; see "Goal-audit-2 fixes"): goal audit 2's 43 findings, each
@@ -100,11 +105,90 @@ source. A placeholder's size is not a finding; a property that fails at a value 
 the staged launch (deploy, the Safe's files, opening the bridge) has not been rehearsed end to end, and the launch
 tooling is not in this repository.
 
-After the "Structure pass", "Bridge re-proposal fix", "Goal-audit-2 fixes", "Goal audit 2", "Goal-audit fixes", "Goal audit" and "Wave 7" sections below, the rest of this README up to "Audit history" describes the v2 core as audited in
+After the "Wave 8b fixes", "Structure pass", "Bridge re-proposal fix", "Goal-audit-2 fixes", "Goal audit 2", "Goal-audit fixes", "Goal audit" and "Wave 7" sections below, the rest of this README up to "Audit history" describes the v2 core as audited in
 waves 1-5b; that code now lives on
 as the blue-chip core plus the house, and its launch plan (12-07, a beta) is superseded by this section.
 
-## Structure pass (this snapshot)
+## Wave 8b fixes (this snapshot)
+
+The sixteenth commit of this repository; everything else is as in the fifteenth (`3756d88`, the structure pass). It carries
+the fixes of the public wave-8b audit, four panels sent on `3756d88`: 1 the stock oracle
+([`9b4bcfb2`](https://explorer.imd.fun/jobs/9b4bcfb2-97ee-46fd-872a-183259ae0c87)), 2 the house first loss
+([`dc6543cf`](https://explorer.imd.fun/jobs/dc6543cf-c07d-45cb-9e5c-ddbff62f8e23)), 3 the liquidation record
+([`807f437c`](https://explorer.imd.fun/jobs/807f437c-509a-4814-b76c-c8eb663b3bb3)), 4 the bridge acts
+([`27a9d5f6`](https://explorer.imd.fun/jobs/27a9d5f6-952b-43bd-a721-cd0dc399b3ad)). The judges reported 0 high / 2 medium /
+15 low / 6 info; two of the infos are findings (L13, L17), the others answer the objectives' questions. Below, M1-M2 are
+the mediums and L1-L17 the lows and the two info findings, numbered by panel. We reproduced or read every one on `3756d88`
+before fixing it. Each is fixed in code with a regression test that fails on the code before the fix, or (marked "docs
+only") stated in NatSpec and in "Known issues after wave 8b", with a test that pins the stated behaviour.
+
+Mediums:
+- **M1** (panel 1): a forced release proposed before the Safe's incident batch `[timelock.cancelAll(lender), refuse(id)]`
+  survived it, and anyone could land it at its ETA, re-pricing a market the Safe had refused. `StockOracle.forceRelease` is
+  now governor-only (`NotGovernor`): only the Safe lands it, like every Timelock execute (`StockOracleMultiplier`: a
+  stranger's call reverts).
+- **M2** (panel 3): `_bindAt` postponed every pending liquidation-record version the new one was no harsher than,
+  including a MIXED version's relief, so a softening could get an untouched position liquidated inside its own
+  `RISK_GRACE`. The postponement is deleted: no stored `bindAt` ever moves (`W8bMixedPostpone`; `PanelParams` M10, core and
+  house, now expects the superseded raise to bind at its own `bindAt`, after its full grace).
+
+Panel 1, the stock oracle:
+- **L1**: `proposeForce(uint32 id)` and `forceRelease(uint32 id)` name the freeze they act on (`NoForce` unless
+  `id == freezeId`), so a signed call held while the multiplier moved again cannot arm or release a newer freeze (`W8bL1`).
+- **L2**: an unreadable `effectiveAt()` fails closed (the market reads frozen and `sync` records only `heldAt`), and the
+  constructor refuses a token whose `effectiveAt()` cannot be read (`W8bL2`; `Goal2StockOracle` W7 now asserts the closed read).
+- **L3** (docs only): the `StockLiquidator` seize is capped by the collateral, not by the debt; the keeper sizes a
+  debt-closing seize under the debt by a margin and re-sends smaller on a revert (NatSpec; `W8bL3`).
+- **L4**: `sync` measures `STEP_SETTLE` from `syncedAt` to the new change's `effectiveAt`, not to the call, so a late sync
+  cannot release two quick small steps as two settled ones (`W8bL4`; the `StockOracleMultiplier` O8 case that asserted the
+  late release now asserts the freeze).
+
+Panel 2, the house first loss:
+- **L5**: a held token that is priced but refused is judged dust at max(the live high, `lastHigh`), so a material holding is
+  no longer skipped as dust at a stale price: the report waits (`W8bL5`). A token with no price is unchanged.
+- **L6**: `netVested` (and the loss-block test) nets min(the booked edge bad debt, what a cover can collect, `collectable()`),
+  so a bucket converting during an open wait no longer takes the interest the report cancels from existing holders (`W8bL6`).
+- **L7**: the Treasury's `coverBadDebt` writes the type's surplus and `BadDebtCovered` from what the Ledger took (a balance
+  difference), not what it offered (`W8bL7`; the core takes the whole amount, unchanged there).
+- **L8** (docs only): a chain of short first-loss waits keeps every request matured since the chain began payable for as
+  long as the chain lasts (`BackstopCommon` NatSpec; `W8bL8`).
+
+Panel 3, the liquidation record:
+- **L9**: a partial repay is held to min(the stored dust, the dust of the record the position is bound to), so inside a
+  dust raise's `RISK_GRACE` a repair the bound record allows is no longer refused `DustDebt`; a borrow keeps the stored
+  dust (`W8bL9`).
+- **L10**: a call that moves nothing and harvests nothing (`repayFor(id, 0)`, a zero `addFor`, an empty adjust) no longer
+  records accrued interest into the recorded debt, as `harvest` already did, so nobody compounds another's interest for free
+  (`W8bL10`).
+- **L11**: the core `Ledger.wire` is one-shot whatever the first call names: it reverts `AlreadyWired` unless both a
+  Redeemer and a Liquidator are named and nothing is wired yet, as in the house (`W8bL11`).
+- **L12** (docs only): `BorrowFor` / `OpenFor` carry no liquidation-record version and no rate bound (NatSpec on
+  `PositionNFT.BORROW_TYPEHASH`, no typed-data change; `W8bL12` pins it and the nonce-bump defence).
+- **L13** (docs only, info): the `SET_CAP` and `_liveLow` comments describe `lowerCap`'s guard as coded (1/100 of the cap
+  standing, no price read).
+
+Panel 4, the bridge acts:
+- **L14**: `pause` records `pausedSince` when it closes an open path; at execute a SET_PATH lowering `inLimit`, a SET_DELAY
+  shortening D and a RESET_BREAKER of a tripped path need the path paused without a break for `REOPEN_GAP` (48 h), so a
+  pause made in the execute's own transaction no longer satisfies them (`PathOpen`). This also closes a stale SET_DELAY
+  shortening D behind a one-block pause (`W8bL14`, `W8bL14b`).
+- **L15**: refusals are keyed by (srcEid, nonce, payload hash): `refuse` and UNREFUSE keep their four words, and the sender
+  is only logged; the getter is `refusals(uint32, uint64, bytes32)` (`W8bL15`; the `BridgeRefuse` line that listed a refuse
+  under another sender as refusing nothing is dropped: that was the defect).
+- **L16**: the block an UNPAUSE (alone or in a BATCH) is queued at is kept per operation; at execute one queued before a
+  receive-library grace that ends after it reverts `GraceRunning` (`W8bL16`; `AuditW4BridgeReceiveGrace` now re-queues a
+  fresh UNPAUSE after the grace).
+- **L17** (info): `script/launch/BridgePathCheck.sol` also requires the breaker not tripped and `feeBps(eid) == 0`
+  (`W8bL17`).
+
+Interface changes: `StockOracle.proposeForce(uint32)` and `forceRelease(uint32)` (governor-only), `ImdBridge.pausedSince(uint32)`,
+`ImdBridge.refusals(uint32, uint64, bytes32)`; the core `Ledger.wire` refuses a first call missing either module.
+Mutation lists: rows added for L1, L2, L4, L5, L6, L14, L16, L17 (`W8b ...`) in the stock-oracle, house-backstop and
+bridge lists, and the anchors the fixes moved updated. Tests (offline, Solar): 2,346 passed, 0 failed (363 suites: unit, invariant, house unit and invariant, the strip differential; forks not run). Sizes: not measured on this
+commit (`ImdBridge` gained two mappings and the execute checks; it had 3,774 B left before the reopen-spacing change of
+the fifteenth commit).
+
+## Structure pass (the fifteenth commit, `3756d88`)
 
 The fifteenth commit of this repository; everything else is as in the fourteenth (`71c3edf`), apart from the bridge
 re-proposal fix below, which is in this commit too. The audit record (waves 3-7,
@@ -123,7 +207,7 @@ of adding rules to them. No new feature; nothing deployed.
    `reserveLowOf(id)`). Gone with the slots: proposal slots and slot locks, `cancel(kind)`, the 14-day apply window, every
    "instant act drops the pending proposal that would undo it" rule, `capBeforeRaise`, `FixedLoans.lowerAndAffirm` /
    `AffirmSkipped`, the bridge's propose-vs-apply (`msg.sig`) branches, the bridge settings version and trip numbers.
-   `StockOracle.forceRelease` keeps its own 48 h (its governor proposes; anyone releases a matured freeze): it is not a
+   `StockOracle.forceRelease` keeps its own 48 h (its governor proposes; anyone released a matured freeze, and since wave 8b only its governor does, M1): it is not a
    `Governed` contract.
 2. **Stable module vault path is stateless.** An exit pays idle cash first, then the rest by a plain vault call; a vault
    that reverts, runs out of gas or pays short reverts that transaction and records nothing (no halt on a refusal, no share
@@ -171,7 +255,7 @@ of each step, not re-measured on this snapshot): house Ledger 24,189 B (387 B le
 3,774 B left before the reopen-spacing change (not measured after it), house ParametersRules 2,153 B left, house
 Backstop 2,963 B left.
 
-## Bridge re-proposal fix (in this snapshot)
+## Bridge re-proposal fix (in the fifteenth commit)
 
 Found while framing the next audit panels, before the structure pass, and part of this commit. W8-D1 (Low, liveness of the
 Safe's incident batch), found while framing the next audit panels: `SET_CONFIG`'s library-pin check (`UnpinnedLibrary`)
@@ -262,7 +346,7 @@ where mechanisms meet: 13 sheets, one per changed mechanism, each worked by thre
 accounting; ordering and permissions, including governance applied by any account; economics and incentives), and 8 cross
 sheets that name two mechanisms and the state they share. A sheet lists the files, the writers and readers of the state it
 covers, the existing tests, the PROPERTIES that must hold, the CLAIMS TO CHECK and the KNOWN issues by README line at
-`619ffff`. Delivered: "Audit history" row 9; the fixes are in this snapshot (see "Goal-audit-2 fixes").
+`619ffff`. Delivered: "Audit history" row 9; the fixes are in the fourteenth commit (see "Goal-audit-2 fixes").
 
 **The sheets cite `619ffff`.** Every `README:N` and `file:line` in `audit/goal2/` points at the README and code of
 `619ffff`, not at this commit: this README's Known issues have moved and several of the cited lines were rewritten (the
@@ -620,7 +704,7 @@ network is needed for the offline suites.
 
 ```bash
 forge build                                                    # solc via_ir: a clean build takes a long time
-forge test --no-dynamic-test-linking --no-match-path 'test/*fork/*'      # offline: unit + invariant suites (2,306 tests)
+forge test --no-dynamic-test-linking --no-match-path 'test/*fork/*'      # offline: unit + invariant suites (2,346 tests)
 forge build --use solar && forge test --use solar --no-dynamic-test-linking --no-match-path 'test/*fork/*'   # fast dev loop
 
 # One panel's suites (the BUILD line of each audit objective), e.g. the hub:
@@ -684,6 +768,7 @@ and are folded into the judges'. None of these is a third-party audit firm.
 | 7 | 2026-12-02 | Public audit, wave 7: re-checks of the wave-6 fixes (the hub and the core brake; the stable module's exit; fixed loans and the house loss path; the bridge) and a first audit of the Morpho lender and the stock oracle | `ab136ba` | [`d9aa6add`](https://explorer.imd.fun/jobs/d9aa6add-e480-4950-b01a-ab91f039f97c) [`dcd31c11`](https://explorer.imd.fun/jobs/dcd31c11-b5c5-4adc-b2ab-4faaa50f4e1b) [`4d56c477`](https://explorer.imd.fun/jobs/4d56c477-4266-4883-bf12-a7783bc8b0c8) [`94f14292`](https://explorer.imd.fun/jobs/94f14292-18e2-4c65-8397-abb29b502d09) [`439d66ba`](https://explorer.imd.fun/jobs/439d66ba-4639-4188-a436-0b72d04a1499) | hub 0 / 0 / 0 / 4 / 2; stable module 0 / 0 / 2 / 6 / 2; fixed loans and house 0 / 0 / 0 / 6 / 2; Morpho and stocks 0 / 0 / 2 / 5 / 0; bridge 0 / 0 / 2 / 3 / 1 (0 high / 6 medium / 24 low / 7 info in all) | In the eleventh commit (`ff1c192`): every medium fixed (the stock oracle's soft-line medium by design S, which removed that rule), the lows fixed or stated in Known issues; tests `AuditW7Judge*`, each with a regression that fails on the code before the fix; then an internal review of the whole build, whose fixes are here too (`AuditS12*`, `FR*`). |
 | 8 | 2026-12-04 | Public goal audit: the whole day-1 contract system in one goal of 50 items (an audit per item, merges, a judged write-up), each item with its framing sheet `audit/goal/<key>.md` | `ff1c192` | [`92cb2435`](https://explorer.imd.fun/jobs/92cb2435-fd3a-425b-a14f-87b2d077932f) | 0 / 0 / 3 / 33 / 14 (50 findings, as judged) | In the twelfth commit (`52ade16`): every finding reproduced before fixing (our grading: 0 high / 1 medium / 26 low / 23 info); each fixed in code with a regression test that fails on `ff1c192` (`GoalFixA*`, `GoalD*`, `GoalE*`, `AuditD1BridgeGoal*`, `AuditGoalStocks`) or stated in Known issues; then an internal review of the fixes, whose findings are fixed there too. |
 | 9 | 2026-12-05 | Public goal audit 2: the code changed since `ff1c192` and where mechanisms meet, in one goal of 47 items (13 changed mechanisms, each through three lenses: math and accounting, ordering and permissions, economics; 8 cross items), each item with its framing sheet `audit/goal2/<sheet>.md` | `619ffff` | [`003a4a61`](https://explorer.imd.fun/jobs/003a4a61-770a-4c22-80c9-10df81f9d8eb) | 0 / 0 / 1 / 21 / 21 (43 findings, as delivered) | In the fourteenth commit (`71c3edf`): every finding reproduced or read as stated on `619ffff` (our grading at the deploy configuration: 0 high / 1 medium / 14 low / 19 info, plus 8 about the sheets only and 1 duplicate); each fixed in code with a regression test that fails on `619ffff` or on the code before the fix (`Goal2*`) or stated in Known issues (tagged "goal audit 2"); then an internal review of the fixes, whose findings are fixed here too (`FR2-1`, `FR2-D2`) or stated (`FR2-D1`, `FR2-D4`). |
+| 10 | 2026-12-12 | Public audit, wave 8b: four panels on the structure pass (the stock oracle, the house first loss, the liquidation record, the bridge acts) | `3756d88` | [`9b4bcfb2`](https://explorer.imd.fun/jobs/9b4bcfb2-97ee-46fd-872a-183259ae0c87) [`dc6543cf`](https://explorer.imd.fun/jobs/dc6543cf-c07d-45cb-9e5c-ddbff62f8e23) [`807f437c`](https://explorer.imd.fun/jobs/807f437c-509a-4814-b76c-c8eb663b3bb3) [`27a9d5f6`](https://explorer.imd.fun/jobs/27a9d5f6-952b-43bd-a721-cd0dc399b3ad) | stock oracle 0 / 0 / 1 / 4 / 1; house first loss 0 / 0 / 0 / 4 / 1; liquidation record 0 / 0 / 1 / 4 / 2; bridge acts 0 / 0 / 0 / 3 / 2 (0 high / 2 medium / 15 low / 6 info in all) | In the sixteenth commit: both mediums and 13 of the lows and info findings fixed in code, four stated (L3, L8, L12, L13; Known issues after wave 8b); tests `W8bL*`, `W8bMixedPostpone`, each failing on the code before the fix or pinning the stated behaviour. |
 
 The "Known issues" and "What changed since" sections below list, wave by wave, what each audit found that we accept and
 what each snapshot changed.
@@ -896,9 +981,81 @@ or RELEASE, read the structure-pass section: the bridge's instant refusals are `
 
 Items below are known and do not need to be reported unless you find a materially worse consequence.
 
-### Known issues after the structure pass (this snapshot)
+### Known issues after wave 8b (this snapshot)
 
-The current statements: where a line below (any list) repeats or changes one of these, this one stands. The lists below
+The current statements: where a line below (any list, the structure-pass list included) repeats or changes one of these,
+this one stands. Each names the wave-8b finding it answers (M1-M2, L1-L17, see "Wave 8b fixes").
+
+#### Stocks
+- **The forced release is the Safe's alone** (M1, L1): `proposeForce(id)` and `forceRelease(id)` are governor-only and
+  name the freeze they act on. No permissionless apply is left anywhere: the structure-pass line "`StockOracle.forceRelease`
+  is the one permissionless apply left" no longer applies. The incident batch `[timelock.cancelAll(lender), refuse(id)]`
+  needs no `cancelForce` (it stays available).
+- **An unreadable `effectiveAt` fails closed** (L2): the market reads frozen and `sync` records only `heldAt` until the
+  getter answers again. Replaces "An unreadable `effectiveAt` reads 0 (the sync records bound it)" in the goal-audit list.
+- **A token whose `effectiveAt()` reads 0 never settles the step base** (the L4 rule's other side): `STEP_SETTLE` is
+  measured from `syncedAt` to the change's `effectiveAt`, so a token that answers 0 measures no time, the base never moves,
+  and small steps add up against it until their total passes `SMALL_STEP` and the market freezes for the Safe's forced
+  release (liveness, fail-safe). On 4663 `effectiveAt` reads the change's scheduled time (as measured there).
+- **The backstop seize is capped by collateral, not by debt** (L3, docs only): in Morpho's `seizedAssets` mode a seize worth
+  more than the debt left underflows inside Morpho, so a dust repay on the borrower's behalf (anyone's `repay`) or a price
+  rise in front of a seize sized to close the whole debt makes the call revert. Liveness only (nothing is spent; Morpho's
+  own liquidators are unaffected). Operator rule: size a debt-closing seize under the debt by a margin (at least 0.1% of the
+  debt and the price's one-round move) and re-send smaller on a revert.
+
+#### House first loss
+- **A chain of short waits keeps old requests payable** (L8, docs only; the true claim bound): waits that start less than
+  `CLAIM_WINDOW` after the last one ended join the chain, and a request the chain held stays payable until `CLAIM_WINDOW`
+  after the chain ends, however long it runs. So the set that can leave ahead of the next booking is every request matured
+  since the chain began, not only those inside one 2-day window (replaces the 2-day bound of "Exits inside the claim window
+  before a loss" for a chained wait). Each wait needs a real booked edge loss; an exit is pro rata and net of what is booked.
+- **Refused but priced in-kind tokens** (L5): judged dust at max(the live high, `lastHigh`); a material holding makes the
+  report wait. A token with no price (low 0) keeps the earlier rule (retired, or dust at its last good price; the CBS-2
+  residual).
+- **What a wait nets** (L6, L7): `netVested` nets min(the booked edge bad debt, `collectable()`), the part a cover can burn;
+  the rest is booked interest the report cancels. The house Treasury's surplus and `BadDebtCovered` follow what the Ledger
+  took.
+
+#### Liquidation record and borrowing
+- **No stored `bindAt` moves** (M2): a later version no harsher than a pending one binds on its own terms; positions still
+  on the old version may pass through the superseded pending one, which keeps its full `RISK_GRACE`.
+- **Interest is simple per touch** (L10 residual): a call that moves nothing keeps the recorded debt and its clock, but any
+  call that moves 1 wei (a repay, an add, a borrow; `repayFor` and `addFor` are anyone's) still records the accrued interest
+  into the recorded debt, so a stranger can compound another's interest once per call at the cost of gas and 1 wei.
+- **Repay dust inside a grace** (L9): a partial repay is refused only below min(the stored dust, the bound record's dust);
+  a borrow uses the stored dust and rebinds. Inside a dust raise's `RISK_GRACE` a position can therefore sit between the two
+  dusts after a repay (it was "a repair keeps the old version"; the repay's dust now follows that version too).
+- **Signed borrows carry no risk version and no rate bound** (L12, docs only): a `BorrowFor` / `OpenFor` lands under
+  whatever liquidation record and rate floor are stored when it is relayed (the relayer picks the block). One signed before
+  a harsher SET_RISK and relayed after its execute rebinds the position to the newest version (also one still inside its
+  grace) and moves the whole debt to a raised rate floor. Signers keep deadlines short and bump their nonce (`bumpNonce`)
+  when a SET_RISK is queued.
+- **Core `Ledger.wire` is one-shot** (L11): a first call missing the Redeemer or the Liquidator reverts; nothing can be
+  re-wired after it.
+
+#### Bridge
+- **Refusals are keyed without the sender** (L15): `refuse(srcEid, sender, nonce, hash)` and UNREFUSE refuse that payload
+  at that nonce of that path whatever sender they name (`lzReceive` runs only the path's peer); the sender is only logged.
+  The structure-pass line "`refuse` covers one nonce" stands.
+- **Acts that need a paused path need it for 48 h** (L14): at execute a SET_PATH lowering `inLimit`, a SET_DELAY shortening D
+  and a RESET_BREAKER of a tripped path need the path paused without a break for `REOPEN_GAP` (`pausedSince`, written when
+  `pause` closes an open path; a path that has never been open counts as paused). So the Safe pauses at least 48 h before it
+  executes one; an incident batch that pauses at once and executes such an act in the same transaction reverts `PathOpen`.
+  Replaces the structure-pass line "A stale SET_DELAY": a SET_DELAY queued before a `tighten` and executed after it can
+  still undo the tightening, but only on a path paused for 48 h, so no claim queued while the path was open is freed early
+  (wave-7 C14 holds); the incident batch's `cancelAll(bridge)` still kills it.
+- **UNPAUSE and a receive-library grace** (L16): an UNPAUSE queued before a receive-library pin whose grace ends after the
+  UNPAUSE's queue block is refused at execute (`GraceRunning`); one queued during the grace was already refused at queue.
+  The Safe queues the UNPAUSE again after the grace (48 h more).
+- **`BridgePathCheck`** (L17) also refuses a path that is tripped or carries a fee.
+
+#### Sizes
+- Not measured on this commit (Solar only): `ImdBridge` grew (two mappings, the execute checks). See "Structure pass" for
+  the last solc sizes.
+
+### Known issues after the structure pass (the fifteenth commit)
+
+Current, except where the wave-8b list above changes a line: where a line below (any list) repeats or changes one of these, this one stands. The lists below
 this one describe the code as it stood when each was written; the lines on code the structure pass removed are listed
 at the end of this subsection and no longer apply.
 
@@ -929,8 +1086,8 @@ at the end of this subsection and no longer apply.
   0 or under 1/100 of the cap in force. After the Safe's OWN executed raise a halt figure built against the old cap can be
   refused; the halt then lands in steps of at most 100x (one batch). With no cap standing any non-zero figure lands.
 - **Treasury payouts of ANY asset** need the Safe's execute (was: imdUSD only); owed collateral likewise.
-- **`StockOracle.forceRelease` is the one permissionless apply left**: its governor proposes a release of one freeze; 48 h
-  later anyone may land it. It is outside the Timelock by design (it only ends a freeze the Safe chose to end).
+- **`StockOracle.forceRelease` was the one permissionless apply left** (no longer: governor-only since wave 8b M1): its
+  governor proposes a release of one freeze; 48 h later only the governor lands it. It is outside the Timelock by design (it only ends a freeze the Safe chose to end).
 
 #### Bridge
 - **`refuse` covers one nonce** (stated): a forgery the Safe answers with `refuse` instead of `voidPayload` can be replayed
@@ -941,7 +1098,7 @@ at the end of this subsection and no longer apply.
 - **A dead required DVN stops the path for at least 48 h** (stated): with SKIP gone, a packet nobody verifies blocks the
   later nonces of its path until the DVN signs late or a 48 h SET_CONFIG names a set that will. (SKIP would not have helped
   before the config change either.) Nobody can skip, nilify, burn or clear our packets.
-- **Reopen spacing** (fixed in this snapshot): UNPAUSE lands only `REOPEN_GAP` (48 h) after the path's last path / library /
+- **Reopen spacing** (fixed in the fifteenth commit): UNPAUSE lands only `REOPEN_GAP` (48 h) after the path's last path / library /
   config change and never while one is still queued, so the void sweep has 48 h after a DVN fix and an inbound lower keeps
   the path closed >= 96 h (`_setLimit`'s bound). A SET_CONFIG of a SEND library counts as a path change too. A queued
   SET_DELAY or RESET_BREAKER (acts that need the path paused) blocks a separate UNPAUSE of its eid until it is executed,
@@ -958,8 +1115,8 @@ at the end of this subsection and no longer apply.
   execute: build it against the pins standing. A RESET_BREAKER (now `(14, eid)`) needs a paused path; an UNPAUSE cannot be
   queued during a receive-library grace. A RESET_BREAKER after a SET_DELAY that trips the path in the same BATCH resets
   that trip (the Safe's own BATCH; not guarded).
-- **A stale SET_DELAY** (no settings version any more): a SET_DELAY queued before a `tighten` and executed after it undoes
-  the tightening; the incident batch's `cancelAll(bridge)` kills it, and the Safe never executes a stale SET_DELAY.
+- **A stale SET_DELAY** (no settings version any more; restated in the wave-8b list, L14): a SET_DELAY queued before a
+  `tighten` and executed after it undoes the tightening (since wave 8b only on a path paused for 48 h); the incident batch's `cancelAll(bridge)` kills it, and the Safe never executes a stale SET_DELAY.
 
 #### Stable module (stateless vault path)
 - **A vault loss reaches the hub only by the Safe's `reportLoss`**: between a vault loss and that report the hub's brake
@@ -995,7 +1152,7 @@ at the end of this subsection and no longer apply.
 
 ### Known issues after the goal audit (the fourteenth commit)
 
-Current, except where the structure-pass list above changes or removes a line: where a line repeats or changes one of
+Current, except where the wave-8b or structure-pass lists above change or remove a line: where a line repeats or changes one of
 the earlier lists below, this one stands. Each
 names the goal-audit finding it answers (job `92cb2435`) or, tagged "goal audit 2", the goal audit 2 finding (job
 `003a4a61`); FR2-# lines answer the internal review of the goal-2 fixes.
@@ -1202,8 +1359,8 @@ names the goal-audit finding it answers (job `92cb2435`) or, tagged "goal audit 
   is no longer refused by `sync`: `sync` records `heldAt` and the oracle is frozen while `effectiveAt` is still to come, so
   an A -> B -> A correction nobody synced no longer lets B-unit rounds price after the return (it priced at 2x until a 1x
   round). The keeper syncs once per pending change, keyed by `effectiveAt` (every pass
-  only while `effectiveAt` is unreadable). An unreadable `effectiveAt` reads 0 (the sync records
-  bound it). A market waits for the next 0.5% move or the 24 h heartbeat (measured over 5 months: about 3.6 h per SGOV
+  only while `effectiveAt` is unreadable). An unreadable `effectiveAt` fails closed since wave 8b (L2): the market reads
+  frozen. A market waits for the next 0.5% move or the 24 h heartbeat (measured over 5 months: about 3.6 h per SGOV
   dividend). A round the feed prints after `sync` still in the old unit is trusted. A
   late `sync` also discards new-unit rounds printed before it: the keeper syncs promptly.
 - **The issuer can keep a stock unpriced** (a review of the goal-2 fixes, FR2-D1): `StockOracle.price` refuses any round at
@@ -1351,7 +1508,7 @@ from wave 7 cite the claim of the wave-7 objective that carries them (panel, cla
   never a revert, so the first loss is paid or waits, never skipped. In kind is paid only up to what a cover collects (the
   house's hub outstanding): bad debt above it is booked interest the report cancels.
 - **Unpriced or unsendable in-kind tokens** (3-C9; changed by the goal audit, HEFL-2): a held token with NO price now makes
-  the report wait too, unless it is retired or dust at its last good price; an unsendable one is skipped, that part never
+  the report wait too, unless it is retired or dust at its last good price (a refused but priced one: at the live price too, wave 8b L5); an unsendable one is skipped, that part never
   owed again.
 - **sIMD's one-block hold travels** (wave-6 judge J2): every recipient of a payout from the house Join in a block in which the
   Join received sIMD (a 1-wei `addFor`) cannot redeem sIMD in that block; liquidate with inventory, redeem next block.
@@ -1428,7 +1585,8 @@ from wave 7 cite the claim of the wave-7 objective that carries them (panel, cla
   silence included, so a view fails closed before anyone pokes). Base deploys no stock market.
 - **Multiplier step** (split or dividend): frozen from the block a change is scheduled until `sync` records it; a step of at
   most SMALL_STEP (1%) against the step base is released by `sync`; a larger one stays frozen until the Safe's 48 h
-  forceRelease (bound to that freeze). Quick small steps add up against the base. After any change, recorded or pending,
+  forceRelease (bound to that freeze, and naming it since wave 8b L1). Quick small steps add up against the base (measured
+  to each change's `effectiveAt` since wave 8b L4). After any change, recorded or pending,
   nothing prices until the feed prints a round after max(`effectiveAt`, `syncedAt`, `heldAt`) (`NotYet`, SMF-1 / goal audit
   2 SO-1). The step against the base is the exact ratio rounded up (goal audit 2 SO-3), saturating only when the ratio
   itself is out of range.
@@ -1446,7 +1604,7 @@ from wave 7 cite the claim of the wave-7 objective that carries them (panel, cla
   argument, the chain's Pulse on 4663, zero on Base, nonzero exactly with a calendar), at propose and at apply.
 - **StockLiquidator**: operator IMMUTABLE = the stocks keeper's liquidation key (PLACEHOLDER: an address nobody holds until
   set). Morpho's own `liquidate` and the lender's `settle` are anyone's. Only `seizedAssets` mode (`SharesMode`), as a maximum
-  (the seize is what the position still holds, the allowance cut in proportion); `SettleGasShort` on a starved settle.
+  (the seize is what the position still holds, the allowance cut in proportion; capped by collateral, not by debt: wave 8b L3); `SettleGasShort` on a starved settle.
   `liquidate` runs only on a market the lender approved (`NotOurMarket`) and `take` hands out only an approved market's
   collateral token, never imdUSD (`NotCollateral`): the float leaves only by the Safe's `recover`, to the Treasury. A stolen
   operator key can still turn the float into seized stock by liquidating positions that are really liquidatable on our
@@ -2274,6 +2432,10 @@ Stock tokens:
   silence alert (critical well before 6 days) is; on a volatile ticker (MSTR, CRCL, TSLA) an unalerted dead feed could
   miss a move beyond the mat's buffer. `CL_MAX_AGE` (25 h) stays for the non-stock feeds (the peg quote feed and the
   other Chainlink nodes).
+
+### What changed since the structure-pass snapshot (3756d88)
+
+See "Wave 8b fixes" at the top.
 
 ### What changed since the goal-audit-2 fixes snapshot (71c3edf)
 

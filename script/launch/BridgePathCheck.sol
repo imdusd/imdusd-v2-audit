@@ -34,7 +34,10 @@ library BridgePathCheck {
         require(ol == out_ && il == in_ && ow == l.window && iw == l.window, "simulated: limits and windows = LzPaths");
         require(b.paused(eid), "simulated: path paused until SET_BRIDGE, the void sweep and file B3");
         (,, uint64 capSD) = b.instantIn(eid);
-        (,, uint64 breakerSD, uint32 delay, uint40 cutoff) = b.breakers(eid);
+        (, bool tripped, uint64 breakerSD, uint32 delay, uint40 cutoff) = b.breakers(eid);
+        // wave 8b L17: two fields the BATCH does not write but that decide what the opened path does
+        require(!tripped, "simulated: queue breaker not tripped");
+        require(b.feeBps(eid) == 0, "simulated: no bridge fee (LzPaths states none)");
         require(
             uint256(capSD) * 1e12 == l.instantCap && delay == l.claimDelay && uint256(breakerSD) * 1e12 == l.queueBreaker,
             "simulated: delay settings (instant cap, claim delay, queue breaker)"

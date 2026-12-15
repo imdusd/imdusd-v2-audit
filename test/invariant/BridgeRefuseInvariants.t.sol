@@ -213,7 +213,7 @@ contract RefuseHandler is Test {
             Pk memory p = pks[i];
             bytes32 h = _h(p);
             if (rh.voided(h) != gVoided[h]) ++d;
-            (bool r, bool l) = rh.refusals(t.homeEid(), t.sender(), p.n, h);
+            (bool r, bool l) = rh.refusals(t.homeEid(), p.n, h);
             if (r != gRefused[p.n][h] || l != gLifted[p.n][h]) ++d;
         }
     }

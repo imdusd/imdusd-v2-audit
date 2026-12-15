@@ -110,7 +110,8 @@ contract BridgeRefuseTest is RefuseBridge {
         P memory p = _forged(_next(), 500e18);
         vm.startPrank(safe);
         rh.refuse(HOME + 1, _sender(), p.n, _h(p));
-        rh.refuse(HOME, _b32(attacker), p.n, _h(p));
+        // wave 8b L15: the sender is no longer part of the key (a refuse under another sender refused nothing, silently,
+        // while lzReceive runs only the peer): it is not in this list; test/unit/W8bL15.t.sol pins that it now refuses
         rh.refuse(HOME, _sender(), p.n + 1, _h(p));
         rh.refuse(HOME, _sender(), p.n, keccak256("another"));
         vm.stopPrank();

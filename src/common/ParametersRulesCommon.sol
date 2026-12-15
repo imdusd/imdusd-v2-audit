@@ -106,32 +106,23 @@ abstract contract ParametersRulesCommon is ParametersCommon {
     /// @dev When a new liquidation-risk version `n` binds. It binds NOW only if, per field (every
     /// field of LiqRisk, `_harsher`), it is no harsher than the version in force (the newest whose bindAt has passed) AND
     /// every pending version after it. Otherwise it binds at max(now + RISK_GRACE, the latest pending bindAt), so bindAt never
-    /// decreases and a softening cannot jump ahead of a pending raise. Each pending version the new one is no harsher than is
-    /// postponed to the same bindAt (old positions then go straight from the version in force to the new one, never through
-    /// the superseded harsher one; a postponement only delays a stricter rule).
-    function _bindAt(bytes32 ilk, LiqRisk memory n) internal returns (uint256 at) {
+    /// decreases and a softening cannot jump ahead of a pending raise. No stored bindAt ever moves (wave 8b M2: postponing a
+    /// pending MIXED version also postponed its relief, so a softening could get an untouched position liquidated inside its
+    /// own RISK_GRACE); old positions may pass through a superseded pending version, which had its full RISK_GRACE.
+    function _bindAt(bytes32 ilk, LiqRisk memory n) internal view returns (uint256 at) {
         LiqRisk[] storage vs = _versions[ilk];
         bool live = _liveMat(ilk);
         uint256 i = vs.length;
-        uint256 first = i; // the oldest pending version
         bool harsher;
         at = block.timestamp;
         while (i > 0) {
             LiqRisk storage v = vs[--i];
             if (_harsher(n, v, live)) harsher = true;
             if (v.bindAt <= block.timestamp) break; // the version in force: compared, then stop
-            first = i;
             if (v.bindAt > at) at = v.bindAt;
         }
         if (!harsher) return block.timestamp;
         if (at < block.timestamp + RISK_GRACE) at = block.timestamp + RISK_GRACE;
-        for (i = first; i < vs.length; ++i) {
-            LiqRisk storage v = vs[i];
-            if (!_harsher(n, v, live)) {
-                v.bindAt = uint64(at);
-                emit RiskVersioned(ilk, i, v.mat, v.chop, at);
-            }
-        }
     }
 
     /// @dev Whether `n` is harsher than `v` for an open position in any field a liquidation reads (goal audit GLP-1/2/3): a

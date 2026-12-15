@@ -147,12 +147,13 @@ contract Backstop is BackstopCommon, IBackstop {
     }
 
     /// @notice Vested imdUSD less the booked, uncovered edge bad debt a cover would burn (never below the floor's
-    /// residue): the figure conversions, exits, bids and edge lines use.
+    /// residue): the figure conversions, exits, bids and edge lines use (M2). Wave 8b L6: a cover burns at most the hub
+    /// outstanding (`collectable()`; the rest is booked interest the report cancels), so only that much is netted.
     function netVested() public view returns (uint256 a) {
         a = vested();
         uint256 f = floor();
         if (a <= f) return a;
-        uint256 owed = owedBadDebt();
+        uint256 owed = _burnable();
         a -= Math.min(owed, a - f);
     }
 
@@ -213,7 +214,7 @@ contract Backstop is BackstopCommon, IBackstop {
             address t = tokens[i];
             uint256 c = coll[t];
             if (c == 0) continue;
-            (uint256 low,, bool ok) = oracle.priceOf(t);
+            (uint256 low, uint256 high, bool ok) = oracle.priceOf(t);
             // Wave-6 house J0: a HELD token whose type is still priced but which the oracle refuses (the one-leg-above shape
             // a pushed-up proof makes, no key needed) is not skipped: the report waits (Treasury.coverBadDebt reverts
             // EdgeCoverFailed, Ledger.reportLoss reverts, the liquidation still settles with its bad debt booked) until a newer
@@ -229,8 +230,11 @@ contract Backstop is BackstopCommon, IBackstop {
             // leg went stale turned it into the skip, and the first loss passed to the Treasury and the hub for good. It is
             // skipped only when the Safe has retired it (RETIRE_SLEEVE_TOKEN, 48 h; `retire` refuses a priced token) or it is
             // dust at its last good price (the conversions' M4 rules); otherwise the report waits for a price, like a refusal.
+            // Wave 8b L5: a refused but PRICED token is judged dust at max(the high just read, lastHigh): `lastHigh` cannot
+            // refresh while the refusal stands, so on its own it skipped a material holding as dust.
             if (!ok || low == 0) {
-                if (_stillRetired(t) || Math.mulDiv(c, lastHigh[t], 1e18) < DUST_VALUE) continue;
+                uint256 ref = high > lastHigh[t] ? high : lastHigh[t];
+                if (_stillRetired(t) || Math.mulDiv(c, ref, 1e18) < DUST_VALUE) continue;
                 revert FirstLossOwed();
             }
             uint256 give = Math.mulDiv(rest, 1e18, low, Math.Rounding.Ceil);
@@ -323,7 +327,15 @@ contract Backstop is BackstopCommon, IBackstop {
     function _lossBlocks() internal view override returns (bool) {
         uint256 a = vested();
         uint256 f = floor();
-        return owedBadDebt() > (a > f ? a - f : 0);
+        return _burnable() > (a > f ? a - f : 0);
+    }
+
+    /// @dev The booked edge bad debt a cover would burn: at most the hub outstanding (wave 8b L6).
+    function _burnable() internal view returns (uint256) {
+        uint256 owed = owedBadDebt();
+        if (owed == 0) return 0;
+        uint256 c = ledger.collectable();
+        return owed < c ? owed : c;
     }
 
     /// @dev A withdrawal waits out a first loss, and is not lapsed by the wait.

@@ -229,7 +229,7 @@ contract AuditD1BridgeGoalFuzzTest is W5Bridge {
         if (homeEp.isDelivered(i)) return;
         (uint64 n, bytes32 snd) = _origin(i);
         bytes32 p = homeEp.payloadHashOf(i);
-        (bool refused, bool lifted) = rh.refusals(HOME, snd, n, p);
+        (bool refused, bool lifted) = rh.refusals(HOME, n, p);
         bool voided = rh.voided(p);
         uint256 q = rh.queued();
         if (!homeEp.deliver(i)) return;

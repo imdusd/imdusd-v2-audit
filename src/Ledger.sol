@@ -41,7 +41,9 @@ contract Ledger is LedgerBase, LedgerActions {
 
     function wire(address redeemer_, address liquidator_) external {
         if (msg.sender != wirer) revert Unauthorized();
-        if (redeemer != address(0)) revert AlreadyWired();
+        // wave 8b L11: one-shot whatever the first call names (as the house): both must be set, or a zero Redeemer left the
+        // flag clear and the wirer could replace the Liquidator after the seal
+        if (redeemer != address(0) || redeemer_ == address(0) || liquidator_ == address(0)) revert AlreadyWired();
         if (nft.ledger() != address(this)) revert Unauthorized(); // the NFT must be bound to this Ledger first
         redeemer = redeemer_;
         liquidator = liquidator_;

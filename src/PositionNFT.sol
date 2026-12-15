@@ -57,6 +57,10 @@ contract PositionNFT is ERC721, EIP712 {
     bytes32 public constant OPEN_TYPEHASH = keccak256(
         "OpenFor(address owner,bytes32 ilk,uint256 salt,int256 dCollateral,int256 dDebt,uint64 rate,bool viaAsset,uint256 maxUpfrontFee,address to,uint256 nonce,uint256 deadline,uint256 epoch)"
     );
+    /// @dev Wave 8b L12 (stated, no format change): BorrowFor / OpenFor name no liquidation-record version and no rate. A
+    /// signed borrow lands under whatever record and rate floor are stored WHEN IT IS RELAYED (the relayer picks the block):
+    /// it rebinds the position to the newest risk version (also one still inside its RISK_GRACE) and moves the whole debt to
+    /// a raised rate floor (PSM-1). Signers keep deadlines short and bump their nonce (`bumpNonce`) when a SET_RISK is queued.
     bytes32 public constant BORROW_TYPEHASH = keccak256(
         "BorrowFor(address owner,uint256 id,uint256 amount,address to,uint256 maxUpfrontFee,uint256 nonce,uint256 deadline,uint256 epoch)"
     );

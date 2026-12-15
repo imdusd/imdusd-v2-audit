@@ -160,7 +160,9 @@ interface IMintableBurnable {
 /// may batch them in one MultiSend; read the events to see what each did. A stranger can only run a verified packet or claim a
 /// due claim in front of the batch, so a batch about a packet carries both answers: its refusal (it has not run yet) and
 /// `cancelClaim` of its claim (it ran and queued). What needs the path PAUSED when it is queued (a SET_DELAY shortening D,
-/// a SET_PATH lowering inLimit, RESET_BREAKER) lands in a batch that carries `pause(eid)` before the queue.
+/// a SET_PATH lowering inLimit, RESET_BREAKER) lands in a batch that carries `pause(eid)` before the queue; at EXECUTE it
+/// needs the path paused without a break for REOPEN_GAP (`pausedSince`, wave 8b L14), so an act queued on an open path that
+/// becomes one of these after another change cannot land behind a pause made in the execute's own transaction.
 /// BULK CANCEL. A compromised DVN set signs any number of forged messages; cancelling them one by one
 /// costs the Safe a transaction per claim. A per-path cutoff (`breakers.cancelledFrom`, set by `tighten`, instant) cancels
 /// in O(1) every pending claim queued at or after it, and every claim queued later (checked at claim time). Nothing is
@@ -336,6 +338,11 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// @dev The Timelock operation ids queued for this bridge that change the path (recorded at queue): UNPAUSE reads only
     /// these, so its cost follows this path's own changes, not the Timelock's whole history (a review of the structure pass).
     mapping(uint32 eid => uint256[]) internal _pathOps;
+    /// @notice When the path was last paused from open (wave 8b L14): a lower, a shortening or a breaker reset lands only on a
+    /// path paused without a break for REOPEN_GAP.
+    mapping(uint32 eid => uint256) public pausedSince;
+    /// @dev The block an UNPAUSE (alone or in a BATCH) was queued at, by operation id (wave 8b L16).
+    mapping(uint256 id => uint256) internal _unpauseQueuedAt;
     mapping(uint32 eid => Limit) public outbound;
     mapping(uint32 eid => Limit) public inbound;
     mapping(uint32 eid => uint16) public feeBps;
@@ -351,10 +358,10 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     mapping(bytes32 payloadHash => bool) public voided;
     /// @dev Payload hashes an UNVOID lifted (a review before wave 5b): such a payload queues for D when it runs, never mints at once.
     mapping(bytes32 payloadHash => bool) internal unvoided;
-    /// @notice Payloads refused at one nonce by `refuse` (path, sender, nonce, payload hash), until UNREFUSE; one lifted queues
-    /// for D when it runs, never mints at once.
-    mapping(uint32 srcEid => mapping(bytes32 sender => mapping(uint64 nonce => mapping(bytes32 payloadHash => Refusal)))) public
-        refusals;
+    /// @notice Payloads refused at one nonce by `refuse` (path, nonce, payload hash), until UNREFUSE; one lifted queues for D
+    /// when it runs, never mints at once. Wave 8b L15: not keyed by sender (lzReceive runs only the path's peer, so a sender
+    /// level could only turn a mistyped refusal into a silent no-op); the sender stays in the calls and events.
+    mapping(uint32 srcEid => mapping(uint64 nonce => mapping(bytes32 payloadHash => Refusal))) public refusals;
     /// @notice The receive library still valid at the endpoint after a re-pin with grace, and the block it stops (audit wave 4).
     mapping(uint32 eid => address) internal receiveGraceLibrary;
     mapping(uint32 eid => uint256) internal receiveGraceUntil;
@@ -556,7 +563,7 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
         // a refused payload never executes (wave 4 M1), whatever the DVNs verify again: by its hash anywhere, or at this nonce
         bytes32 payloadHash = keccak256(abi.encodePacked(guid, message));
         if (voided[payloadHash]) revert PayloadVoided(payloadHash);
-        Refusal memory r = refusals[origin.srcEid][origin.sender][origin.nonce][payloadHash];
+        Refusal memory r = refusals[origin.srcEid][origin.nonce][payloadHash];
         if (r.refused) revert PayloadRefused(origin.srcEid, origin.nonce, payloadHash);
         uint256 amount = uint256(message.amountSD()) * CONVERSION;
         // A peer of ours never sends under MIN_AMOUNT, so a smaller message is forged: it reverts and consumes no nonce. This also
@@ -683,6 +690,7 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// A queued UNPAUSE of this path is withdrawn in the Timelock ([timelock.cancelAll(bridge), pause]; it lands only if
     /// the Safe executes it). Idempotent; never reverts.
     function pause(uint32 eid) external onlyGovernor {
+        if (!paused[eid]) pausedSince[eid] = block.timestamp;
         paused[eid] = true;
         emit Paused(eid, msg.sender);
     }
@@ -702,7 +710,7 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// Only the timelock's UNREFUSE lifts it (the payload then queues). One call per replayed nonce; once the honest twin has
     /// executed (its nonce can never run again), `voidPayload` of the hash refuses every other replay of it at once.
     function refuse(uint32 srcEid, bytes32 sender, uint64 nonce, bytes32 payloadHash) external onlyGovernor {
-        refusals[srcEid][sender][nonce][payloadHash].refused = true;
+        refusals[srcEid][nonce][payloadHash].refused = true;
         emit Refused(srcEid, sender, nonce, payloadHash);
     }
 
@@ -843,19 +851,37 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
     /// @dev At execute only (a review of the structure pass, the spacing the old single pending slot gave): an UNPAUSE, alone or in a BATCH, lands
     /// once its path's last change has stood REOPEN_GAP and while no live operation for this bridge would change the path.
     /// Read at execute, not at queue: an UNPAUSE queued as the change applies lands at its own ETA (48 h later), as before.
-    function _validateAtApply(uint256, bytes memory payload) internal view override {
+    /// Wave 8b L14: a SET_PATH lowering inLimit, a SET_DELAY shortening D and a RESET_BREAKER of a tripped path need the path
+    /// paused WITHOUT A BREAK for REOPEN_GAP at execute (a pause in the execute's own transaction no longer satisfies them).
+    /// Wave 8b L16: an UNPAUSE queued before a receive-library grace that ends after its queue block is refused.
+    function _validateAtApply(uint256 id, bytes memory payload) internal view override {
         _validate(payload);
         if (abi.decode(payload, (uint8)) == BATCH) {
             (, bytes[] memory items) = abi.decode(payload, (uint8, bytes[]));
-            for (uint256 i; i < items.length; ++i) {
-                if (abi.decode(items[i], (uint8)) != UNPAUSE) continue;
-                (, uint32 e) = abi.decode(items[i], (uint8, uint32));
-                _reopenSpacing(e);
-            }
-        } else if (abi.decode(payload, (uint8)) == UNPAUSE) {
-            (, uint32 e) = abi.decode(payload, (uint8, uint32));
-            _reopenSpacing(e);
+            for (uint256 i; i < items.length; ++i) _atApply(id, items[i]);
+        } else {
+            _atApply(id, payload);
         }
+    }
+
+    function _atApply(uint256 id, bytes memory item) private view {
+        uint8 kind = abi.decode(item, (uint8));
+        if (kind != UNPAUSE && kind != SET_PATH && kind != SET_DELAY && kind != RESET_BREAKER) return;
+        (, uint32 e) = abi.decode(item, (uint8, uint32));
+        bool held;
+        if (kind == UNPAUSE) {
+            if (_unpauseQueuedAt[id] < receiveGraceUntil[e]) revert GraceRunning(e, receiveGraceUntil[e]);
+            _reopenSpacing(e);
+        } else if (kind == SET_PATH) {
+            (,,,,, uint256 inLimit,,) = abi.decode(item, (uint8, uint32, bytes32, uint256, uint256, uint256, uint256, bytes));
+            held = inLimit < inbound[e].limit;
+        } else if (kind == SET_DELAY) {
+            (,,, uint256 delay,,) = abi.decode(item, (uint8, uint32, uint256, uint256, uint256, uint40));
+            held = delay < breakers[e].delay;
+        } else if (kind == RESET_BREAKER) {
+            held = breakers[e].tripped;
+        }
+        if (held && block.timestamp < pausedSince[e] + REOPEN_GAP) revert PathOpen(e);
     }
 
     function _reopenSpacing(uint32 eid) private view {
@@ -883,6 +909,7 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
 
     function _notePathOp(uint256 id, bytes memory item) private {
         uint8 kind = abi.decode(item, (uint8));
+        if (kind == UNPAUSE) _unpauseQueuedAt[id] = block.number; // wave 8b L16
         if (kind == SET_PATH || kind == SET_SEND_LIBRARY || kind == SET_RECEIVE_LIBRARY || kind == SET_DELAY || kind == RESET_BREAKER) {
             (, uint32 e) = abi.decode(item, (uint8, uint32));
             _pathOps[e].push(id);
@@ -1124,7 +1151,7 @@ contract ImdBridge is Governed, TransientReentrancyGuard {
         } else if (kind == UNREFUSE) {
             (, uint32 eid, bytes32 sender, uint64 nonce, bytes32 h) =
                 abi.decode(payload, (uint8, uint32, bytes32, uint64, bytes32));
-            refusals[eid][sender][nonce][h] = Refusal(false, true); // it runs as a claim (waits D), never at once
+            refusals[eid][nonce][h] = Refusal(false, true); // it runs as a claim (waits D), never at once
             emit Unrefused(eid, sender, nonce, h);
         } else if (kind == UNCANCEL) {
             (, uint32 eid, bytes32 guid) = abi.decode(payload, (uint8, uint32, bytes32));

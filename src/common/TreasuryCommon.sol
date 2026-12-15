@@ -106,11 +106,15 @@ abstract contract TreasuryCommon is Governed {
         (,,,, uint128 bad) = ledger.ilkState(ilk);
         uint256 amount = bad < token.balanceOf(address(this)) ? bad : token.balanceOf(address(this));
         if (amount == 0) return;
-        uint256 own = surplusOf[ilk];
-        uint256 fromSurplus = amount < own ? amount : own;
-        surplusOf[ilk] = own - fromSurplus;
+        // Wave 8b L7: the house Ledger takes at most its hub outstanding (the rest is cancelled booked interest), so the
+        // surplus and the event follow what was actually paid, as the sleeve's cover does (the core takes the whole amount).
+        uint256 before = token.balanceOf(address(this));
         ledger.cover(ilk, amount);
-        emit BadDebtCovered(ilk, fromSurplus, amount - fromSurplus);
+        uint256 paid = before - token.balanceOf(address(this));
+        uint256 own = surplusOf[ilk];
+        uint256 fromSurplus = paid < own ? paid : own;
+        surplusOf[ilk] = own - fromSurplus;
+        emit BadDebtCovered(ilk, fromSurplus, paid - fromSurplus);
     }
 
     /// @notice Burn `amount` of Treasury imdUSD against reserve-backed supply. Never while bad debt is booked: the same balance is

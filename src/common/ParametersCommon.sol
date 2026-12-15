@@ -83,7 +83,8 @@ abstract contract ParametersCommon is Governed {
     /// whether a partial repayment is allowed. So it is bounded in source, whatever the line, and a governed raise may at most
     /// double it (or lift it to DUST_STEP from below). Since the goal audit (GLP-3) the liquidation reads it from the versioned
     /// record (`LiqRisk.dust`): a raise reaches an open position's liquidation size only after RISK_GRACE; the repayment rule
-    /// (a partial repay may not leave less than dust) reads the stored value at once.
+    /// (a partial repay may not leave less than dust) reads min(stored, bound) dust (wave 8b L9: a repay is a repair), and a
+    /// borrow the stored value at once.
     uint256 public constant MAX_DUST = 5_000e18;
     uint256 public constant DUST_STEP = 100e18;
 
@@ -121,7 +122,8 @@ abstract contract ParametersCommon is Governed {
     /// it, is instant by the governor (`lowerCap`); raising goes through SET_CAP (48h), at most x2 of the cap in force when
     /// it applies, or up to the live `low` when that is higher (a cap below the market shelters nothing, so a mistaken
     /// one is lifted to the market in one 48h step); it is never removed once set. `lowerCap` refuses a cap below 1/100 of
-    /// the live `low` (a unit error: prices are per 1e18 RAW units, so an 8-decimal token reads ~1e10 x its per-token price).
+    /// the cap STANDING (a unit error: prices are per 1e18 RAW units, so an 8-decimal token reads ~1e10 x its per-token price;
+    /// goal audit GIA-1 / the structure pass: no price is read). With no cap standing any non-zero cap lands (wave 8b L13).
     uint8 public constant SET_CAP = 21;
     /// @notice Liquidation size (Aave v4 target health factor): a fungible type's liquidation repays only what
     /// brings the position back to `mat + targetBuffer[ilk]` (plus the dust rule), not the whole debt. 0 = close in full
@@ -288,8 +290,8 @@ abstract contract ParametersCommon is Governed {
         if (r.redeemDivisor == 0 || r.redeemDivisor > MAX_REDEEM_DIVISOR) revert OutOfBounds();
     }
     /// @dev The type's live `low` as the Pricer computes it (fresh median; min with a fresh spot that agrees within skew),
-    /// 0 while the median is stale, zero or unreadable. What SET_CAP may raise a cap to, and lowerCap's unit-error
-    /// floor. A reverting feed must not block the instant cap (read 0: the floor does not apply), as the Ledger's quote read
+    /// 0 while the median is stale, zero or unreadable. What SET_CAP may raise a cap to (lowerCap reads no price
+    /// since GIA-1; wave 8b L13). A reverting feed must not block the instant cap (read 0: the floor does not apply), as the Ledger's quote read
     /// tolerates one.
     function _liveLow(bytes32 ilk) internal view returns (uint256) {
         (IFeed median, IFeed spot) = _legs(ilk);

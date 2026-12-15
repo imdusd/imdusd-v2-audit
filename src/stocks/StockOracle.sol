@@ -81,8 +81,8 @@ interface IPulseGrace {
 /// most SMALL_STEP measured against the step base is released by `sync` itself. The step base is the multiplier recorded
 /// before the last change while that change is younger than STEP_SETTLE of open-market time, else the last recorded
 /// multiplier: quick small steps add up against the base and a large total still freezes. A larger step stays frozen until
-/// the Safe's forced release: `proposeForce` (governor) + 48 h + `forceRelease` (anyone), usable only while that freeze
-/// stands. THE PRICE NEVER USES A ROUND OLDER THAN THE LAST RECORDED CHANGE AS ITS LATEST (goal audit SMF-1): after any
+/// the Safe's forced release: `proposeForce` (governor) + 48 h + `forceRelease` (governor; wave 8b M1: the Safe's incident batch
+/// then needs no `cancelForce`, and no stranger re-prices a market the Safe refused), usable only while that freeze stands. THE PRICE NEVER USES A ROUND OLDER THAN THE LAST RECORDED CHANGE AS ITS LATEST (goal audit SMF-1): after any
 /// recorded change (released or forced) nothing prices until the feed prints a round after `syncedAt` (NotYet), so the latest
 /// answer is printed under the current multiplier and the price, min(a0, a1) <= a0, is never above the token's value at it,
 /// however many steps a stalled feed sits through (it is unpriced instead: the base moving on time alone no longer matters to
@@ -96,7 +96,8 @@ interface IPulseGrace {
 /// 4663: `updateMultiplier(m, at)` needs at >= now and overwrites a change still pending, `updateMultiplier(m)` sets
 /// at = now, so `effectiveAt` never moves back and is the time of the latest change once it has passed), `syncedAt`, and
 /// `heldAt`: `sync` called while a change is pending records the time instead of reverting (the keeper syncs every pass
-/// while frozen), which bounds a token whose `effectiveAt` cannot be read (then read as 0, never a freeze by itself).
+/// while frozen). An unreadable `effectiveAt` FAILS CLOSED (wave 8b L2: read as 0 it let B-unit rounds price after an
+/// unsynced A -> B -> A): the market reads frozen and `sync` only records `heldAt` until the getter answers again.
 /// `sync` never reverts on a readable settled multiplier (goal audit SMF-2: the step saturates instead of overflowing), so a
 /// freeze always reaches `pendingRelease` and the Safe's forced release.
 contract StockOracle is IOracle {
@@ -204,10 +205,11 @@ contract StockOracle is IOracle {
         (bool okR, uint256 reg) = _word(c.token, abi.encodeWithSignature("ACCESS_CONTROLLED_REGISTRY()"));
         (bool okM, uint256 m) = _word(c.token, abi.encodeWithSignature("uiMultiplier()"));
         (bool okT, uint256 tokenDec) = _word(c.token, abi.encodeWithSignature("decimals()"));
+        (bool okE,) = _word(c.token, abi.encodeWithSignature("effectiveAt()")); // wave 8b L2: read fail-closed
         (bool okL, uint256 loanDec) = _word(c.loanToken, abi.encodeWithSignature("decimals()"));
         (bool okF, uint256 feedDec) = _word(c.feed, abi.encodeWithSignature("decimals()"));
         if (
-            !okR || !okM || !okT || !okL || !okF || m == 0 || address(uint160(reg)).code.length == 0
+            !okR || !okM || !okT || !okE || !okL || !okF || m == 0 || address(uint160(reg)).code.length == 0
                 || c.calendar.code.length == 0 || c.morpho == address(0) || c.governor == address(0)
                 || tokenDec + feedDec > MORPHO_SCALE_DECIMALS + loanDec || loanDec > 36
         ) revert BadConfig();
@@ -277,15 +279,18 @@ contract StockOracle is IOracle {
     /// it records the time in `heldAt` and never reverts (SO-1: a return scheduled while the change is live must not keep
     /// the change unrecorded).
     function sync() external {
-        (bool ok, uint256 current,) = _settled();
+        (bool ok, uint256 current, uint256 at) = _settled();
         if (!ok) {
             heldAt = uint64(block.timestamp);
             return;
         }
         if (current == seenMultiplier) return;
         // the last recorded change has settled: the next step is measured from it (never while a freeze stands: the base
-        // stays the multiplier before the large step until the release)
-        if (!pendingRelease && calendar.openTime(syncedAt, block.timestamp) >= STEP_SETTLE) baseMultiplier = seenMultiplier;
+        // stays the multiplier before the large step until the release). Wave 8b L4: measured up to THIS change taking effect
+        // (`effectiveAt`), not up to this call, so a late sync cannot turn two quick steps into two settled ones.
+        if (!pendingRelease && calendar.openTime(syncedAt, at > syncedAt ? at : syncedAt) >= STEP_SETTLE) {
+            baseMultiplier = seenMultiplier;
+        }
         seenMultiplier = current;
         syncedAt = uint64(block.timestamp);
         uint256 base = baseMultiplier;
@@ -305,10 +310,12 @@ contract StockOracle is IOracle {
         emit MultiplierSeen(current, step, true);
     }
 
-    /// @notice Start the 48 h forced release of the freeze that stands now (governor).
-    function proposeForce() external {
+    /// @notice Start the 48 h forced release of freeze `id` (governor). Wave 8b L1: the call names the freeze the signers
+    /// reviewed, so a signed proposal landed after the multiplier moved again (a newer freeze) reverts `NoForce`.
+    function proposeForce(uint32 id) external {
         if (msg.sender != governor) revert NotGovernor();
         if (!pendingRelease) revert NotPending();
+        if (id != freezeId) revert NoForce();
         forceEta = uint64(block.timestamp + FORCE_DELAY);
         forceId = freezeId;
         emit ForceProposed(forceEta, freezeId);
@@ -320,12 +327,14 @@ contract StockOracle is IOracle {
         emit ForceCancelled();
     }
 
-    /// @notice Execute a proposed forced release (anyone, after 48 h, while the SAME freeze stands and the multiplier has
-    /// not moved again).
-    function forceRelease() external {
+    /// @notice Execute a proposed forced release (governor, after 48 h and within FORCE_EXPIRY, while the SAME freeze stands
+    /// and the multiplier has not moved again). Governor-only (wave 8b M1): like every Timelock execute, only the Safe lands it.
+    /// Wave 8b L1: it names the freeze `id` it releases (`NoForce` unless that freeze still stands).
+    function forceRelease(uint32 id) external {
+        if (msg.sender != governor) revert NotGovernor();
         if (!pendingRelease) revert NotPending();
         uint256 eta = forceEta;
-        if (eta == 0 || forceId != freezeId) revert NoForce();
+        if (eta == 0 || forceId != freezeId || id != freezeId) revert NoForce();
         if (block.timestamp < eta || block.timestamp > eta + FORCE_EXPIRY) revert TooEarly();
         (bool ok, uint256 current,) = _settled();
         if (!ok || current != seenMultiplier) revert MultiplierPending();
@@ -364,12 +373,12 @@ contract StockOracle is IOracle {
     }
 
     /// @dev (true, m, at) when no change is scheduled: `uiMultiplier() == newUIMultiplier() == m` and `effectiveAt() = at`
-    /// has passed (an unreadable `effectiveAt` reads 0: the sync records bound it, SO-1).
+    /// has passed. An unreadable `effectiveAt` is unsettled (wave 8b L2: fail closed, like every other issuer read).
     function _settled() private view returns (bool, uint256, uint256) {
         (bool ok1, uint256 current) = _word(token, abi.encodeWithSignature("uiMultiplier()"));
         (bool ok2, uint256 next) = _word(token, abi.encodeWithSignature("newUIMultiplier()"));
-        (, uint256 at) = _word(token, abi.encodeWithSignature("effectiveAt()"));
-        return (ok1 && ok2 && current == next && at <= block.timestamp, current, at);
+        (bool ok3, uint256 at) = _word(token, abi.encodeWithSignature("effectiveAt()"));
+        return (ok1 && ok2 && ok3 && current == next && at <= block.timestamp, current, at);
     }
 
     /// @dev True unless the call succeeds and returns false.

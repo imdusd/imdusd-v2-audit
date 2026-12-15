@@ -28,8 +28,11 @@ import {IBackstop, IBackstopOracle} from "../backstop/IBackstop.sol";
 /// converts from the start of day D+2). Until then it bears no gains or losses and buys nothing; it may be cancelled.
 /// Withdrawals are a 7-day queue; queued shares keep taking gains and losses until paid. A flash loan can therefore
 /// neither fund a bid nor take part in one. Nothing in the sleeve depends on who holds shares at the moment of a bid.
-/// A matured request may be paid only within CLAIM_WINDOW (2 days) after its 7 days; after that it must be re-queued, so
-/// no holder keeps a standing instant exit.
+/// A matured request may be paid only within CLAIM_WINDOW (2 days) after its 7 days; after that it must be re-queued.
+/// EXCEPTION (house edge sleeve, wave 8b L8): a request held by a first-loss wait stays payable until
+/// CLAIM_WINDOW after the CHAIN of waits ends, and waits that start less than CLAIM_WINDOW after the last one ended join the
+/// chain, so a run of short waits keeps every request matured since the chain began payable for as long as it lasts. Each
+/// wait needs a real booked edge loss; an exit is pro rata and net of what is booked.
 ///
 /// STREAMED ARRIVALS. imdUSD that arrives without a deposit (donations) joins a 7-day linear stream
 /// (SavingsVault's rule), so no arrival can move the share price inside a block. Collateral sent outside a bid is not

@@ -136,7 +136,7 @@ contract PanelParamsTest is System {
     }
 
     /// An honest softening of a pending raise (160% pending, then 150%) used to bind 150% at once for v0 positions. It
-    /// now binds no earlier than the raise it softens, and the superseded 160% never binds for v0 positions.
+    /// now binds no earlier than the raise it softens (the superseded 160% binds at its own bindAt: wave 8b M2).
     function test_panelM10_honestSofteningKeepsTheGrace() public {
         _adjust(bob, 100e18, 50_000e18);
         _adjust(alice, 10e18, 13_750e18); // ~145%
@@ -148,10 +148,11 @@ contract PanelParamsTest is System {
         vm.prank(bob);
         vm.expectRevert(LiquidatorCommon.Healthy.selector);
         liquidator.liquidate(_pid(ETH, alice));
-        // At v1's old bindAt the superseded 160% does not bind for v0 positions.
+        // At v1's bindAt the 160% binds for v0 positions: it had its full RISK_GRACE (wave 8b M2: no stored bindAt moves,
+        // since postponing a pending MIXED version also postponed its relief).
         vm.warp(v1Bind + 1);
         (mat,) = params.liqRisk(ETH, 0);
-        assertEq(mat, 1.4e18, "the softened raise never binds on its own");
+        assertEq(mat, 1.6e18, "the raise binds at its own bindAt, after its full grace");
         // A full grace after the softening: 150%.
         _skip(2 days);
         (mat,) = params.liqRisk(ETH, 0);

@@ -80,7 +80,7 @@ abstract contract RefuseBridge is W5Bridge {
     }
 
     function _refused(P memory p) internal view returns (bool r, bool lifted) {
-        return rh.refusals(HOME, _sender(), p.n, _h(p));
+        return rh.refusals(HOME, p.n, _h(p));
     }
 
     /// @dev The key ImdBridge queues a message at nonce `n` under.

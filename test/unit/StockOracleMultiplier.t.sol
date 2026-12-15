@@ -97,12 +97,28 @@ contract StockOracleMultiplierTest is StockOracleBase {
         o.sync();
         assertTrue(o.pendingRelease(), "two quick steps: 1.2% from the base, the strict rule");
         assertEq(o.baseMultiplier(), 1e18);
-        // oS records the second step a day of open-market time after the first: measured from it, small
+        // oS records the second step a day of open-market time after the first. Wave 8b L4: the settle is measured up to the
+        // CHANGE (1 h after the first), not to the late sync, so it is still 1.2% from the base and freezes (the old
+        // assertion, released as 0.6% from a settled change, pinned the defect)
         _at(tueOpen + 10 minutes);
         oS.sync();
-        assertFalse(oS.pendingRelease(), "0.6% from a settled change");
-        assertEq(oS.baseMultiplier(), 1.006e18);
+        assertTrue(oS.pendingRelease(), "a late sync does not settle a change made 1 h after the last");
+        assertEq(oS.baseMultiplier(), 1e18);
         assertEq(oS.seenMultiplier(), 1.012e18);
+    }
+
+    /// A change made a full day of open-market time after the last one is measured from it (the base moves; wave 8b L4 keeps
+    /// this: the settle runs to the new change's effectiveAt).
+    function test_O8_aChangeADayLaterIsMeasuredFromTheSettledOne() public {
+        _at(monOpen + 10 minutes);
+        _schedule(1.006e18, 0);
+        o.sync();
+        _at(tueOpen + 10 minutes);
+        _schedule(1.012e18, 0);
+        o.sync();
+        assertFalse(o.pendingRelease(), "0.6% from a settled change");
+        assertEq(o.baseMultiplier(), 1.006e18);
+        assertEq(o.seenMultiplier(), 1.012e18);
     }
 
     /// Open-market time, not wall time: a weekend does not settle a change.
@@ -138,28 +154,44 @@ contract StockOracleMultiplierTest is StockOracleBase {
             _at(t);
             _unpriced(o, StockOracle.Frozen.selector);
         }
-        // only the governor starts the forced release, and it takes 48 h
+        // only the governor starts the forced release, and it takes 48 h; only the governor lands it (wave 8b M1)
+        _fz = o.freezeId();
         vm.expectRevert(StockOracle.NotGovernor.selector);
-        o.proposeForce();
+        o.proposeForce(_fz);
+        _fz = o.freezeId();
+        vm.expectRevert(StockOracle.NotGovernor.selector);
+        o.forceRelease(_fz);
+        _fz = o.freezeId();
         vm.expectRevert(StockOracle.NoForce.selector);
-        o.forceRelease();
-        _at(wedStart + 13 hours + 30 minutes);
         vm.prank(governor);
-        o.proposeForce();
+        o.forceRelease(_fz);
+        _at(wedStart + 13 hours + 30 minutes);
+        _fz = o.freezeId();
+        vm.prank(governor);
+        o.proposeForce(_fz);
         uint256 eta = o.forceEta();
         assertEq(eta, vm.getBlockTimestamp() + 48 hours);
         _at(eta - 1);
+        _fz = o.freezeId();
         vm.expectRevert(StockOracle.TooEarly.selector);
-        o.forceRelease();
+        vm.prank(governor);
+        o.forceRelease(_fz);
         _unpriced(o, StockOracle.Frozen.selector);
         _at(eta); // Fri 09:30 New York
+        _fz = o.freezeId();
         vm.prank(stranger);
-        o.forceRelease();
+        vm.expectRevert(StockOracle.NotGovernor.selector);
+        o.forceRelease(_fz); // wave 8b M1: a stranger cannot land the Safe's proposal
+        _fz = o.freezeId();
+        vm.prank(governor);
+        o.forceRelease(_fz);
         assertFalse(o.pendingRelease());
         assertFalse(o.frozen());
         assertEq(o.baseMultiplier(), 10e18);
+        _fz = o.freezeId();
         vm.expectRevert(StockOracle.NotPending.selector);
-        o.forceRelease();
+        vm.prank(governor);
+        o.forceRelease(_fz);
         // priced again by the S rule: the stale-leg round is long gone
         _print(eta + 1 minutes, P);
         _print(eta + 2 minutes, P);
@@ -167,38 +199,52 @@ contract StockOracleMultiplierTest is StockOracleBase {
     }
 
     function test_O8_force_onlyWhilePending_cancellable_expires_boundToOneFreeze() public {
+        _fz = o.freezeId();
         vm.prank(governor);
         vm.expectRevert(StockOracle.NotPending.selector);
-        o.proposeForce(); // nothing to release: the governor has no input
+        o.proposeForce(_fz); // nothing to release: the governor has no input
+        _fz = o.freezeId();
         vm.expectRevert(StockOracle.NotPending.selector);
-        o.forceRelease();
+        vm.prank(governor);
+        o.forceRelease(_fz);
         _split10();
+        _fz = o.freezeId();
         vm.prank(governor);
-        o.proposeForce();
+        o.proposeForce(_fz);
         // a cancelled proposal cannot run
         vm.expectRevert(StockOracle.NotGovernor.selector);
         o.cancelForce();
         vm.prank(governor);
         o.cancelForce();
         _at(vm.getBlockTimestamp() + 48 hours);
+        _fz = o.freezeId();
         vm.expectRevert(StockOracle.NoForce.selector);
-        o.forceRelease();
+        vm.prank(governor);
+        o.forceRelease(_fz);
         // an expired one cannot run
+        _fz = o.freezeId();
         vm.prank(governor);
-        o.proposeForce();
+        o.proposeForce(_fz);
         _at(vm.getBlockTimestamp() + 48 hours + 14 days + 1);
+        _fz = o.freezeId();
         vm.expectRevert(StockOracle.TooEarly.selector);
-        o.forceRelease();
-        // a proposal for one freeze does not release the next: the multiplier moves again before it runs
         vm.prank(governor);
-        o.proposeForce();
+        o.forceRelease(_fz);
+        // a proposal for one freeze does not release the next: the multiplier moves again before it runs
+        _fz = o.freezeId();
+        vm.prank(governor);
+        o.proposeForce(_fz);
         _schedule(20e18, 0);
         _at(vm.getBlockTimestamp() + 48 hours);
+        _fz = o.freezeId();
         vm.expectRevert(StockOracle.MultiplierPending.selector);
-        o.forceRelease(); // the new multiplier is not recorded
+        vm.prank(governor);
+        o.forceRelease(_fz); // the new multiplier is not recorded
         o.sync();
+        _fz = o.freezeId();
         vm.expectRevert(StockOracle.NoForce.selector);
-        o.forceRelease(); // and once recorded it is another freeze
+        vm.prank(governor);
+        o.forceRelease(_fz); // and once recorded it is another freeze
         assertTrue(o.pendingRelease());
     }
 
@@ -218,8 +264,9 @@ contract StockOracleMultiplierTest is StockOracleBase {
         o.sync();
         assertTrue(o.pendingRelease());
         uint32 id = o.freezeId();
+        _fz = o.freezeId();
         vm.prank(governor);
-        o.proposeForce();
+        o.proposeForce(_fz);
         // a second change while pending: still pending, the base kept, a new freeze (the proposal no longer applies)
         _at(monOpen + 1 hours);
         _schedule(0.1001e18, 0);
@@ -228,8 +275,10 @@ contract StockOracleMultiplierTest is StockOracleBase {
         assertEq(o.baseMultiplier(), 1e18);
         assertTrue(o.pendingRelease());
         _at(vm.getBlockTimestamp() + 48 hours);
+        _fz = o.freezeId();
         vm.expectRevert(StockOracle.NoForce.selector);
-        o.forceRelease();
+        vm.prank(governor);
+        o.forceRelease(_fz);
     }
 
     /// A multiplier of zero and back: sync never reverts, so the freeze always has an exit (the governor's).
@@ -238,10 +287,13 @@ contract StockOracleMultiplierTest is StockOracleBase {
         _schedule(0, 0);
         o.sync();
         assertTrue(o.pendingRelease());
+        _fz = o.freezeId();
         vm.prank(governor);
-        o.proposeForce();
+        o.proposeForce(_fz);
         _at(vm.getBlockTimestamp() + 48 hours);
-        o.forceRelease();
+        _fz = o.freezeId();
+        vm.prank(governor);
+        o.forceRelease(_fz);
         assertEq(o.baseMultiplier(), 0);
         _schedule(1e18, 0);
         o.sync(); // from a base of 0: a step with no bound, not a division by zero
@@ -267,10 +319,13 @@ contract StockOracleMultiplierTest is StockOracleBase {
             } else if (act == 3) {
                 feed.pushAt(P + int256((r >> 16) % 3e8), vm.getBlockTimestamp());
             } else if (act == 4) {
+                _fz = o.freezeId();
                 vm.prank(governor);
-                try o.proposeForce() {} catch {}
+                try o.proposeForce(_fz) {} catch {}
             } else {
-                try o.forceRelease() {
+                _fz = o.freezeId();
+                vm.prank(governor);
+                try o.forceRelease(_fz) {
                     assertTrue(wasPending);
                 } catch {}
             }
@@ -349,8 +404,9 @@ contract StockOracleMultiplierTest is StockOracleBase {
         _at(monOpen + 10 minutes);
         bytes32 slot0 = vm.load(address(o), bytes32(0));
         vm.startPrank(governor);
+        _fz = o.freezeId();
         vm.expectRevert(StockOracle.NotPending.selector);
-        o.proposeForce();
+        o.proposeForce(_fz);
         o.cancelForce();
         vm.stopPrank();
         assertEq(vm.load(address(o), bytes32(0)), slot0);

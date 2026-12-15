@@ -17,6 +17,8 @@ O = 'src/stocks/StockOracle.sol'
 C = 'src/stocks/MarketCalendar2.sol'
 U = 'test/unit/StockOracle.t.sol'
 MU = 'test/unit/StockOracleMultiplier.t.sol'
+W1 = 'test/unit/W8bL1.t.sol'
+W2 = 'test/unit/W8bL2.t.sol'
 K = 'test/unit/MarketCalendar2.t.sol'
 RP = 'test/unit/StockOracleReplay.t.sol'
 FK = 'test/fork/StockOracle.fork.t.sol'
@@ -52,7 +54,9 @@ FM = 'test/fork/StockMultiplier.fork.t.sol'
 FLOOR = '            if (s < floor) s = floor;\n'
 JUMPL = 'if ((a0 > a1 ? a0 - a1 : a1 - a0) * BPS > a1 * JUMP) revert Jump();'
 MIN = 'return (a0 < a1 ? a0 : a1) * SCALE;'
-SETTLE = 'if (!pendingRelease && calendar.openTime(syncedAt, block.timestamp) >= STEP_SETTLE) baseMultiplier = seenMultiplier;'
+SETTLE = '''if (!pendingRelease && calendar.openTime(syncedAt, at > syncedAt ? at : syncedAt) >= STEP_SETTLE) {
+            baseMultiplier = seenMultiplier;
+        }'''
 MUTANTS = [
     # (property, file, old, new, test file, test name)  -- Design S
     ('R2 zero answer priced', O, LATEST_BAD, LATEST_BAD.replace('answer <= 0 || uint256(answer) < MIN_ANSWER', 'answer < 0'), U, 'test_R2_badLatestAnswerReverts'),
@@ -150,13 +154,17 @@ MUTANTS = [
     ('O8 a scheduled change is not frozen', O, 'issuerHold() || !ok || current != seenMultiplier, at);', 'issuerHold() || current != seenMultiplier, at);', MU, 'test_O8_dividendStep_frozenFromScheduleToSync_thenPricedUnchanged'),
     ('O8 a step just above small released', O, 'if (!pendingRelease && step <= SMALL_STEP) {', 'if (!pendingRelease && step <= SMALL_STEP + 1) {', MU, 'test_O8_stepJustAboveSmallIsStrict'),
     ('O8 small steps never add up', O, SETTLE, 'if (!pendingRelease) baseMultiplier = seenMultiplier;', MU, 'test_O8_smallStepsAddUpUntilTheLastOneSettles'),
-    ('O8 the base never moves on a settled change', O, SETTLE, '', MU, 'test_O8_smallStepsAddUpUntilTheLastOneSettles'),
-    ('O8 settle in wall time', O, SETTLE, SETTLE.replace('calendar.openTime(syncedAt, block.timestamp)', '(block.timestamp - syncedAt)'), MU, 'test_O8_aWeekendDoesNotSettleAChange'),
+    ('O8 the base never moves on a settled change', O, SETTLE, '', MU, 'test_O8_aChangeADayLaterIsMeasuredFromTheSettledOne'),
+    ('O8 settle in wall time', O, SETTLE, SETTLE.replace('calendar.openTime(syncedAt, at > syncedAt ? at : syncedAt)', '(at > syncedAt ? at - syncedAt : 0)'), MU, 'test_O8_aWeekendDoesNotSettleAChange'),
+    ('W8b L4 settle measured to the call', O, SETTLE, SETTLE.replace('at > syncedAt ? at : syncedAt)', 'block.timestamp)'), MU, 'test_O8_smallStepsAddUpUntilTheLastOneSettles'),
     ('O8e force before 48 h', O, 'if (block.timestamp < eta || block.timestamp > eta + FORCE_EXPIRY) revert TooEarly();', 'if (block.timestamp > eta + FORCE_EXPIRY) revert TooEarly();', MU, 'test_O8_split_frozenUntilThe48hForcedRelease'),
     ('O8e force never expires', O, 'if (block.timestamp < eta || block.timestamp > eta + FORCE_EXPIRY) revert TooEarly();', 'if (block.timestamp < eta) revert TooEarly();', MU, 'test_O8_force_onlyWhilePending_cancellable_expires_boundToOneFreeze'),
-    ('O8e force not bound to the freeze', O, 'if (eta == 0 || forceId != freezeId) revert NoForce();', 'if (eta == 0) revert NoForce();', MU, 'test_O8_force_onlyWhilePending_cancellable_expires_boundToOneFreeze'),
-    ('O8e anyone proposes', O, """    function proposeForce() external {
-        if (msg.sender != governor) revert NotGovernor();""", '    function proposeForce() external {', MU, 'test_O8_split_frozenUntilThe48hForcedRelease'),
+    ('O8e force not bound to the freeze', O, 'if (eta == 0 || forceId != freezeId || id != freezeId) revert NoForce();', 'if (eta == 0 || id != freezeId) revert NoForce();', MU, 'test_O8_force_onlyWhilePending_cancellable_expires_boundToOneFreeze'),
+    ('W8b L1 proposal names no freeze', O, '        if (id != freezeId) revert NoForce();\n        forceEta', '        forceEta', W1, 'test_heldProposeForceDoesNotLandOnTheNextFreeze'),
+    ('W8b L1 release names no freeze', O, 'if (eta == 0 || forceId != freezeId || id != freezeId) revert NoForce();', 'if (eta == 0 || forceId != freezeId) revert NoForce();', W1, 'test_releaseNamesItsFreeze'),
+    ('W8b L2 unreadable effectiveAt fails open', O, 'return (ok1 && ok2 && ok3 && current == next', 'return (ok1 && ok2 && current == next', W2, 'test_unreadableEffectiveAtFailsClosed'),
+    ('O8e anyone proposes', O, """    function proposeForce(uint32 id) external {
+        if (msg.sender != governor) revert NotGovernor();""", '    function proposeForce(uint32 id) external {', MU, 'test_O8_split_frozenUntilThe48hForcedRelease'),
     ('O8e the base stays after a release', O, '        baseMultiplier = current;\n        emit Released();', '        emit Released();', MU, 'test_O8_split_frozenUntilThe48hForcedRelease'),
     ('O8e a second change keeps the old proposal', O, '        ++freezeId; // a forced', '        // a forced', MU, 'test_O8_reverseSplitAndSecondChangeWhilePending'),
     ('O9 Morpho blocked is not a hold', O, """            || _flag(registry, abi.encodeWithSignature("isBlocked(address)", morpho));""", ';', MU, 'test_O9_everyIssuerHoldIsUnpriced'),

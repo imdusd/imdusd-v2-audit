@@ -35,16 +35,18 @@ ROWS = [
     # EQUIVALENT, not a row: wave-6 D1's re-read (`rest = bad - covered` instead) differs only by bad debt the cover
     # CANCELLED, which happens only when the cover reached the hub outstanding; collectable() is then 0 and L5 caps the
     # in-kind rest to it either way (the L5 row below is the binding line).
-    ("J0 a held, refused token is skipped", HB, "            if (!ok || low == 0) {\n                if (_stillRetired(t)", "            if (!ok && low != 0) continue;\n            if (!ok || low == 0) {\n                if (_stillRetired(t)", 'test_pushedProofSkipsTheInKindFirstLoss'),
+    ("J0 a held, refused token is skipped", HB, "            if (!ok || low == 0) {\n                uint256 ref", "            if (!ok && low != 0) continue;\n            if (!ok || low == 0) {\n                uint256 ref", 'test_pushedProofSkipsTheInKindFirstLoss'),
     ("HEFL-2 an unpriced held token is skipped", HB, "                revert FirstLossOwed();\n            }", "                continue;\n            }", 'test_HEFL2_unpricedWaitsUntilRetired|testFuzz_HEFL2_waitSurvivesAStaleLeg|test_deadFeedWaitsUnlessRetired'),
-    ("HEFL-2 a retired token still waits", HB, "                if (_stillRetired(t) || Math.mulDiv(c, lastHigh[t], 1e18) < DUST_VALUE) continue;", "                if (Math.mulDiv(c, lastHigh[t], 1e18) < DUST_VALUE) continue;", 'test_HEFL2_unpricedWaitsUntilRetired'),
-    ("HEFL-2 dust waits too", HB, "                if (_stillRetired(t) || Math.mulDiv(c, lastHigh[t], 1e18) < DUST_VALUE) continue;", "                if (_stillRetired(t)) continue;", 'test_HEFL2_dustIsSkipped'),
+    ("HEFL-2 a retired token still waits", HB, "                if (_stillRetired(t) || Math.mulDiv(c, ref, 1e18) < DUST_VALUE) continue;", "                if (Math.mulDiv(c, ref, 1e18) < DUST_VALUE) continue;", 'test_HEFL2_unpricedWaitsUntilRetired'),
+    ("HEFL-2 dust waits too", HB, "                if (_stillRetired(t) || Math.mulDiv(c, ref, 1e18) < DUST_VALUE) continue;", "                if (_stillRetired(t)) continue;", 'test_HEFL2_dustIsSkipped'),
     ("CBS-2 house dust reference refreshed only when a bucket converts", BC, "            if (good && high != 0) lastHigh[tokens[i]] = high;\n        }\n        uint256 h = openHead;", "            if (good && high != 0 && openHead != openDays.length && openDays[openHead] + 2 <= today) lastHigh[tokens[i]] = high;\n        }\n        uint256 h = openHead;", 'test_CBS2_depositRefreshesLastHigh'),
     ("in kind rounds the give down", HB, "uint256 give = Math.mulDiv(rest, 1e18, low, Math.Rounding.Ceil);", "uint256 give = Math.mulDiv(rest, 1e18, low);", 'test_inKindCoversTheRestAtTheLowAndStopsOncePaid'),
     ("in kind keeps the books' collateral", HB, "            coll[t] = c - give;\n", "", 'invariant_claimsEqualAssets'),
     ("in kind pays every token in full", HB, "            rest = value < rest ? rest - value : 0;", "            value;", 'test_inKindCoversTheRestAtTheLowAndStopsOncePaid'),
     ("the cover spends nothing from the books", HB, "            tracked -= covered;\n            emit BadDebtCovered", "            emit BadDebtCovered", 'invariant_claimsEqualAssets|testFuzz_B7_reportLossWaterfall'),
     ("the cover reaches under the floor", HB, "        uint256 amount = Math.min(bad, room);", "        uint256 amount = Math.min(bad, a); room;", 'test_coverStopsAtTheFloor'),
+    ("W8b L5 refused-priced dust judged at the stale lastHigh", HB, "uint256 ref = high > lastHigh[t] ? high : lastHigh[t];", "uint256 ref = lastHigh[t];", 'test_refusedPricedHoldingJudgedAtLivePriceWaits'),
+    ("W8b L6 netVested nets the whole owed loss", HB, "        return owed < c ? owed : c;", "        return owed;", 'test_netVestedNetsWhatACoverBurns'),
     ("M2 netVested does not net the owed loss", HB, "        a -= Math.min(owed, a - f);", "        owed;", 'test_M2_conversionNetsBookedBadDebt'),
     ("owedBadDebt counts a disabled type", HB, "            if (!ilks[ilk].on) continue; // a disabled type's losses", "            // a disabled type's losses", 'test_M2_disabledTypeNotNetted'),
     ("convert prices new money over an owed loss", BC, '        if (!ok || _lossBlocks()) return;', '        if (!ok) return;', 'test_RD_recapEatenByResidualBadDebt|test_V3_recapIntoAnOpenHole'),

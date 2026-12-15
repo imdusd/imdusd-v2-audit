@@ -118,10 +118,10 @@ ROWS = [
     # The structure pass: the two refusals and their lifts; the C14 rows above kept.
     ("REFUSE: a refused payload executes", S, "        if (r.refused) revert PayloadRefused(origin.srcEid, origin.nonce, payloadHash);\n", "",
      "invariant_A_refusedNeverRuns|testFuzz_A_refusedNeverRuns|testFuzz_A_replayRefusedHonestTwinRuns|testFuzz_B_honestArrivesAtAnOccupiedNonce"),
-    ("REFUSE: refuse is by hash only (another nonce's replay refused too)", S, "Refusal memory r = refusals[origin.srcEid][origin.sender][origin.nonce][payloadHash];",
-     "Refusal memory r = refusals[origin.srcEid][origin.sender][0][payloadHash];",
+    ("REFUSE: refuse is by hash only (another nonce's replay refused too)", S, "Refusal memory r = refusals[origin.srcEid][origin.nonce][payloadHash];",
+     "Refusal memory r = refusals[origin.srcEid][0][payloadHash];",
      "invariant_A_refusedNeverRuns|testFuzz_A_refusedNeverRuns|test_A_refuseNamesExactlyOnePayload"),
-    ("REFUSE: refuse records nothing", S, "        refusals[srcEid][sender][nonce][payloadHash].refused = true;\n", "",
+    ("REFUSE: refuse records nothing", S, "        refusals[srcEid][nonce][payloadHash].refused = true;\n", "",
      "testFuzz_A_refusedNeverRuns|test_E_authority|invariant_F_liftFreesOnlyItsOwn"),
     ("REFUSE: anyone refuses", S, "    function refuse(uint32 srcEid, bytes32 sender, uint64 nonce, bytes32 payloadHash) external onlyGovernor {",
      "    function refuse(uint32 srcEid, bytes32 sender, uint64 nonce, bytes32 payloadHash) external {", "test_E_authority"),
@@ -131,10 +131,10 @@ ROWS = [
      "invariant_D_liftedAlwaysQueues|testFuzz_D_liftedAlwaysQueues|testFuzz_F_liftFreesOnlyItsOwn"),
     ("REFUSE D: an unvoided payload mints at once", S, "|| unvoided[payloadHash]) {", ") {",
      "invariant_D_liftedAlwaysQueues|testFuzz_D_liftedAlwaysQueues|test_D_lateReplaysOfAnUnvoidedPayloadQueue"),
-    ("REFUSE D: UNREFUSE does not mark the payload to queue", S, "refusals[eid][sender][nonce][h] = Refusal(false, true);", "refusals[eid][sender][nonce][h] = Refusal(false, false);",
+    ("REFUSE D: UNREFUSE does not mark the payload to queue", S, "refusals[eid][nonce][h] = Refusal(false, true);", "refusals[eid][nonce][h] = Refusal(false, false);",
      "invariant_D_liftedAlwaysQueues|testFuzz_D_liftedAlwaysQueues|test_D_unneededUnrefusalOnlyTightens"),
-    ("REFUSE F: UNREFUSE also frees the next nonce", S, "refusals[eid][sender][nonce][h] = Refusal(false, true);",
-     "refusals[eid][sender][nonce][h] = Refusal(false, true); refusals[eid][sender][nonce + 1][h].refused = false;",
+    ("REFUSE F: UNREFUSE also frees the next nonce", S, "refusals[eid][nonce][h] = Refusal(false, true);",
+     "refusals[eid][nonce][h] = Refusal(false, true); refusals[eid][nonce + 1][h].refused = false;",
      "invariant_F_liftFreesOnlyItsOwn|testFuzz_F_liftFreesOnlyItsOwn"),
     ("REFUSE F: UNREFUSE also lifts the void", S, "            emit Unrefused(eid, sender, nonce, h);\n", "            emit Unrefused(eid, sender, nonce, h);\n            voided[h] = false;\n",
      "invariant_F_liftFreesOnlyItsOwn|testFuzz_F_liftFreesOnlyItsOwn"),
@@ -149,9 +149,19 @@ ROWS = [
      "testFuzz_E_incidentBatchLands|test_noInstantReset"),
     ("W5 L3 kept: RESET_BREAKER accepted on an open path", S, "            if (!paused[eid]) revert PathOpen(eid);\n        } else if (kind == SET_DELAY) {", "        } else if (kind == SET_DELAY) {",
      "test_resetOnAnOpenPathRefused|test_honestClaimResumesAfterTimelockedReset"),
+    # Wave 8b L14-L17 (panel 4)
+    ("W8b L14 a pause in the execute's own transaction satisfies a lower / shortening", S,
+     "        if (held && block.timestamp < pausedSince[e] + REOPEN_GAP) revert PathOpen(e);\n", "",
+     "test_inboundLowerKeepsPathClosed96h|test_claimQueuedOpenNotFreedByAOneBlockPause"),
+    ("W8b L16 an UNPAUSE queued before the grace lands as it ends", S,
+     "            if (_unpauseQueuedAt[id] < receiveGraceUntil[e]) revert GraceRunning(e, receiveGraceUntil[e]);\n", "",
+     "test_unpauseQueuedBeforePin_doesNotLandAsGraceEnds|test_unpauseRefusedWhileTheOldLibraryVerifies"),
+    ("W8b L17 the path check reads neither tripped nor feeBps", P,
+     '        require(!tripped, "simulated: queue breaker not tripped");\n        require(b.feeBps(eid) == 0, "simulated: no bridge fee (LzPaths states none)");\n',
+     "", "test_checkRefusesATrippedPathWithAFee"),
 ]
 SUITES = ("{test/unit/{AuditW5Bridge*,AuditW5SetBridge,AuditD1Bridge*,AuditW4Bridge*,AuditW6Bridge*,AuditW6JudgeBridge*,AuditW7JudgeBridge,"
-          "Bridge*,W8Bridge*,LzPaths,LzAggregate,ThreePaths},test/invariant/Bridge*}.t.sol")
+          "Bridge*,W8Bridge*,W8bL14,W8bL14b,W8bL15,W8bL16,W8bL17,LzPaths,LzAggregate,ThreePaths},test/invariant/Bridge*}.t.sol")
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import mutlib  # the shared runner: a harness error is an ERROR (exit 1), never a kill; killed = a named test failed

@@ -113,10 +113,13 @@ contract AuditGoalStocksTest is StockOracleBase {
         _schedule(10e18, 0);
         o.sync();
         assertTrue(o.pendingRelease());
+        _fz = o.freezeId();
         vm.prank(governor);
-        o.proposeForce();
+        o.proposeForce(_fz);
         _at(o.forceEta()); // Mon 06:00 New York
-        o.forceRelease();
+        _fz = o.freezeId();
+        vm.prank(governor);
+        o.forceRelease(_fz);
         _at(monOpen + 1 minutes);
         _unpriced(o, StockOracle.NotYet.selector); // Friday's old-unit rounds
         _print(monOpen + 2 minutes, 10 * P);
@@ -183,10 +186,13 @@ contract AuditGoalStocksTest is StockOracleBase {
         (bool ok,) = address(o).call(abi.encodeCall(StockOracle.sync, ()));
         assertTrue(ok, "P3: sync never reverts");
         assertTrue(o.pendingRelease());
+        _fz = o.freezeId();
         vm.prank(governor);
-        o.proposeForce();
+        o.proposeForce(_fz);
         _at(o.forceEta());
-        o.forceRelease();
+        _fz = o.freezeId();
+        vm.prank(governor);
+        o.forceRelease(_fz);
         assertEq(o.baseMultiplier(), type(uint256).max / 1e17);
         // and back down from the huge base: still no overflow
         _schedule(1e18, 0);
@@ -200,10 +206,13 @@ contract AuditGoalStocksTest is StockOracleBase {
         _schedule(m1, 0);
         o.sync();
         if (o.pendingRelease()) {
+            _fz = o.freezeId();
             vm.prank(governor);
-            o.proposeForce();
+            o.proposeForce(_fz);
             _at(o.forceEta());
-            o.forceRelease();
+            _fz = o.freezeId();
+            vm.prank(governor);
+            o.forceRelease(_fz);
         }
         _schedule(m2, 0);
         o.sync(); // never reverts
@@ -297,12 +306,18 @@ contract AuditGoalStocksTest is StockOracleBase {
                 try oS.sync() {} catch {}
             } else if (act == 7) {
                 vm.startPrank(governor);
-                try o.proposeForce() {} catch {}
-                try oS.proposeForce() {} catch {}
+                _fz = o.freezeId();
+                try o.proposeForce(_fz) {} catch {}
+                _fz = oS.freezeId();
+                try oS.proposeForce(_fz) {} catch {}
                 vm.stopPrank();
             } else {
-                try o.forceRelease() {} catch {}
-                try oS.forceRelease() {} catch {}
+                _fz = o.freezeId();
+                vm.prank(governor);
+                try o.forceRelease(_fz) {} catch {}
+                _fz = oS.freezeId();
+                vm.prank(governor);
+                try oS.forceRelease(_fz) {} catch {}
             }
             _check(o);
             _check(oS);

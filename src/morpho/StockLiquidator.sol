@@ -27,6 +27,11 @@ import {IMorphoLender} from "./IMorphoLender.sol";
 /// inclusion) and the allowance is cut in the same proportion (rounded down), so the maximum price is unchanged while a
 /// stranger's liquidation in front (1 wei is enough) can no longer make the whole-collateral seize that realises bad debt
 /// revert: the backstop takes what is left, down to collateral 0.
+/// DEBT SIDE (wave 8b L3, a keeper rule, no contract change): the seize is NOT cut to the borrower's debt. In `seizedAssets`
+/// mode Morpho's `borrowShares -= repaidShares` underflows (panic 0x11) when the seize is worth more than the debt left at
+/// inclusion, so a dust repay on the borrower's behalf (anyone's `repay`) or a price rise in front of a seize sized to close
+/// the whole debt makes the call revert. Nothing is spent (liveness only). The keeper sizes a debt-closing seize under the
+/// debt by a margin (at least 0.1% of the debt and the price's one-round move) and re-sends smaller on a revert.
 /// SAME-TRANSACTION REPORT (wave-7 panel 4, dropped specialist lead, kept as hardening): a settle that fails while the gas left
 /// after it is under 1/32 of what was left before it (it ran out of gas: the caller's limit was short) reverts the liquidation
 /// (`SettleGasShort`) instead of returning with the loss unreported; a settle that reverts by itself is still only tried.
